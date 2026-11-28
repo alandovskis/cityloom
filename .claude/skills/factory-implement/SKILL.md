@@ -36,7 +36,30 @@ The last row is also how a PR comes back from the merge loop: when `main` moved 
 
 A station that hands back ends that issue's turn; the others go on. Do not do a station's work yourself: each station's skill dispatches its own agent.
 
-**How to run them side by side.** Subagents cannot dispatch subagents, so the issues are not handed to one agent each: you run every issue's stations yourself, interleaved. Dispatch each station's agent in the background and run each gate (`gate.py`, `just e2e`, captures) as a background command, so that no issue waits on another's agent or gate. When one finishes, take that issue's next step and dispatch it the same way. Keep a line per issue (key, worktree, port, station, round) and update it at each step: the rounds a station counts are per issue. The pass ends when every issue has stopped: handed back, waiting for CI, or in `linear.states.review`.
+**How to run them side by side.** Subagents cannot dispatch subagents, so the issues are not handed to one agent each: you run every issue's stations yourself, interleaved. Dispatch each station's agent in the background and run each gate (`gate.py`, `just e2e`, captures) as a background command, so that no issue waits on another's agent or gate. When one finishes, take that issue's next step and dispatch it the same way. Keep track of each issue's worktree, port, station and round: the rounds a station counts are per issue. The pass ends when every issue has stopped: handed back, waiting for CI, or in `linear.states.review`.
+
+**What the pass shows.** A person follows every issue in this one conversation. The text you write during a pass has three parts, in this order:
+
+1. The list of section 1, once.
+2. One line each time an issue changes (a gate or agent finished, a station started, a hand-back), the key first: `CLM-<n> · <station> r<round> · <what happened> → <what is next>`. A line covers one issue. An issue that is only waiting gets no line, and a turn in which nothing changed gets no text.
+3. The report of section 3.
+
+For example:
+
+```
+CLM-12 · build r1 · green gate PASS → review
+CLM-15 · review r2 · 1 finding → implementer
+CLM-17 · build r3 · handed back: green gate still failing
+```
+
+**Where command output goes.** In every station skill, each `gate.py` run and each `just` recipe that builds, tests or serves (`factory-evidence`'s captures excepted: they go in its scratch folder, as it says) writes to files under `<worktrees>/logs/clm-<n>/` (`<worktrees>` as in `factory-plan` step 4), outside the issue's worktree, which a gate requires to be clean. Name them `<command>-r<round>-<short head>`, adding `-2`, `-3` rather than writing over a file. Standard output, where the gate's report is, goes to `.out`; standard error, where the commands it runs are listed, goes to `.err`:
+
+```sh
+mkdir -p <worktrees>/logs/clm-12
+python3 "$F/gate.py" green --repo <wt> --base "$BASE" --red <sha> > <worktrees>/logs/clm-12/green-r1-1a2b3c4.out 2> <worktrees>/logs/clm-12/green-r1-1a2b3c4.err
+```
+
+When it finishes, read the exit status and, for a gate, the first line of `.out` (`PASS …`, `FAIL …` or `REFUSED …`). Read the rest of `.out` when a station needs it (a record, the problems to quote to an agent, the evidence, a hand-back), in full: records and hand-backs still quote it exactly. When there is no verdict, or a command with no report fails, read the end of `.err` and `.out`, and more if the cause is above it. The tests gate's `--report` file goes in the same folder, with the same name ending `.report`; with `--brief`, `.out` holds only the brief report.
 
 **Opening PRs.** `factory-evidence` opens a PR only while fewer than `caps.awaitingApproval` factory PRs are open; an issue reviewed and passed beyond that waits at its place for the next pass.
 
