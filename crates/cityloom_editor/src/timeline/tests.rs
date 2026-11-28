@@ -326,6 +326,35 @@ mod view {
         assert!(page.contains("class=\"timeline-compare\"") && page.contains("Since Base") && page.contains("1 place differs from Base."), "{page}");
         assert!(page.contains("width"), "{page}");
     }
+
+    #[test]
+    fn the_question_before_a_delete_is_a_named_group_with_the_safe_button_first_and_the_dangerous_one_marked() {
+        let (vm, _, storage) = en();
+        keep(&storage, &[("w1", "Rue A", 9000)]);
+        vm.create("Base");
+        let id = vm.rows()[0].id.clone();
+        vm.ask_delete(&id);
+        let page = draw(&vm);
+        let named = page.find("aria-labelledby=\"timeline-delete-question\"").expect(&page);
+        let group = &page[page[..named].rfind('<').unwrap()..named + page[named..].find('>').unwrap()];
+        assert!(group.contains("role=\"group\""), "{group}");
+        let question = page.find("id=\"timeline-delete-question\"").expect(&page);
+        let text = page.find("Delete the milestone Base? The work itself is not changed.").expect(&page);
+        let safe = page.find("id=\"timeline-delete-safe\"").expect(&page);
+        let yes = page.find("id=\"timeline-delete-yes\"").expect(&page);
+        assert!(question < text && text < safe, "{page}");
+        assert!(safe < yes, "{page}");
+        let safe_tag = button_tag(&page, "timeline-delete-safe");
+        assert!(safe_tag.contains("type=\"button\"") && safe_tag.contains("class=\"btn\""), "{safe_tag}");
+        let yes_tag = button_tag(&page, "timeline-delete-yes");
+        assert!(yes_tag.contains("type=\"button\"") && yes_tag.contains("class=\"btn danger\""), "{yes_tag}");
+        let words = |at: usize| {
+            let from = at + page[at..].find('>').unwrap() + 1;
+            &page[from..from + page[from..].find("</button>").unwrap()]
+        };
+        assert!(words(safe).contains("Cancel"), "{}", words(safe));
+        assert!(words(yes).contains("Delete the milestone"), "{}", words(yes));
+    }
 }
 
 #[test]
