@@ -41,8 +41,10 @@ A station that hands back ends that issue's turn; the others go on. Do not do a 
 **What the pass shows.** A person follows every issue in this one conversation. The text you write during a pass has three parts, in this order:
 
 1. The list of section 1, once.
-2. One line each time an issue changes (a gate or agent finished, a station started, a hand-back), the key first: `CLM-<n> · <station> r<round> · <what happened> → <what is next>`. A line covers one issue. An issue that is only waiting gets no line, and a turn in which nothing changed gets no text.
+2. One line each time an issue changes (a gate or agent finished, a station started, a hand-back), the key first: `CLM-<n> · <station> r<round> · <what happened> → <what is next>`. A line covers one issue. After a `FAIL`, a `REFUSED`, a run with no verdict or a hand-back that came from a command, the line ends with the path of its `.out` (with no verdict, of its `.err` too). A problem of the whole pass (**Before a pass**, GitHub, Linear, the database) gets its own line, `pass · <what failed> → <retrying or stopped>`, and what **Before a pass** says to report is reported in full. An issue that is only waiting gets no line, and a turn with no change and no new problem gets no text.
 3. The report of section 3.
+
+A station skill's `## Report` section adds no text to a pass: these three parts are all it shows.
 
 For example:
 
@@ -52,14 +54,14 @@ CLM-15 · review r2 · 1 finding → implementer
 CLM-17 · build r3 · handed back: green gate still failing
 ```
 
-**Where command output goes.** In every station skill, each `gate.py` run and each `just` recipe that builds, tests or serves (`factory-evidence`'s captures excepted: they go in its scratch folder, as it says) writes to files under `<worktrees>/logs/clm-<n>/` (`<worktrees>` as in `factory-plan` step 4), outside the issue's worktree, which a gate requires to be clean. Name them `<command>-r<round>-<short head>`, adding `-2`, `-3` rather than writing over a file. Standard output, where the gate's report is, goes to `.out`; standard error, where the commands it runs are listed, goes to `.err`:
+**Where command output goes.** In every station this pass runs, each `gate.py` run and each `just` recipe that builds, tests or serves (`factory-evidence`'s captures excepted: they go in its scratch folder, as it says) writes to files under `<worktrees>/logs/clm-<n>/` (`<worktrees>` as in `factory-plan` step 4), outside the issue's worktree, which a gate requires to be clean. Name them `<command>-r<round>-<short head>`, adding `-2`, `-3` rather than writing over a file. The logs are kept until a person clears them. Standard output, where the gate's report is, goes to `.out`; standard error, where the commands it runs are listed, goes to `.err`:
 
 ```sh
 mkdir -p <worktrees>/logs/clm-12
-python3 "$F/gate.py" green --repo <wt> --base "$BASE" --red <sha> > <worktrees>/logs/clm-12/green-r1-1a2b3c4.out 2> <worktrees>/logs/clm-12/green-r1-1a2b3c4.err
+E2E_PORT=20012 python3 "$F/gate.py" green --repo <wt> --base "$BASE" --red <sha> > <worktrees>/logs/clm-12/green-r1-1a2b3c4.out 2> <worktrees>/logs/clm-12/green-r1-1a2b3c4.err
 ```
 
-When it finishes, read the exit status and, for a gate, the first line of `.out` (`PASS …`, `FAIL …` or `REFUSED …`). Read the rest of `.out` when a station needs it (a record, the problems to quote to an agent, the evidence, a hand-back), in full: records and hand-backs still quote it exactly. When there is no verdict, or a command with no report fails, read the end of `.err` and `.out`, and more if the cause is above it. The tests gate's `--report` file goes in the same folder, with the same name ending `.report`; with `--brief`, `.out` holds only the brief report.
+When it finishes, read the exit status. A gate's `.out` is only its report, so read it whole: its first line is the verdict (`PASS …`, `FAIL …` or `REFUSED …`), and records and hand-backs quote the report exactly. For any other command, and for a gate with no verdict, read the end of `.err` and `.out`, and more if the station needs it or the cause is above. The tests gate's `--report` file is not a log: it stays where `factory-build` step T2 puts it, never under `logs/`, which sits beside the worktrees and the file names the faults the test-writer must not see.
 
 **Opening PRs.** `factory-evidence` opens a PR only while fewer than `caps.awaitingApproval` factory PRs are open; an issue reviewed and passed beyond that waits at its place for the next pass.
 
