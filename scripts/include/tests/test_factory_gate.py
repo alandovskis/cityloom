@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections import defaultdict
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -299,9 +300,11 @@ def commit(cwd: Path, files: dict[str, str], message: str) -> str:
 class FakeRunner:
     """Answers cargo and Playwright by the commit checked out, records every command, runs git for real."""
 
-    def __init__(self, repo: Path, listings: dict[str, str], runs: dict[str, tuple[int, str]], playwright=None):
+    def __init__(self, repo: Path, listings: dict[str, str], runs: dict[str, tuple[int, str]], playwright=None, ignored=None):
         self.repo = repo
         self.listings = listings
+        self.ignored = ignored or {}  # what `--list --ignored` names, by commit; none unless said
+        self.listed_at: list[str] = []
         self.runs = runs
         self.playwright = playwright or {}
         self.commands: list[tuple[str, ...]] = []
@@ -312,7 +315,10 @@ class FakeRunner:
         self.envs.append(env or {})
         head = git(self.repo, "rev-parse", "HEAD")
         if cmd[:2] == ["cargo", "test"]:
+            if "--ignored" in cmd:
+                return 0, self.ignored.get(head, "     Running unittests src/lib.rs (deps/m-0123456789abcdef)\n")
             if "--list" in cmd:
+                self.listed_at.append(head)
                 return 0, self.listings[head]
             return self.runs[head]
         if cmd[:3] == ["npx", "playwright", "test"]:
@@ -577,7 +583,7 @@ class Gates(unittest.TestCase):
 
     def passing_runner(self, *heads: str) -> FakeRunner:
         out = "     Running unittests src/lib.rs (deps/m-0123456789abcdef)\ntest tests::keeps ... ok\ntest tests::splits ... ok\n"
-        return FakeRunner(self.repo, {}, {h: (0, out) for h in heads})
+        return FakeRunner(self.repo, defaultdict(lambda: RED_LISTING), {h: (0, out) for h in heads})
 
     def test_the_green_gate_passes_when_every_test_passes_and_no_test_changed(self):
         red, green = self.green_setup()
@@ -585,7 +591,7 @@ class Gates(unittest.TestCase):
         report = gate.Gate(self.repo, runner).green(self.base, red)
         self.assertEqual(report.problems, [])
         # Green is built as CI builds it: warnings are errors.
-        cargo_envs = [e for c, e in zip(runner.commands, runner.envs) if c[0] == "cargo"]
+        cargo_envs = [e for c, e in zip(runner.commands, runner.envs) if c[0] == "cargo" and "--list" not in c]
         self.assertTrue(cargo_envs and all(e.get("RUSTFLAGS") == "-D warnings" for e in cargo_envs))
         self.assertIn(("just", "format-check"), runner.commands)
         self.assertIn(("scripts/check-version.sh", "--unchanged", self.base), runner.commands)
@@ -622,9 +628,87 @@ class Gates(unittest.TestCase):
     def test_the_green_gate_refuses_a_failing_test(self):
         red, green = self.green_setup()
         out = "     Running unittests src/lib.rs (deps/m-0123456789abcdef)\ntest tests::keeps ... ok\ntest tests::splits ... FAILED\n"
-        runner = FakeRunner(self.repo, {}, {green: (101, out)})
+        runner = FakeRunner(self.repo, {red: RED_LISTING}, {green: (101, out)})
         report = gate.Gate(self.repo, runner).green(self.base, red)
         self.assertEqual(report.problems, ["Rust: m unittests src/lib.rs::tests::splits fails"])
+
+    # ---- green: every test of the red commit is still there, whatever the text says ---------------------------------
+
+    def green_report(self, results: str, listing: str | None = None, ignored: str | None = None):
+        """The green gate where the red commit lists `listing` (`ignored` of them ignored) and the head runs `results`."""
+        red, green = self.green_setup()
+        runner = FakeRunner(
+            self.repo,
+            {red: listing or RED_LISTING},
+            {green: (0, RUNNING + results)},
+            ignored={red: RUNNING + (ignored or "")},
+        )
+        report = gate.Gate(self.repo, runner).green(self.base, red)
+        self.assertEqual(runner.listed_at, [red])
+        self.assertEqual(git(self.repo, "rev-parse", "--abbrev-ref", "HEAD"), "work")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), green)
+        return report
+
+    def test_the_green_gate_refuses_a_test_of_the_red_commit_that_is_gone(self):
+        # As wrapped in a module that is never built: its text is as it was, and nothing runs it.
+        report = self.green_report("test tests::splits ... ok\n")
+        self.assertEqual(report.problems, ["Rust: the test m unittests src/lib.rs::tests::keeps is gone"])
+
+    def test_the_green_gate_refuses_a_file_of_tests_no_longer_in_the_build(self):
+        # As with its `mod` line removed from the parent: none of the file's tests is in the run.
+        report = self.green_report("")
+        self.assertEqual(
+            report.problems,
+            [
+                "Rust: the test m unittests src/lib.rs::tests::keeps is gone",
+                "Rust: the test m unittests src/lib.rs::tests::splits is gone",
+            ],
+        )
+
+    def test_the_green_gate_refuses_a_test_ignored_since_the_red_commit(self):
+        report = self.green_report("test tests::keeps ... ignored\ntest tests::splits ... ok\n")
+        self.assertEqual(report.problems, ["Rust: the test m unittests src/lib.rs::tests::keeps is ignored"])
+
+    def test_a_test_ignored_at_the_red_commit_may_stay_so(self):
+        report = self.green_report(
+            "test tests::keeps ... ignored, slow\ntest tests::splits ... ok\n", ignored="tests::keeps: test\n"
+        )
+        self.assertEqual(report.problems, [])
+
+    def test_a_doctest_is_the_same_wherever_its_lines_are(self):
+        # `--list` names a doctest by its line and no more; a run adds how it is built. Both move with the code.
+        doc = "   Doc-tests m\n"
+        listing = RED_LISTING + doc + "src/lib.rs - S (line 3): test\nsrc/lib.rs - S (line 9): test\n"
+        kept = "test tests::keeps ... ok\ntest tests::splits ... ok\n" + doc
+        report = self.green_report(
+            kept + "test src/lib.rs - S (line 5) - compile fail ... ok\ntest src/lib.rs - S (line 11) - compile ... ok\n", listing
+        )
+        self.assertEqual(report.problems, [])
+
+    def test_the_green_gate_refuses_a_doctest_that_is_one_fewer(self):
+        doc = "   Doc-tests m\n"
+        listing = RED_LISTING + doc + "src/lib.rs - S (line 3): test\nsrc/lib.rs - S (line 9): test\n"
+        kept = "test tests::keeps ... ok\ntest tests::splits ... ok\n" + doc
+        report = self.green_report(kept + "test src/lib.rs - S (line 5) ... ok\n", listing)
+        self.assertEqual(report.problems, ["Rust: the test doc m::src/lib.rs - S is gone"])
+
+    def test_the_green_gate_refuses_to_judge_without_the_red_commits_listing(self):
+        red, green = self.green_setup()
+        cases = {"fails": (101, "error: could not compile `m`\n"), "names no test": (0, RUNNING)}
+        for case, answer in cases.items():
+            for failing in ("--list", "--ignored"):
+                if case == "names no test" and failing == "--ignored":
+                    continue  # none ignored is the usual answer
+                with self.subTest((case, failing)):
+                    plain = self.passing_runner(green)
+
+                    def listing_that(cmd, cwd, env=None):
+                        code, out = plain(cmd, cwd, env)
+                        return answer if cmd[-1] == failing else (code, out)
+
+                    with self.assertRaisesRegex(gate.Refused, "list the tests"):
+                        gate.Gate(self.repo, listing_that).green(self.base, red)
+                    self.assertEqual(git(self.repo, "rev-parse", "--abbrev-ref", "HEAD"), "work")
 
     def test_a_missing_tool_is_the_environment_not_the_change(self):
         red, green = self.green_setup()
@@ -654,6 +738,9 @@ class Gates(unittest.TestCase):
         with self.assertRaises(gate.Refused):
             g.green(self.base, red)
 
+
+RUNNING = "     Running unittests src/lib.rs (deps/m-0123456789abcdef)\n"
+RED_LISTING = RUNNING + "tests::keeps: test\ntests::splits: test\n"
 
 EN = "website/docs"
 FR = "website/i18n/fr-CA/docusaurus-plugin-content-docs/current"

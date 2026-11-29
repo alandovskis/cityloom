@@ -18,7 +18,8 @@ incrementally) and comes back to where it started.
 The green gate passes a head when every test passes, built as CI builds it (RUSTFLAGS=-D warnings), formatting and the
 version line is the base's, and nothing the test-writer owns changed since the red commit: no test file
 (`is_test_file`), no `#[cfg(test)]` block, and nothing else of the guarded set (`is_guarded`: the checks and the factory
-itself).
+itself). Text alone cannot show a test switched off from outside it, so it also lists the Rust tests at the red commit
+and asks that the head run every one, none ignored that was not ignored there (a doctest by its item, not its line).
 
 The docs gate is the documentation flow's, which has no red commit: it passes a head when every file the branch changes
 is documentation (the `docs` rule of scripts/ci/spec-map.json) and none is guarded or the site's configuration,
@@ -82,10 +83,11 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "ci"))
 
@@ -343,6 +345,30 @@ def judge_red(before: set, red: Dict[str, Optional[str]], kind: str) -> Tuple[Li
     for name in sorted(before - set(red)):
         problems.append(f"{kind}: the test {name} is gone")
     return problems, new
+
+
+# A doctest's line, and how it is built, which only a run says (`--list` does not).
+_DOC_PLACE = re.compile(r" \(line \d+\)(?: - compile(?: fail)?)?$")
+
+
+def _same_test(name: str) -> str:
+    """A test's name as a listing and a later run of changed code both give it: a doctest by its item alone."""
+    return _DOC_PLACE.sub("", name) if name.startswith("doc ") else name
+
+
+def judge_kept(listed: set, ignored: set, results: Dict[str, str]) -> List[str]:
+    """The problems of a run against the tests an earlier commit listed (`ignored` of them ignored there): each of them
+    still runs, as often, and none is newly ignored."""
+    before, skipped_before = Counter(map(_same_test, listed)), Counter(map(_same_test, ignored))
+    there = Counter(map(_same_test, results))
+    skipped = Counter(_same_test(name) for name, outcome in results.items() if outcome == "ignored")
+    problems = []
+    for name, count in sorted(before.items()):
+        if there[name] < count:
+            problems.append(f"Rust: the test {name} is gone")
+        elif skipped[name] > skipped_before[name]:
+            problems.append(f"Rust: the test {name} is ignored")
+    return problems
 
 
 # ---- running --------------------------------------------------------------------------------------------------------
@@ -648,6 +674,36 @@ class Gate:
         if self.git("status", "--porcelain", "--untracked-files=all"):
             raise Refused("the worktree has uncommitted changes: commit or remove them first")
 
+    @contextmanager
+    def _checked_out(self, rev: str) -> Iterator[None]:
+        """Has the worktree at `rev` for the block (one target directory, built incrementally), and always comes back to
+        where it started."""
+        start = self.git("rev-parse", "--abbrev-ref", "HEAD")
+        start = self.git("rev-parse", "HEAD") if start == "HEAD" else start
+        self.git("checkout", "-q", "--detach", rev)
+        try:
+            yield
+        finally:
+            self.git("checkout", "-q", start)
+
+    def _list_rust(self, *which: str) -> Tuple[int, str]:
+        """cargo's listing of the Rust tests checked out; `--ignored` lists those ignored, alone."""
+        return self.run(CARGO_TEST + ["--", "--list", *which], self.repo)
+
+    def _rust_tests_at(self, rev: str) -> Tuple[set, set]:
+        """Every Rust test of `rev`, and those ignored there; a listing that cannot be had is refused, since nothing
+        would be missed against an empty one."""
+        found = []
+        with self._checked_out(rev):
+            for which in ((), ("--ignored",)):
+                code, out = self._list_rust(*which)
+                if code != 0:
+                    raise Refused(f"cargo cannot list the tests at {rev[:12]}: {_last_error(out)}")
+                found.append(cargo_listing(out))
+        if not found[0]:
+            raise Refused(f"cargo does not list the tests at {rev[:12]}: it names none")
+        return found[0], found[1]
+
     def _cargo(self, env: Optional[dict] = None) -> Tuple[Optional[Dict[str, str]], List[str]]:
         code, out = self.run(CARGO_TEST + ["--no-fail-fast"], self.repo, env)
         if did_not_compile(code, out):
@@ -700,20 +756,14 @@ class Gate:
         if browser:
             self._prepare_browser()
 
-        # What the base has, listed in the same worktree; always back to where the gate started.
-        start = self.git("rev-parse", "--abbrev-ref", "HEAD")
-        start = red if start == "HEAD" else start
+        # What the base has, listed in the same worktree.
         rust_before: set = set()
         browser_before: set = set()
-        self.git("checkout", "-q", "--detach", base)
-        try:
+        with self._checked_out(base):
             if rust:
-                _, listed = self.run(CARGO_TEST + ["--", "--list"], self.repo)
-                rust_before = cargo_listing(listed)
+                rust_before = cargo_listing(self._list_rust()[1])
             if browser:
                 browser_before = set(self._playwright([], listing=True))
-        finally:
-            self.git("checkout", "-q", start)
 
         if rust:
             results, problems = self._cargo()
@@ -766,12 +816,15 @@ class Gate:
             elif path.endswith(".rs") and self._blocks_at(red, path) != self._blocks_at(head, path):
                 report.problems.append(f"{path}: a #[cfg(test)] block changed since the red commit")
 
+        # What the red commit has, which its gate held to the base's. Built as the red gate builds it: its stubs warn.
+        listed, ignored = self._rust_tests_at(red)
         strict = {"RUSTFLAGS": "-D warnings"}
         results, problems = self._cargo(strict)
         if results is None:
             report.problems.append("Rust: the tests do not compile with warnings denied")
         else:
             report.problems += [f"Rust: {name} fails" for name, outcome in sorted(results.items()) if outcome == "failed"]
+            report.problems += judge_kept(listed, ignored, results)
             report.problems += problems
         for cmd in (["just", "format-check"], ["scripts/check-version.sh", "--unchanged", base]):
             code, out = self._tool(cmd, self.repo)
@@ -1137,17 +1190,11 @@ class Gate:
         shared = any(not glob("tests/e2e/tests/*.spec.ts", p) and p != "tests/e2e/tiers.json" and not p.endswith(".md") for p in browser)
         if browser:
             self._prepare_browser()
-        start = self.git("rev-parse", "--abbrev-ref", "HEAD")
-        start = head if start == "HEAD" else start
         browser_before: set = set()
-        self.git("checkout", "-q", "--detach", base)
-        try:
-            _, listed = self.run(CARGO_TEST + ["--", "--list"], self.repo)
-            rust_before = cargo_listing(listed)
+        with self._checked_out(base):
+            rust_before = cargo_listing(self._list_rust()[1])
             if browser:
                 browser_before = set(self._playwright([], listing=True))
-        finally:
-            self.git("checkout", "-q", start)
 
         rust_new: List[str] = []
         results, problems = self._cargo({"RUSTFLAGS": "-D warnings"})
