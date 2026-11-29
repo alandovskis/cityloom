@@ -242,7 +242,7 @@ jobs:
 
   # UI tier (tests/e2e/tiers.json): one page, the network stubbed, the static server only. No database, no archive.
   ui:
-    name: UI tests (${{ matrix.shard }}/6)
+    name: UI tests
     needs: [changes, images, build]
     if: needs.changes.outputs.ui == 'true'
     runs-on: ubuntu-26.04
@@ -261,9 +261,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/browser-tests
-      # The specs the change's files can affect (`ui_specs`, empty for every one of the tier), shared out over the runners. A
-      # narrowed run can have fewer tests than there are shards, so a shard with none passes.
-      - run: npx playwright test --project=ui $SPECS --shard=${{ matrix.shard }}/6 --pass-with-no-tests
+      # The specs the change's files can affect (`ui_specs`, empty for every one of the tier), shared out over the runners.
+      - run: npx playwright test --project=ui $SPECS --shard=${{ matrix.shard }}/6
         working-directory: tests/e2e
         env:
           SPECS: ${{ needs.changes.outputs.ui_specs }}

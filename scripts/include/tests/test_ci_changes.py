@@ -682,8 +682,11 @@ class Pipelines(unittest.TestCase):
     def test_presubmit_splits_the_selected_ui_specs_over_runners(self):
         # A change that falls back to every spec would otherwise hold the pull request on one runner.
         ui = self.jobs("presubmit.yml")["ui"]
-        command = "npx playwright test --project=ui $SPECS --shard=${{ matrix.shard }}/6 --pass-with-no-tests"
-        self.assertIn(command, ui)
+        self.assertIn("npx playwright test --project=ui $SPECS --shard=${{ matrix.shard }}/6", ui)
+        # Playwright already passes a shard with no test; the flag would also pass a selection with no test at all.
+        self.assertNotIn("--pass-with-no-tests", ui)
+        # A skipped matrix job shows its name unexpanded, so the name holds no matrix value (GitHub adds the shard).
+        self.assertIn("    name: UI tests\n", ui)
         self.assertIn("shard: [1, 2, 3, 4, 5, 6]", ui)
         self.assertIn("fail-fast: false", ui)
         self.assertIn("playwright-report-ui-${{ matrix.shard }}", ui)
