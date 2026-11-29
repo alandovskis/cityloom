@@ -1,0 +1,143 @@
+"""The deploy's scripts (scripts/deploy.sh and its two halves, deploy-build.sh and deploy-upload.sh): `just test-scripts`.
+
+The real scripts run in a tree of their own. What compiles or uploads is a stand-in that records what it was given: the
+build's tools write down whether they can see the Railway token, and `railway` writes down the token and the files.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+TOKEN = "stand-in-token"
+
+
+class DeployScripts(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name).resolve()
+        self.tree = self.dir / "tree"
+        self.bin = self.dir / "bin"
+        self.log = self.dir / "log"
+        self.bin.mkdir()
+        (self.tree / "scripts").mkdir(parents=True)
+        for name in ("deploy.sh", "deploy-build.sh", "deploy-upload.sh", "retry.sh"):
+            shutil.copy2(ROOT / "scripts" / name, self.tree / "scripts" / name)
+        self.write(self.tree / "deploy" / "Dockerfile", "FROM scratch\n")
+        self.write(self.tree / "web" / "data" / "metro" / "index.json", "{}\n")
+        self.write(self.tree / "web" / ".gitignore", "/data\n")
+        self.write(self.tree / "scripts" / "precompress.mjs", "")
+        self.write(self.tree / "target" / "x86_64-unknown-linux-musl" / "release" / "cityloom_server", "server\n")
+        self.stand_in(self.tree / "scripts" / "build.sh", self.sees_token("build.sh"))
+        self.stand_in(self.tree / "scripts" / "check-no-fake.sh", self.sees_token("check-no-fake.sh"))
+        self.stand_in(self.tree / "scripts" / "target-dir.sh", f'echo "{self.tree / "target"}"')
+        for tool in ("node", "cargo", "cargo-zigbuild", "zig"):
+            self.stand_in(self.bin / tool, self.sees_token(tool))
+        self.stand_in(self.bin / "rustup", "echo x86_64-unknown-linux-musl")
+        self.stand_in(
+            self.bin / "railway",
+            f'echo "railway token=${{RAILWAY_TOKEN-unset}}" >> "{self.log}"\n'
+            f'echo "$*" > "{self.dir / "railway-args"}"\n'
+            f'cp -Rp "$2" "{self.dir / "uploaded"}"',
+        )
+
+    def write(self, path: Path, text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def stand_in(self, path: Path, body: str) -> None:
+        self.write(path, f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+
+    def sees_token(self, who: str) -> str:
+        return f'echo "{who} token=${{RAILWAY_TOKEN-unset}} api=${{RAILWAY_API_TOKEN-unset}}" >> "{self.log}"'
+
+    def run_script(self, name: str, *args: str, **env: str) -> subprocess.CompletedProcess:
+        base = {k: v for k, v in os.environ.items() if not k.startswith("RAILWAY_")}
+        return subprocess.run(
+            [str(self.tree / "scripts" / name), *args],
+            cwd=self.dir,
+            env={**base, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", **env},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def logged(self) -> list[str]:
+        return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+
+    def stage(self) -> Path:
+        stage = self.dir / "stage"
+        self.write(stage / "web" / "index.html", "<p>\n")
+        self.write(stage / "Dockerfile", "FROM scratch\n")
+        self.write(stage / "cityloom_server", "server\n")
+        (stage / "cityloom_server").chmod(0o644)  # a CI artifact keeps no file modes
+        return stage
+
+    def test_deploy_builds_then_uploads(self) -> None:
+        done = self.run_script("deploy.sh", RAILWAY_TOKEN=TOKEN)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        uploaded = self.dir / "uploaded"
+        for f in ("cityloom_server", "Dockerfile", "web/data/metro/index.json", "web/.gitignore"):
+            self.assertTrue((uploaded / f).is_file(), f)
+        self.assertEqual(self.logged()[-1], f"railway token={TOKEN}")
+
+    def test_no_build_step_sees_the_token(self) -> None:
+        done = self.run_script("deploy.sh", RAILWAY_TOKEN=TOKEN, RAILWAY_API_TOKEN=TOKEN)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        built = self.logged()[:-1]
+        self.assertEqual({line.split()[0] for line in built}, {"build.sh", "node", "cargo", "check-no-fake.sh"})
+        for line in built:
+            self.assertTrue(line.endswith("token=unset api=unset"), line)
+
+    def test_a_deploy_without_the_token_uses_the_logged_in_cli(self) -> None:
+        done = self.run_script("deploy.sh")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.logged()[-1], "railway token=unset")
+
+    def test_a_failed_build_uploads_nothing(self) -> None:
+        self.stand_in(self.tree / "scripts" / "check-no-fake.sh", "exit 1")
+        self.assertNotEqual(self.run_script("deploy.sh").returncode, 0)
+        self.assertFalse((self.dir / "uploaded").exists())
+
+    def test_the_build_stages_where_it_is_told_and_uploads_nothing(self) -> None:
+        done = self.run_script("deploy-build.sh", "out")  # relative to where it is run from, not to the repository
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((self.dir / "out" / "cityloom_server").is_file())
+        self.assertFalse((self.dir / "uploaded").exists())
+
+    def test_the_build_refuses_a_folder_with_files_in_it(self) -> None:
+        self.write(self.dir / "out" / "left-over", "x")
+        done = self.run_script("deploy-build.sh", "out")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(self.logged(), [])
+
+    def test_the_upload_makes_the_server_executable_and_runs_nothing_it_was_given(self) -> None:
+        stage = self.stage()
+        done = self.run_script("deploy-upload.sh", "stage", RAILWAY_TOKEN=TOKEN)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(os.access(self.dir / "uploaded" / "cityloom_server", os.X_OK))
+        self.assertEqual(self.logged(), [f"railway token={TOKEN}"])  # no build tool and no staged file ran
+        args = (self.dir / "railway-args").read_text(encoding="utf-8")
+        self.assertTrue(args.startswith(f"up {stage} --path-as-root --ci "), args)
+        self.assertIn("--environment production --service cityloom", args)
+
+    def test_the_upload_refuses_an_incomplete_stage(self) -> None:
+        for missing in ("cityloom_server", "Dockerfile", "web"):
+            with self.subTest(missing):
+                stage = self.stage()
+                target = stage / missing
+                shutil.rmtree(target) if target.is_dir() else target.unlink()
+                self.assertNotEqual(self.run_script("deploy-upload.sh", "stage").returncode, 0)
+                self.assertEqual(self.logged(), [])
+                shutil.rmtree(stage)
+
+
+if __name__ == "__main__":
+    unittest.main()

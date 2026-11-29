@@ -34,8 +34,9 @@ browser tests, UI tests, Integration tests and Version bump, and `CI`, which gat
 `.github/workflows/postsubmit.yml` runs on every push to `main` (with the same `paths-ignore`) and by hand. It runs
 every check and every spec, with the UI tier in six Playwright shards, and the E2E tier through
 `scripts/e2e-archive.sh`. It also sets `RUSTFLAGS=-D warnings`, and its runs are never cancelled. Its `All checks` job
-fails when a job failed or was cancelled, and `Deploy to Railway` waits for it. The deploy runs on a push to `main`
-only; a run by hand never deploys.
+fails when a job failed or was cancelled, and the deploy waits for it. The deploy runs on a push to `main` only; a run
+by hand never deploys. It is two jobs: `Build for deploy`, then `Deploy to Railway`, which uploads what the first one
+built and alone is given the Railway token.
 
 Its `Changes` job decides only whether the push deploys; no check waits for it. It finds the commit `main` last
 deployed (`scripts/ci/last_deploy.py`: the newest earlier run whose `Deploy to Railway` succeeded) and diffs the push
