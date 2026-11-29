@@ -674,11 +674,19 @@ class Pipelines(unittest.TestCase):
         self.assertNotIn("version", self.jobs("postsubmit.yml"))
 
     def test_the_ui_tier_runs_the_specs_the_change_selects(self):
-        # The tier is narrowed by what the change touches (`ui_specs`), not split over runners.
+        # The tier is narrowed by what the change touches (`ui_specs`).
         ui = self.jobs("presubmit.yml")["ui"]
         self.assertIn("npx playwright test --project=ui $SPECS", ui)
         self.assertIn("needs.changes.outputs.ui_specs", ui)
-        self.assertNotIn("shard", ui)
+
+    def test_presubmit_splits_the_selected_ui_specs_over_runners(self):
+        # A change that falls back to every spec would otherwise hold the pull request on one runner.
+        ui = self.jobs("presubmit.yml")["ui"]
+        command = "npx playwright test --project=ui $SPECS --shard=${{ matrix.shard }}/6 --pass-with-no-tests"
+        self.assertIn(command, ui)
+        self.assertIn("shard: [1, 2, 3, 4, 5, 6]", ui)
+        self.assertIn("fail-fast: false", ui)
+        self.assertIn("playwright-report-ui-${{ matrix.shard }}", ui)
 
     def test_the_wasm_check_runs_beside_the_host_tests(self):
         # `just test` (the local recipe) is both; in CI they are two jobs, so neither waits for the other.

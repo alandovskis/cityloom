@@ -46,7 +46,7 @@ flowchart LR
   host --> unitjob["Unit tests<br/>prévérification et postvérification"]
   wasm --> wasmjob["Wasm type-check<br/>prévérification et postvérification"]
   scripts --> scriptjob["Script tests<br/>prévérification et postvérification"]
-  ui --> uijob["UI tests<br/>prévérification, postvérification en 6 partitions"]
+  ui --> uijob["UI tests<br/>prévérification et postvérification en 6 partitions"]
   integration --> integrationjob["Integration tests<br/>prévérification et postvérification"]
   e2e --> e2ejob["E2E tests<br/>postvérification seulement"]
 ```
