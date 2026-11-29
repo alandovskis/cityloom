@@ -632,6 +632,87 @@ class Gates(unittest.TestCase):
         report = gate.Gate(self.repo, runner).green(self.base, red)
         self.assertEqual(report.problems, ["Rust: m unittests src/lib.rs::tests::splits fails"])
 
+    # ---- listing another commit leaves the worktree as it was -------------------------------------------------------
+
+    LOCK = "Cargo.lock"
+
+    def rewriting_lock_on_listing(self, runner: FakeRunner, seen: list[str]):
+        """As cargo does with a stale lock: a listing rewrites it. `seen` gets the lock each full test run finds."""
+
+        def run(cmd, cwd, env=None):
+            if "--list" in cmd:
+                (self.repo / self.LOCK).write_text("rewritten by cargo\n", encoding="utf-8")
+            elif cmd[:2] == ["cargo", "test"]:
+                seen.append((self.repo / self.LOCK).read_text(encoding="utf-8"))
+            return runner(cmd, cwd, env)
+
+        return run
+
+    def assert_back_and_clean(self, head: str) -> None:
+        self.assertEqual(git(self.repo, "rev-parse", "--abbrev-ref", "HEAD"), "work")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+        self.assertEqual(git(self.repo, "status", "--porcelain", "--untracked-files=all"), "")
+
+    def test_a_lock_the_red_listing_rewrites_does_not_keep_green_from_coming_back(self):
+        cases = {"the head's lock differs": "the head's\n", "the head's lock is the same": "the red commit's\n"}
+        for case, lock in cases.items():
+            with self.subTest(case):
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                red = self.red_commit({self.LOCK: "the red commit's\n"})
+                code = (self.repo / "crates/m/src/street.rs").read_text().replace("todo!()", "2")
+                green = commit(self.repo, {"crates/m/src/street.rs": code, self.LOCK: lock}, "Split")
+                seen: list[str] = []
+                runner = self.rewriting_lock_on_listing(self.passing_runner(green), seen)
+                report = gate.Gate(self.repo, runner).green(self.base, red)
+                self.assertEqual(report.problems, [])
+                self.assertEqual(seen, [lock])  # the head is run with its own lock
+                self.assert_back_and_clean(green)
+
+    def test_a_lock_the_base_listing_rewrites_does_not_keep_red_from_coming_back(self):
+        for case, lock in {"differs": "the red commit's\n", "is the same": "the base's\n"}.items():
+            with self.subTest(case):
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                base = commit(self.repo, {self.LOCK: "the base's\n"}, "a lock")
+                red = self.red_commit({self.LOCK: lock})
+                run = "test tests::keeps ... ok\ntest tests::splits ... FAILED\n"
+                seen: list[str] = []
+                runner = self.rewriting_lock_on_listing(
+                    FakeRunner(self.repo, {base: RUNNING + "tests::keeps: test\n"}, {red: (101, RUNNING + run)}), seen
+                )
+                report = gate.Gate(self.repo, runner).red(base)
+                self.assertEqual(report.problems, [])
+                self.assertEqual(seen, [lock])
+                self.assert_back_and_clean(red)
+
+    def test_a_lock_rewritten_before_the_listing_does_not_stop_it(self):
+        # The browser's build runs before the other commit is checked out, and cargo is what builds it.
+        base = commit(self.repo, {self.LOCK: "the base's\n"}, "a lock")
+        head = commit(self.repo, {self.LOCK: "the head's\n"}, "another")
+        g = gate.Gate(self.repo)
+        (self.repo / self.LOCK).write_text("rewritten by cargo\n", encoding="utf-8")
+        with g._checked_out(base):
+            self.assertEqual((self.repo / self.LOCK).read_text(encoding="utf-8"), "the base's\n")
+        self.assert_back_and_clean(head)
+
+    def test_a_worktree_that_cannot_be_put_back_as_it_was_is_refused(self):
+        head = git(self.repo, "rev-parse", "HEAD")
+        later = commit(self.repo, {"crates/m/src/x.rs": "\n"}, "later")
+        g = gate.Gate(self.repo)
+        index_lock = self.repo / ".git" / "index.lock"
+        with self.assertRaisesRegex(gate.Refused, "could not be put back"):
+            with g._checked_out(head):
+                index_lock.write_text("", encoding="utf-8")
+        index_lock.unlink()
+        git(self.repo, "checkout", "-q", "-f", "work")
+        with self.assertRaisesRegex(gate.Refused, "left changes"):
+            with g._checked_out(head):
+                (self.repo / "made.txt").write_text("x", encoding="utf-8")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), later)
+        (self.repo / "made.txt").unlink()
+        with self.assertRaisesRegex(gate.Refused, "cannot check out"):
+            with g._checked_out("no-such-rev"):
+                pass
+
     # ---- green: every test of the red commit is still there, whatever the text says ---------------------------------
 
     def green_report(self, results: str, listing: str | None = None, ignored: str | None = None):

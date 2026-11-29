@@ -11,9 +11,10 @@
                                                                  a conflict's resolution at HEAD kept both sides
 
 The red gate passes a red commit when its new tests compile and every one of them fails, and every test that was there
-before still passes. A new test that already passes proves nothing and is refused, as is a red commit with no new test.
-It lists the tests at the base by checking the base out in the same worktree (one target directory, built
-incrementally) and comes back to where it started.
+before still passes. A new test that already passes proves nothing and is refused, as is a red commit
+with no new test. It lists the tests at the base by checking the base out in the same worktree (one target directory,
+built incrementally) and comes back to where it started; what cargo rewrote on either side of that (a stale Cargo.lock)
+is thrown away, and a worktree it cannot leave as it was is refused (green and tests list another commit the same way).
 
 The green gate passes a head when every test passes, built as CI builds it (RUSTFLAGS=-D warnings), formatting and the
 version line is the base's, and nothing the test-writer owns changed since the red commit: no test file
@@ -68,7 +69,7 @@ Exit 0 passes, 1 fails with the problems listed, 2 refuses to run (a dirty workt
 database, no pinned cargo-mutants, a fault left by a stopped run, a verdict file that cannot be read as JSON, a
 scratch folder that is not a directory, or is in or around the worktree; for resolved, a HEAD not after the new base, an
 `--old` already on it, with no commit of its own or with no single merge base with it, a grafts file, a Cargo.toml it
-needs tomllib to read and has none, or a history git cannot read).
+needs tomllib to read and has none, or a history git cannot read; for red and green, a listing cargo cannot give).
 Standard library only; scripts/include/tests/test_factory_gate.py tests it, and test_factory_accept.py accept-scope
 and verdict.
 """
@@ -776,30 +777,42 @@ class Gate:
 
     @contextmanager
     def _checked_out(self, rev: str) -> Iterator[None]:
-        """Has the worktree at `rev` for the block (one target directory, built incrementally), and always comes back to
-        where it started."""
-        start = self.git("rev-parse", "--abbrev-ref", "HEAD")
-        start = self.git("rev-parse", "HEAD") if start == "HEAD" else start
-        self.git("checkout", "-q", "--detach", rev)
+        """Has the worktree at `rev` for the block (one target directory, built incrementally), then comes back to where
+        it started, and refuses if it cannot leave the worktree as it was. Only for a gate that found the worktree clean
+        (`_ready`): what has changed a tracked file since is the gate's own runs (cargo rewrites a stale Cargo.lock), and
+        is thrown away, so that no commit is run with another's files."""
+        try:
+            start = self.git("rev-parse", "--abbrev-ref", "HEAD")
+            start = self.git("rev-parse", "HEAD") if start == "HEAD" else start
+            self.git("checkout", "-q", "--force", "--detach", rev)
+        except subprocess.CalledProcessError as why:
+            raise Refused(f"git cannot check out {rev[:12]}: {why.stderr.strip()}") from None
         try:
             yield
         finally:
-            self.git("checkout", "-q", start)
+            try:
+                self.git("checkout", "-q", "--force", start)
+            except subprocess.CalledProcessError as why:
+                raise Refused(
+                    f"the worktree could not be put back at {start}, and may be left at {rev[:12]}: {why.stderr.strip()}"
+                ) from None
+        left = self.git("status", "--porcelain", "--untracked-files=all")
+        if left:
+            raise Refused(f"checking out {rev[:12]} left changes in the worktree:\n{left}")
 
     def _list_rust(self, *which: str) -> Tuple[int, str]:
         """cargo's listing of the Rust tests checked out; `--ignored` lists those ignored, alone."""
         return self.run(CARGO_TEST + ["--", "--list", *which], self.repo)
 
-    def _rust_tests_at(self, rev: str) -> Tuple[set, set]:
-        """Every Rust test of `rev`, and those ignored there; a listing that cannot be had is refused, since nothing
-        would be missed against an empty one."""
+    def _rust_tests(self, rev: str) -> Tuple[set, set]:
+        """Every Rust test of `rev`, which is checked out, and those ignored there; a listing that cannot be had is
+        refused, since nothing would be missed against an empty one."""
         found = []
-        with self._checked_out(rev):
-            for which in ((), ("--ignored",)):
-                code, out = self._list_rust(*which)
-                if code != 0:
-                    raise Refused(f"cargo cannot list the tests at {rev[:12]}: {_last_error(out)}")
-                found.append(cargo_listing(out))
+        for which in ((), ("--ignored",)):
+            code, out = self._list_rust(*which)
+            if code != 0:
+                raise Refused(f"cargo cannot list the tests at {rev[:12]}: {_last_error(out)}")
+            found.append(cargo_listing(out))
         if not found[0]:
             raise Refused(f"cargo does not list the tests at {rev[:12]}: it names none")
         return found[0], found[1]
@@ -917,7 +930,8 @@ class Gate:
                 report.problems.append(f"{path}: a #[cfg(test)] block changed since the red commit")
 
         # What the red commit has, which its gate held to the base's. Built as the red gate builds it: its stubs warn.
-        listed, ignored = self._rust_tests_at(red)
+        with self._checked_out(red):
+            listed, ignored = self._rust_tests(red)
         strict = {"RUSTFLAGS": "-D warnings"}
         results, problems = self._cargo(strict)
         if results is None:
