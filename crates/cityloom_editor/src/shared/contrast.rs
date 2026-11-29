@@ -714,4 +714,38 @@ mod tests {
         assert!(rule(share, ".btn.danger").contains("border-color: var(--map-bad);"));
         assert!(rule(share, "\n.confirm").contains("background: var(--warn-wash);"));
     }
+
+    /// The inspector's Remove (`.insp-actions .btn.danger`) is the danger colour as text on the panel and, under the
+    /// pointer, the panel's colour on a danger fill: one pair, read at 4.5:1 either way round, in both themes.
+    #[test]
+    fn the_danger_button_s_text_and_its_pointed_fill_clear_4_5_to_1_on_the_panel_in_both_themes() {
+        let (app, editor) = (include_str!("../../../../web/app.css"), include_str!("../../../../web/editor.css"));
+        let pick = |t: &(Option<String>, Option<String>), i: usize| if i == 0 { t.0.clone() } else { t.1.clone() }.unwrap();
+        for (theme, i) in [("light", 0), ("dark", 1)] {
+            let (danger, panel) = (pick(&token(editor, "danger"), i), pick(&token(app, "panel"), i));
+            let seen = contrast(&danger, &panel);
+            assert!(seen >= 4.5, "danger on the panel, and the panel on a danger fill under the pointer, {theme}: {seen:.2}");
+        }
+        declares(editor, ".insp-actions .btn.danger", &["color: var(--danger);"]);
+        declares(editor, ".ico.danger:hover:not(:disabled),\n.btn.danger:hover:not(:disabled)", &["background: var(--danger);", "color: var(--panel);"]);
+    }
+
+    /// The map's attribution links show their focus as a dark ring in a white halo, the same in both themes: the ring
+    /// clears 3:1 on its halo and on MapLibre's box, white when compact and half-white otherwise (over black, the
+    /// darkest the box gets).
+    #[test]
+    fn the_attribution_links_focus_ring_clears_3_to_1_on_its_halo_and_on_maplibre_s_pale_box() {
+        let app = include_str!("../../../../web/app.css");
+        let (ring, halo) = (token(app, "attrib-ring"), token(app, "attrib-halo"));
+        assert!(ring.0.is_some() && ring.0 == ring.1, "one ring for both themes: {ring:?}");
+        assert!(halo.0.is_some() && halo.0 == halo.1, "one halo for both themes: {halo:?}");
+        let (ring, halo) = (ring.0.unwrap(), halo.0.unwrap());
+        for (ground, under) in
+            [("its halo", halo), ("the compact box", "#ffffff".to_string()), ("the half-white box over black", blend("#ffffff", "#000000", 0.5))]
+        {
+            let seen = contrast(&ring, &under);
+            assert!(seen >= 3.0, "the attribution's focus ring on {ground}: {seen:.2}");
+        }
+        declares(app, ".maplibregl-ctrl-attrib a:focus-visible", &["outline: 2px solid var(--attrib-ring);", "box-shadow: 0 0 0 4px var(--attrib-halo);"]);
+    }
 }
