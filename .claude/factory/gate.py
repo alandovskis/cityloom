@@ -761,7 +761,7 @@ class Gate:
 
         def read(path: str) -> Tuple[Optional[str], Optional[str]]:
             try:
-                return self._show(base, path), self._show(head, path)
+                return self._exact(base, path), self._exact(head, path)
             except UnicodeDecodeError:
                 raise Refused(f"{path} is not text, so it cannot be compared")
 
@@ -829,6 +829,11 @@ class Gate:
     def _show(self, rev: str, path: str) -> Optional[str]:
         shown = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=self.repo, capture_output=True, text=True)
         return shown.stdout if shown.returncode == 0 else None
+
+    def _exact(self, rev: str, path: str) -> Optional[str]:
+        """As `_show`, but the blob as it is: UTF-8 whatever the locale, and no line ending translated."""
+        shown = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=self.repo, capture_output=True)
+        return shown.stdout.decode("utf-8") if shown.returncode == 0 else None
 
     def _declared_for_tests(self, rev: str, path: str) -> bool:
         """Whether a Rust file is a module its parent declares for tests alone (`#[cfg(test)] mod <name>;`)."""

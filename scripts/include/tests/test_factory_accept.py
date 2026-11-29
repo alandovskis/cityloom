@@ -295,6 +295,13 @@ class AcceptScopeGate(unittest.TestCase):
         commit(self.repo, {TOML: TOML_BASE + "\n"}, "a blank line")
         self.assertEqual(self.command()[0], 1)
 
+    def test_a_change_of_line_endings_alone_is_not_hidden(self) -> None:
+        (self.repo / TOML).write_bytes(TOML_BASE.replace("\n", "\r\n").encode())
+        git(self.repo, "-c", "core.autocrlf=false", "commit", "-q", "-am", "line endings")
+        code, out = self.command()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"problem: {TOML}: ", out)
+
     def test_a_list_that_is_not_text_is_refused(self) -> None:
         (self.repo / "tests/e2e/tiers.json").write_bytes(b"\xff\xfe")
         git(self.repo, "commit", "-q", "-am", "bytes")
