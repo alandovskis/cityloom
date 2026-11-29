@@ -78,10 +78,10 @@ Each of `bugs` is a test that fails on today's code, which the test-writer left 
 **T2. The tests gate.** It needs the database and the main checkout's `cargo-mutants` (README, **Three flows**).
 
 ```sh
-python3 "$F/gate.py" tests --repo <wt> --base "$BASE" --faults <plan file> --brief --report <scratch>/tests-report.txt
+python3 "$F/gate.py" tests --repo <wt> --base "$BASE" --faults <plan file> --brief --report <scratch>/clm-<n>/tests-r<round>-<short head>.report
 ```
 
-It prints the brief report, for the test-writer, and writes the full one, for everyone else. It takes minutes: a build of the tests, then a rebuild and a run for each fault.
+It prints the brief report, for the test-writer, and writes the full one, for everyone else. Make `<scratch>/clm-<n>/` first (the gate does not), and never write over a report: add `-2`, `-3` to the name. It takes minutes: a build of the tests, then a rebuild and a run for each fault.
 
 - `PASS`: push the branch as the App (README, **Acting on GitHub as the App**): `git -C <wt> push -u origin HEAD` with the App's credential helper. Then post `**Factory · tests** \`<HEAD sha>\``, the full report in a code block, the test-writer's `notes` and the issues filed from its `bugs`. The issue goes on to `factory-review`.
 - `FAIL`, every problem but a test that catches nothing: back to T1 with the brief report's problems, quoted.
