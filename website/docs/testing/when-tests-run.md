@@ -24,7 +24,8 @@ Its `changes` job runs `scripts/ci/ci_changes.py`, which decides what runs from 
   A page's own files in `web/` run that page's group and `@cross`, the cross-page specs. What every page loads
   (`app.css`, `boot.js`, `city.js`), the server and `crates/citymodel_builder/**`, which makes the fixtures' tiles, run
   every spec.
-- Each chosen spec runs in its tier, and a tier with no chosen spec does not run. There is no E2E job.
+- Each chosen spec runs in its tier, and a tier with no chosen spec does not run. There is no E2E job. The UI tier's
+  chosen specs are shared out over six Playwright shards, and a shard that gets no test passes.
 
 The jobs are Format, Script tests, Unit tests, Wasm type-check, Release server has no fake provider, Build for the
 browser tests, UI tests, Integration tests and Version bump, and `CI`, which gathers them.
