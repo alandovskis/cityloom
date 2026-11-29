@@ -376,6 +376,14 @@ class ChangedPaths(Repository):
             with self.subTest(repr(path)):
                 made = tree_commit(self.repo, [("100644", self.blob(), path.encode())])
                 self.assertEqual(self.changed(made), [path])
+                self.assertEqual(list(gate.Gate(self.repo)._modes(self.base, made)), [path])
+
+    def test_each_path_has_its_own_modes(self) -> None:
+        made = tree_commit(self.repo, [("100755", self.blob(), b"web/a.sh"), ("120000", self.blob(), b"web/b")])
+        self.assertEqual(
+            gate.Gate(self.repo)._modes(self.base, made),
+            {"web/a.sh": ("000000", "100755"), "web/b": ("000000", "120000")},
+        )
 
     def test_a_path_that_is_not_utf8_is_refused(self) -> None:
         made = tree_commit(self.repo, [("100644", self.blob(), b"scripts/\xff.py")])
