@@ -21,8 +21,9 @@ code or dependencies (`SITE_CONFIGURATION`), each page of the site's docs has it
 other language's page (`website/docs/` and fr-CA's), and, when the branch changes website/, the site passes the
 Documentation workflow's Prettier check and builds in both languages (a broken link fails the build).
 
-The accept-scope check passes a head the product owner may accept in the user's place: nothing it changes is protected or
-of a risky kind, and the shared lists only gain entries (accept.py has the paths and the rules).
+The accept-scope check passes a head the product owner may accept in the user's place: it changes only ordinary files of
+a feature's folders, none protected or of a risky kind, and the shared lists only gain entries (accept.py has the paths
+and the rules).
 
 The tests gate is the tests flow's (CLM-100), for an issue that asks only for tests of code that already works: there is
 no red commit, so each new test is proved by mutation instead. It passes a head when the branch changes only tests (and
@@ -766,6 +767,12 @@ class Gate:
                     report.problems.append(f"{failure}: {cause(out)}")
         return report
 
+    def _modes(self, a: str, b: str) -> Dict[str, Tuple[str, str]]:
+        """Each path changed from a to b, with git's mode of it at a and at b."""
+        # Without renames, `--raw` gives two fields a path: ":<mode> <mode> <object> <object> <status>", then the path.
+        fields = self._diff(a, b, "--raw")
+        return {path: tuple(entry.lstrip(":").split()[:2]) for entry, path in zip(fields[::2], fields[1::2])}
+
     def accept_scope(self, base: str) -> Report:
         """Whether the product owner may accept what HEAD changes since the base; what git cannot read is refused."""
 
@@ -780,11 +787,11 @@ class Gate:
             base, head = self.git("rev-parse", "--verify", f"{base}^{{commit}}"), self.git("rev-parse", "HEAD")
             if base == head or not self._is_ancestor(base, head):
                 raise Refused(f"HEAD {head[:12]} is not a commit after the base {base[:12]}")
-            changed = self._changed(base, head)
+            modes = self._modes(base, head)
         except (subprocess.CalledProcessError, OSError, UnicodeDecodeError) as why:
             detail = getattr(why, "stderr", None) or str(why)
             raise Refused(f"git cannot read the change: {detail.strip()}")
-        return Report("accept-scope", problems=accept.scope_problems(changed, read, version_only))
+        return Report("accept-scope", problems=accept.scope_problems(list(modes), read, version_only, modes))
 
     # ---- the tests flow -------------------------------------------------------------------------------------------
 

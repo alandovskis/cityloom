@@ -4,6 +4,7 @@ An accepted pull request merges with no action from the user, and merging deploy
 read or parsed is refused. A change waits for the user when it touches a path outside those a feature is made of
 (`ALLOWED`), or what the product owner is judged by (`PROTECTED`), or is of a risky kind (`RISKY`), or changes more than
 the editor's version in the Cargo files. The shared lists a feature must add itself to (`LISTS`) may only gain entries.
+So does a change that is not to an ordinary file's content: a link, a submodule or a mode.
 
 Standard library only; scripts/include/tests/test_factory_accept.py tests it.
 """
@@ -13,7 +14,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Mapping, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "ci"))
 
@@ -102,6 +103,9 @@ _CARGO_FILES = ("**/Cargo.toml", "**/Cargo.lock")
 _SPEC_MAP = "scripts/ci/spec-map.json"
 LISTS = ("scripts/ci/features.json", _SPEC_MAP, "tests/e2e/tiers.json")
 
+# git's modes of a tree entry: none (the path is not there), an ordinary file, a symbolic link and a submodule.
+_ABSENT, _FILE, _LINK, _SUBMODULE = "000000", "100644", "120000", "160000"
+
 Reader = Callable[[str], Tuple[Optional[str], Optional[str]]]
 VersionOnly = Callable[[str, str, str], bool]
 
@@ -187,9 +191,24 @@ def _list_problem(path: str, before: Optional[str], after: Optional[str]) -> Opt
     return None
 
 
-def _problem(path: str, read: Reader, version_only: VersionOnly) -> Optional[str]:
+def _mode_problem(before: str, after: str) -> Optional[str]:
+    """Why a change from one mode to another is refused. A link or a submodule brings in what no path here names, and
+    what a file may do is not a feature."""
+    if {before, after} & {_LINK, _SUBMODULE}:
+        return "a symbolic link or a submodule"
+    if before == _ABSENT:
+        return None if after == _FILE else f"a new executable, or a file of another unusual mode ({after})"
+    if after not in (before, _ABSENT):
+        return f"its mode changed, from {before} to {after}"
+    return None
+
+
+def _problem(path: str, mode: Tuple[str, str], read: Reader, version_only: VersionOnly) -> Optional[str]:
     if not path.isprintable():
         return "a path with a control or unprintable character, which no pattern can be trusted to match"
+    why = _mode_problem(*mode)
+    if why:  # before the content, which for a link is only where it points
+        return why
     if path in LISTS:  # before PROTECTED, which names the folder of two of them
         return _list_problem(path, *read(path))
     reason = _reason_in(PROTECTED, path)
@@ -209,12 +228,14 @@ def _problem(path: str, read: Reader, version_only: VersionOnly) -> Optional[str
     return None
 
 
-def scope_problems(changed: List[str], read: Reader, version_only: VersionOnly) -> List[str]:
+def scope_problems(
+    changed: List[str], read: Reader, version_only: VersionOnly, modes: Mapping[str, Tuple[str, str]]
+) -> List[str]:
     """Why the product owner may not accept a change to the files `changed`, one problem per refused path. `read(path)`
-    is the file's text at the base and at the head, None where it is absent."""
+    is the file's text at the base and at the head, None where it is absent; `modes[path]` is git's mode of it at each."""
     problems = []
     for path in sorted(changed):
-        why = _problem(path, read, version_only)
+        why = _problem(path, modes[path], read, version_only)
         if why:
             shown = path if path.isprintable() else repr(path)
             problems.append(f"{shown}: {why}")

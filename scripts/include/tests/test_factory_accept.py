@@ -35,8 +35,9 @@ LOCK_BASE = '[[package]]\nname = "cityloom_editor"\nversion = "0.1.0"\n\n[[packa
 
 
 def problems(files: dict) -> list:
-    """scope_problems over `files`: each path with its text at the base and at the head."""
-    return accept.scope_problems(sorted(files), files.__getitem__, gate.version_only)
+    """scope_problems over `files`: each path with its text at the base and at the head, an ordinary file at both."""
+    modes = dict.fromkeys(files, ("100644", "100644"))
+    return accept.scope_problems(sorted(files), files.__getitem__, gate.version_only, modes)
 
 
 def edited(path: str) -> dict:
@@ -456,6 +457,67 @@ class AcceptScopeGate(Repository):
     def test_what_git_cannot_read_is_refused(self) -> None:
         commit(self.repo, {"web/app.css": "b {}\n"}, "a feature")
         self.assertEqual(self.command("no-such-rev")[0], 2)
+
+    def assert_the_one_problem(self, path: str, reason: str) -> None:
+        code, out = self.command()
+        self.assertEqual(code, 1, out)
+        found = [line for line in out.splitlines() if line.startswith("  problem: ")]
+        self.assertEqual(len(found), 1, out)
+        self.assertTrue(found[0].startswith(f"  problem: {path}: "), out)
+        self.assertIn(reason, found[0])
+
+    def link(self, path: str, target: str) -> None:
+        (self.repo / path).unlink(missing_ok=True)
+        (self.repo / path).symlink_to(target)
+
+    def commit_all(self) -> str:
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "a change")
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def test_a_symbolic_link_refuses(self) -> None:
+        for path in ["web/app.css", "tests/e2e/tiers.json", "web/new.css"]:
+            with self.subTest(path):
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                self.link(path, "../scripts/a.py")
+                self.commit_all()
+                self.assert_the_one_problem(path, "symbolic link")
+
+    def test_a_symbolic_link_taken_away_refuses(self) -> None:
+        self.link("web/link.css", "app.css")
+        self.base = self.commit_all()
+        (self.repo / "web/link.css").unlink()
+        self.commit_all()
+        self.assert_the_one_problem("web/link.css", "symbolic link")
+
+    def test_a_submodule_set_to_be_ignored_refuses(self) -> None:
+        ignored = '[submodule "s"]\n\tpath = web/s\n\turl = ./s\n\tignore = all\n'
+        self.base = commit(self.repo, {".gitmodules": ignored}, "a submodule's settings")
+        git(self.repo, "reset", "-q", "--hard", tree_commit(self.repo, [("160000", self.base, b"web/s")]))
+        self.assert_the_one_problem("web/s", "submodule")
+
+    def test_a_change_of_mode_refuses(self) -> None:
+        for before, after in [(0o644, 0o755), (0o755, 0o644)]:
+            with self.subTest(oct(after)):
+                (self.repo / "web/app.css").chmod(before)
+                git(self.repo, "add", "-A")
+                git(self.repo, "commit", "-q", "--allow-empty", "-m", "the mode before")
+                self.base = git(self.repo, "rev-parse", "HEAD")
+                (self.repo / "web/app.css").chmod(after)
+                self.commit_all()
+                self.assert_the_one_problem("web/app.css", "mode")
+
+    def test_a_new_executable_refuses(self) -> None:
+        (self.repo / "web/run.sh").write_text("echo\n", encoding="utf-8")
+        (self.repo / "web/run.sh").chmod(0o755)
+        self.commit_all()
+        self.assert_the_one_problem("web/run.sh", "executable")
+
+    def test_new_files_and_executables_that_stay_so_pass(self) -> None:
+        (self.repo / "web/app.css").chmod(0o755)
+        self.base = self.commit_all()
+        commit(self.repo, {"web/app.css": "b {}\n", "web/new.css": "c {}\n"}, "a feature")
+        self.assertEqual(self.command()[0], 0)
 
     def test_the_version_files_are_the_other_gates(self) -> None:
         self.assertEqual(accept.VERSION_FILES, gate.VERSION_FILES)
