@@ -68,6 +68,12 @@ PROTECTED = (
     ("**/.prettierignore", _TOOLS),
     ("**/.gitattributes", _TOOLS),
     ("**/.gitmodules", _TOOLS),
+    ("**/prettier.config.*", _TOOLS),
+    ("**/jsconfig*.json", _TOOLS),
+    ("**/.ignore", _TOOLS),
+    ("**/.editorconfig", _TOOLS),
+    ("**/clippy.toml", _TOOLS),
+    ("**/.clippy.toml", _TOOLS),
 )
 
 _ACCOUNTS = "accounts, sign-in, sharing or sync"
@@ -86,9 +92,17 @@ RISKY = (
     (f"{_EDITOR}/src/account/**", _ACCOUNTS),
     (f"{_EDITOR}/src/share/**", _ACCOUNTS),
     (f"{_EDITOR}/src/sync/**", _ACCOUNTS),
+    # Their code runs in the deploy job, while it holds RAILWAY_TOKEN.
+    ("crates/citymodel_builder/**", _DEPLOYMENT),
+    ("crates/cityloom_model/**", _DEPLOYMENT),
+    ("**/node_modules/**", _DEPENDENCIES),
+    ("web/vendor/**", _DEPENDENCIES),
+    ("web/pkg/**", "what the build makes"),
     ("**/package.json", _DEPENDENCIES),
     ("**/package-lock.json", _DEPENDENCIES),
+    ("**/package.yaml", _DEPENDENCIES),
     ("**/rustfmt.toml", _DEPENDENCIES),
+    ("**/.rustfmt.toml", _DEPENDENCIES),
     ("deploy/**", _DEPLOYMENT),
     ("dockerfiles/**", _DEPLOYMENT),
     ("**/railway*", _DEPLOYMENT),

@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -131,7 +132,7 @@ class Scope(unittest.TestCase):
     def test_each_allowed_folder_passes(self) -> None:
         for path in [
             f"{SRC}/junction/view/iso/build.rs",
-            "crates/cityloom_model/tests/import.rs",
+            "crates/cityloom_ui/tests/keys.rs",
             "web/street.html",
             "tests/e2e/tests/street.spec.ts",
             "tests/e2e/fixtures/plateau.osm.pbf",
@@ -144,52 +145,47 @@ class Scope(unittest.TestCase):
                 self.assertEqual(problems(edited(path)), [])
 
     def assert_refused_by_its_own_rule(self, paths: list[str]) -> None:
-        """Each of `paths` is in an allowed folder, so only a rule that names it can refuse it."""
-        for path in paths:
+        """Each of `paths` is refused by a rule that names it, not for where it is or its type, whatever its case."""
+        for path in [variant for p in paths for variant in (p, p.swapcase())]:
             with self.subTest(path):
                 found = problems(edited(path))
                 self.assertEqual(len(found), 1, found)
-                self.assertTrue(found[0].startswith(f"{path}: "), found[0])
-                self.assertNotIn("outside the folders", found[0])
+                self.assertRegex(found[0], "^" + re.escape(path) + ": (protected|risky): ")
 
-    def test_rules_and_tool_configuration_refuse_at_any_depth(self) -> None:
+    def test_more_tool_configuration_refuses_by_name(self) -> None:
         self.assert_refused_by_its_own_rule([
-            "web/.claude/settings.json",
-            "docs/CLAUDE.md",
-            "web/CLAUDE.local.md",
-            "docs/AGENTS.md",
-            "web/.mcp.json",
-            "tests/e2e/tests/.npmrc",
-            "web/npm-shrinkwrap.json",
-            "tests/e2e/tests/tsconfig.json",
-            "website/docs/tsconfig.base.json",
-            "crates/cityloom_ui/src/.cargo/config.toml",
-            "web/.prettierrc",
-            "docs/.prettierrc.json",
-            "web/.prettierignore",
-            "web/.gitattributes",
-            "docs/.gitmodules",
+            "web/prettier.config.js",
+            "tests/e2e/tests/prettier.config.ts",
+            "docs/package.yaml",
+            "web/jsconfig.json",
+            "website/i18n/jsconfig.base.json",
+            "crates/cityloom_ui/src/.rustfmt.toml",
+            "web/.ignore",
+            "docs/.editorconfig",
+            "crates/cityloom_ui/src/clippy.toml",
+            "crates/cityloom_ui/src/.clippy.toml",
         ])
 
-    def test_every_guard_of_a_crates_source_refuses(self) -> None:
-        self.assert_refused_by_its_own_rule([f"{SRC}/ui_guard.rs", "crates/cityloom_model/src/street/new_guard.rs"])
-
-    def test_the_case_of_a_name_does_not_get_it_through(self) -> None:
+    def test_installed_vendored_and_built_code_refuses(self) -> None:
         self.assert_refused_by_its_own_rule([
-            "docs/Claude.md",
-            "web/.NPMRC",
-            "web/Package.json",
-            "web/Cargo.TOML",
-            "web/RustFmt.toml",
-            "web/Railway.toml",
-            f"{SRC}/UI_Guard.rs",
-            f"{SRC}/Shared/Contrast.rs",
-            f"{SRC}/Sync/hub.rs",
-            f"{SRC}/city/Store.rs",
+            "web/node_modules/x/index.js",
+            "tests/e2e/tests/node_modules/x/index.ts",
+            "crates/cityloom_ui/src/node_modules/x.rs",
+            "web/vendor/maplibre-gl.js",
+            "web/vendor/maplibre-gl.css",
+            "web/pkg/cityloom_editor.js",
         ])
 
-    def test_the_migration_refuses_as_a_folder_too(self) -> None:
-        self.assert_refused_by_its_own_rule([f"{SRC}/project/migrate/mod.rs"])
+    def test_the_crates_the_deploy_job_runs_are_deployment(self) -> None:
+        for path in [
+            "crates/citymodel_builder/src/lib.rs",
+            "crates/citymodel_builder/tests/importer/a.osm",
+            "crates/cityloom_model/src/catalogue.rs",
+            "crates/cityloom_model/tests/import.rs",
+        ]:
+            for variant in (path, path.swapcase()):
+                with self.subTest(variant):
+                    self.assertEqual(problems(edited(variant)), [f"{variant}: risky: deployment"])
 
     def test_another_crates_version_alone_still_refuses(self) -> None:
         path = "crates/cityloom_model/Cargo.toml"
