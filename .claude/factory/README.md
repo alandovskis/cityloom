@@ -123,7 +123,7 @@ Everything the line knows, it reads back each pass from three places, so stoppin
 | `**Factory · green** \`<sha>\`` | factory-build (or factory-evidence step 5, through its gate) | the green gate passed at `<sha>`, and the branch was pushed. Directly under the header, any `Fixes rejection: <k>` lines (`factory-build`, **The `Fixes rejection:` lines**) |
 | `**Factory · docs** \`<sha>\`` | factory-build (docs flow) | the docs gate passed at `<sha>`, and the branch was pushed: the docs flow's green |
 | `**Factory · tests** \`<sha>\`` | factory-build (tests flow) | the tests gate passed at `<sha>`, with its report (each new test and the faults it caught), and the branch was pushed: the tests flow's green. After a rebase that kept the proof, it names the head the faults ran at |
-| `**Factory · review <k>: pass** \`<sha>\`` or `**Factory · review <k>: findings** \`<sha>\`` | factory-review | round `<k>`'s verdict on `<sha>`, and its findings |
+| `**Factory · review <k>: pass** \`<sha>\`` or `**Factory · review <k>: findings** \`<sha>\`` | factory-review | round `<k>`'s verdict on `<sha>`, and its findings. `k` counts the rounds since the last pass or rejection (`factory-review` step 1), so it repeats: wherever the latest `review` record is meant, it is the newest by `createdAt`, whatever its `k` |
 | `**Factory · PR** <url>` | factory-evidence | the PR is open, with its evidence |
 | `**Factory · judging** \`<sha>\`` | factory-accept | a product owner's judgment of `<sha>` is about to be dispatched. Until a later record resolves it, it is unfinished, and the PR is never judged again: it is deferred. It is no approval |
 | `**Factory · judging void** \`<sha>\`` | factory-accept | that dispatch got no reply at all from the agent |

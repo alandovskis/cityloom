@@ -9,7 +9,7 @@ Captures the evidence for one reviewed CityLoom branch, has the `evidence-check`
 
 ## 1. Capture
 
-The head must be the one the latest `**Factory · review <k>: pass**` record names; otherwise go back to `factory-review`. The one exception is step 5 capturing again a head that moved after that pass without owing a review (README, **Where an issue is**, step 3): it is captured as it stands. Write every capture to a new scratch folder outside the worktree, numbered in order, each with a caption saying the action and the result seen:
+The head must be the one the latest `**Factory · review <k>: pass**` record names (the newest by `createdAt`: `k` repeats, so a higher one is not later); otherwise go back to `factory-review`. The one exception is step 5 capturing again a head that moved after that pass without owing a review (README, **Where an issue is**, step 3): it is captured as it stands. Write every capture to a new scratch folder outside the worktree, numbered in order, each with a caption saying the action and the result seen:
 
 1. **Red**: the `**Factory · red**` record's gate report, as a text file: the new tests, each failing. A rejection round may have added another red record: capture each one's report.
 2. **Green**: the `**Factory · green**` record's gate report for the head, as a text file: every test passing. When the change has new Rust tests, add `cargo test <each new test>` run at the head, its output as a text file.
