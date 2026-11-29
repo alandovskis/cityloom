@@ -2005,6 +2005,272 @@ class ResolvedGate(unittest.TestCase):
         git(self.repo, "config", "color.diff", "always")
         self.test_a_dropped_guard_line_fails()
 
+    # ---- checks only a resolution is held to ------------------------------------------------------------------------
+
+    def test_a_check_the_other_gates_leave_free_may_not_be_changed_by_a_resolution(self):
+        changed = {
+            "justfile": "test:\n    true\n",
+            "tests/e2e/playwright.config.ts": "export default { testIgnore: /.*/ };\n",
+            "package.json": '{"scripts": {"test": "true"}}\n',
+            "tests/e2e/package.json": '{"scripts": {"test": "true"}}\n',
+            "sonar-project.properties": "sonar.exclusions=**\n",
+            "crates/cityloom_editor/src/ui_guard.rs": "pub fn nothing() {}\n",
+            "crates/m/src/deep/new_guard.rs": "pub fn nothing() {}\n",
+            ".cargo/config.toml": '[target.x]\nrunner = "true"\n',
+            "crates/m/.cargo/config": '[target.x]\nrunner = "true"\n',
+            ".prettierignore": "**\n",
+            "rust-toolchain.toml": '[toolchain]\nchannel = "nightly"\n',
+            "rust-toolchain": "nightly\n",
+            "rustfmt.toml": "disable_all_formatting = true\n",
+            "dockerfiles/rust.Dockerfile": "FROM scratch\n",
+            "crates/m/build.rs": "fn main() {}\n",
+        }
+        for path, content in changed.items():
+            with self.subTest(path):
+                found = self.problems({"web/app.css": "b {}\n"}, {"web/other.css": "c {}\n"}, {path: content, "web/app.css": "b {}\n"})
+                self.assertEqual(found, [self.differs(path)])
+        # The other gates are as they were.
+        for path in ("justfile", "package.json", "sonar-project.properties", "crates/m/build.rs"):
+            self.assertFalse(gate.is_guarded(path))
+
+    def test_both_sides_changes_to_such_a_check_may_both_be_kept(self):
+        lines = "".join(f"r{n}:\n    run {n}\n" for n in range(6))
+        self.old_base = self.side(self.old_base, {"justfile": lines}, "recipes")
+        mine, theirs = lines.replace("run 1", "run mine"), lines.replace("run 4", "run theirs")
+        both = mine.replace("run 4", "run theirs")
+        self.assertEqual(self.problems({"justfile": mine}, {"justfile": theirs}, {"justfile": both}), [])
+
+    # ---- a Cargo.toml's test switches -------------------------------------------------------------------------------
+
+    MANIFEST = "crates/m/Cargo.toml"
+    PACKAGE = '[package]\nname = "m"\nversion = "0.1.0"\n'
+    DEPENDENCIES = '\n[dependencies]\na = "1"\nb = "1"\nc = "1"\nd = "1"\ne = "1"\n'
+    TARGET = '\n[[test]]\nname = "api"\npath = "tests/api.rs"\n'
+
+    def with_manifest(self, text: str | None = None) -> str:
+        text = text or self.PACKAGE + self.DEPENDENCIES + self.TARGET
+        self.old_base = self.side(self.old_base, {self.MANIFEST: text}, "a manifest")
+        return text
+
+    def assert_never_passes(self, branch, main, resolution) -> None:
+        """Without tomllib the gate cannot read the switches, and refuses; with it, it says the manifest differs."""
+        self.build(branch, main, resolution)
+        with redirect_stderr(io.StringIO()):
+            if gate.tomllib is None:
+                with self.assertRaisesRegex(gate.Refused, "tomllib"):
+                    gate.Gate(self.repo).resolved(self.base, self.old)
+            else:
+                self.assertEqual(gate.Gate(self.repo).resolved(self.base, self.old).problems, [self.differs(self.MANIFEST)])
+
+    def test_a_test_switch_the_resolution_turns_never_passes(self):
+        start = self.with_manifest()
+        switched = {
+            "lib test": start + "\n[lib]\ntest = false\n",
+            "lib harness": start + "\n[lib]\nharness = false\n",
+            "lib doctest": start + "\n[lib]\ndoctest = false\n",
+            "inline": "lib = { test = false }\n" + start,
+            "autotests": start.replace('version = "0.1.0"\n', 'version = "0.1.0"\nautotests = false\n'),
+            "a bin": start + '\n[[bin]]\nname = "tool"\ntest = false\n',
+            "required features": start + 'required-features = ["never"]\n',
+            "a target's path": start.replace("tests/api.rs", "tests/empty.rs"),
+            "a target removed": start.replace(self.TARGET, ""),
+            "a target added": start + '\n[[test]]\nname = "other"\n',
+        }
+        for case, text in switched.items():
+            with self.subTest(case):
+                self.assert_never_passes({"web/app.css": "b {}\n"}, {"web/other.css": "c {}\n"}, {self.MANIFEST: text})
+
+    def test_a_switch_hidden_in_a_resolved_dependency_conflict_never_passes(self):
+        start = self.with_manifest()
+        mine, theirs = start.replace('a = "1"\n', 'a = "1"\nmine = "1"\n'), start.replace('a = "1"\n', 'a = "1"\ntheirs = "1"\n')
+        both = start.replace('a = "1"\n', 'a = "1"\nmine = "1"\ntheirs = "1"\n')
+        self.assert_never_passes({self.MANIFEST: mine}, {self.MANIFEST: theirs}, {self.MANIFEST: both + "\n[lib]\ntest = false\n"})
+
+    def test_a_switch_both_sides_changed_their_own_way_never_passes(self):
+        start = self.with_manifest()
+        mine, theirs = start + 'required-features = ["mine"]\n', start + 'required-features = ["theirs"]\n'
+        for taken in (mine, theirs, start):
+            with self.subTest(taken):
+                self.assert_never_passes({self.MANIFEST: mine}, {self.MANIFEST: theirs}, {self.MANIFEST: taken})
+
+    def test_a_manifest_git_merges_cleanly_needs_no_reading(self):
+        start = self.with_manifest()
+        mine, theirs = start.replace('b = "1"', 'b = "2"'), start.replace('e = "1"', 'e = "2"')
+        with mock.patch.object(gate, "tomllib", None):
+            self.assertEqual(self.problems({self.MANIFEST: mine}, {self.MANIFEST: theirs}, self.cherry_pick), [])
+
+    def test_a_manifest_that_is_one_sides_needs_no_reading(self):
+        start = self.with_manifest()
+        mine = start + "\n[lib]\ndoctest = false\n"
+        with mock.patch.object(gate, "tomllib", None):
+            self.assertEqual(self.problems({self.MANIFEST: mine}, {"web/other.css": "c {}\n"}, {self.MANIFEST: mine}), [])
+
+    def test_without_tomllib_a_hand_resolved_manifest_is_refused(self):
+        start = self.with_manifest()
+        mine, theirs = start.replace('b = "1"', 'b = "2"'), start.replace('b = "1"', 'b = "3"')
+        self.build({self.MANIFEST: mine}, {self.MANIFEST: theirs}, {self.MANIFEST: start.replace('b = "1"', 'b = "4"')})
+        with mock.patch.object(gate, "tomllib", None):
+            self.assert_refused(self.base, self.old, "tomllib")
+
+    @unittest.skipIf(gate.tomllib is None, "reading a manifest needs tomllib (Python 3.11)")
+    def test_a_dependency_conflict_resolved_by_hand_passes(self):
+        start = self.with_manifest()
+        mine, theirs = start.replace('a = "1"\n', 'a = "1"\nmine = "1"\n'), start.replace('a = "1"\n', 'a = "1"\ntheirs = "1"\n')
+        both = start.replace('a = "1"\n', 'a = "1"\nmine = "1"\ntheirs = "1"\n')
+        self.assertEqual(self.problems({self.MANIFEST: mine}, {self.MANIFEST: theirs}, {self.MANIFEST: both}), [])
+
+    @unittest.skipIf(gate.tomllib is None, "reading a manifest needs tomllib (Python 3.11)")
+    def test_each_sides_own_switches_are_kept(self):
+        start = self.with_manifest()
+        doctest, harness = "\n[lib]\ndoctest = false\n", 'harness = false\n'
+        mine = start + doctest
+        theirs = start + harness  # the [[test]] entry is the last table
+        both = start + harness + doctest
+        branch, main = {self.MANIFEST: mine}, {self.MANIFEST: theirs}
+        self.assertEqual(self.problems(branch, main, {self.MANIFEST: both}), [])
+        for dropped in (start + harness, start + doctest):
+            with self.subTest(dropped):
+                self.assertEqual(self.problems(branch, main, {self.MANIFEST: dropped}), [self.differs(self.MANIFEST)])
+
+    @unittest.skipIf(gate.tomllib is None, "reading a manifest needs tomllib (Python 3.11)")
+    def test_a_manifest_that_cannot_be_parsed_fails(self):
+        start = self.with_manifest()
+        for broken in (start + "[lib\n", start.encode() + b"# \xff\n"):
+            with self.subTest(broken):
+                found = self.problems({"web/app.css": "b {}\n"}, {"web/other.css": "c {}\n"}, {self.MANIFEST: broken})
+                self.assertTrue(
+                    any(p.startswith(f"{self.MANIFEST}: its test switches cannot be read: ") for p in found), found
+                )
+
+    # ---- history that is not as it reads ----------------------------------------------------------------------------
+
+    def dropped_test(self) -> None:
+        """main adds a test and the resolution drops it."""
+        theirs = a_test("theirs", "check(4);")
+        self.build({"web/app.css": "b {}\n"}, {STREET: street(KEEPS, theirs)}, {STREET: street(KEEPS), "web/app.css": "b {}\n"})
+
+    def resolved(self) -> list[str]:
+        with redirect_stderr(io.StringIO()):
+            return gate.Gate(self.repo).resolved(self.base, self.old).problems
+
+    def test_a_replace_ref_does_not_hide_what_main_had(self):
+        self.dropped_test()
+        fake = git(self.repo, "commit-tree", "HEAD^{tree}", "-p", self.old_base, "-m", "fake")
+        git(self.repo, "replace", self.base, fake)
+        self.assert_problem(self.resolved(), self.unlike(STREET, "theirs"))
+        self.assertNotIn("GIT_NO_REPLACE_OBJECTS", os.environ)
+
+    def test_a_replace_ref_does_not_reach_the_version_check(self):
+        self.build({"web/app.css": "b {}\n"}, {"web/other.css": "c {}\n"}, {TOML: toml("0.2.0"), "web/app.css": "b {}\n"})
+        fake_tree = git(self.repo, "rev-parse", "HEAD:" + TOML)
+        git(self.repo, "replace", git(self.repo, "rev-parse", f"{self.base}:{TOML}"), fake_tree)
+        found = self.resolved()
+        self.assertTrue(any(p.startswith("`scripts/check-version.sh --unchanged ") for p in found), found)
+
+    def test_a_grafts_file_is_refused(self):
+        self.dropped_test()
+        grafts = self.repo / ".git" / "info" / "grafts"
+        grafts.parent.mkdir(exist_ok=True)
+        grafts.write_text(f"{self.base} {self.old_base}\n", encoding="utf-8")
+        self.assert_refused(self.base, self.old, "grafts")
+
+    # ---- a whole file switched off --------------------------------------------------------------------------------
+
+    def test_an_inner_attribute_that_switches_a_file_off_fails(self):
+        for attribute in ("#![cfg(any())]\n", "#![cfg_attr(all(), cfg(any()))]\n", "//! Notes.\n#! [ cfg (\n    any()\n) ]\n"):
+            with self.subTest(attribute):
+                found = self.problems(
+                    {"web/app.css": "b {}\n"},
+                    {"web/other.css": "c {}\n"},
+                    {STREET: attribute + street(KEEPS), "web/app.css": "b {}\n"},
+                )
+                self.assertEqual(found, [self.differs(STREET)])
+
+    def test_an_inner_attribute_inside_a_module_of_the_file_fails(self):
+        wrapped = "mod inner {\n    #![cfg(any())]\n}\n"
+        found = self.problems(
+            {"web/app.css": "b {}\n"}, {"web/other.css": "c {}\n"}, {STREET: street(KEEPS, before=wrapped), "web/app.css": "b {}\n"}
+        )
+        self.assertEqual(found, [self.differs(STREET)])
+
+    def test_a_sides_own_inner_attribute_may_be_kept(self):
+        attribute = '#![cfg_attr(feature = "x", allow(dead_code))]\n'
+        mine = a_test("mine", "check(3);")
+        self.assertEqual(
+            self.problems({STREET: street(KEEPS, mine)}, {STREET: attribute + street(KEEPS)}, self.cherry_pick), []
+        )
+
+    # ---- a merge git itself completes -----------------------------------------------------------------------------
+
+    def cherry_pick(self) -> None:
+        git(self.repo, "cherry-pick", "-n", self.old)
+
+    def same_guard_line_on_both_sides(self):
+        names = [f"e{n}" for n in range(12)]
+        self.old_base = self.side(self.old_base, {GUARD: guard(*names)}, "entries")
+
+        def having(*after: tuple[int, str]) -> str:
+            entries = list(names)
+            for at, entry in sorted(after, reverse=True):
+                entries.insert(at, entry)
+            return guard(*entries)
+
+        return {GUARD: having((2, "same"), (10, "mine"))}, {GUARD: having((2, "same"), (6, "theirs"))}
+
+    def same_test_import_on_both_sides(self):
+        tests = [a_test(f"t{n}", f"check({n + 1});") for n in range(6)]
+        self.old_base = self.side(self.old_base, {STREET: street(*tests)}, "tests")
+        use = "    use super::*;\n"
+        mine = street(*tests, a_test("mine", "check(8);"), helper=use + HELPER)
+        theirs = street(*tests[:3], a_test("theirs", "check(9);"), *tests[3:], helper=use + HELPER)
+        return {STREET: mine}, {STREET: theirs}
+
+    def test_both_adding_the_same_guard_line_among_their_own_passes(self):
+        self.assertEqual(self.problems(*self.same_guard_line_on_both_sides(), self.cherry_pick), [])
+
+    def test_both_adding_the_same_test_code_line_among_their_own_passes(self):
+        self.assertEqual(self.problems(*self.same_test_import_on_both_sides(), self.cherry_pick), [])
+
+    def test_a_merged_guard_with_a_line_dropped_still_fails(self):
+        branch, main = self.same_guard_line_on_both_sides()
+        for dropped in ("same", "mine", "theirs", "e4"):
+            with self.subTest(dropped):
+
+                def weakened():
+                    self.cherry_pick()
+                    path = self.repo / GUARD
+                    path.write_text(path.read_text().replace(f'    "{dropped}",\n', ""), encoding="utf-8")
+
+                self.assertEqual(self.problems(branch, main, weakened), [self.differs(GUARD)])
+
+    def test_merged_test_code_that_is_weakened_still_fails(self):
+        branch, main = self.same_test_import_on_both_sides()
+        for old, new in (("assert!(n > 0);", ""), ("    use super::*;\n", "")):
+            with self.subTest(old):
+
+                def weakened():
+                    self.cherry_pick()
+                    path = self.repo / STREET
+                    path.write_text(path.read_text().replace(old, new), encoding="utf-8")
+
+                self.assertEqual(self.problems(branch, main, weakened), [self.differs(STREET)])
+
+    def test_only_a_merge_with_no_conflict_is_one(self):
+        g = gate.Gate(self.repo)
+        self.assertEqual(g._clean_merge("a\nb\nc\n", "mine\nb\nc\n", "a\nb\ntheirs\n"), "mine\nb\ntheirs\n")
+        self.assertIsNone(g._clean_merge("a\n", "mine\n", "theirs\n"))  # conflicted
+        self.assertIsNone(g._clean_merge("a\x00\n", "a\x00\n", "a\x00\n"))  # git takes it for binary
+
+    def test_a_merge_that_conflicts_never_counts(self):
+        branch = {GUARD: guard("street", "mine", "map", "shared")}
+        main = {GUARD: guard("street", "theirs", "map", "shared")}
+
+        def markers():
+            # git's own conflicted result, as `merge-file` writes it, committed as it is.
+            subprocess.run(["git", "cherry-pick", "-n", self.old], cwd=self.repo, capture_output=True)
+
+        self.assert_problem(self.problems(branch, main, markers), self.differs(GUARD))
+
     # ---- rules 3 and 4 --------------------------------------------------------------------------------------------
 
     def test_a_conflict_marker_fails(self):
@@ -2031,6 +2297,18 @@ class ResolvedGate(unittest.TestCase):
         found = self.problems({"web/app.css": "b {}\n"}, {"web/other.css": "c {}\n"}, {TOML: toml("0.2.0"), "web/app.css": "b {}\n"})
         self.assertEqual(len(found), 1, found)
         self.assertTrue(found[0].startswith(f"`scripts/check-version.sh --unchanged {self.base}` fails: "), found[0])
+
+    def test_a_raised_version_is_told_as_one_without_tomllib(self):
+        with mock.patch.object(gate, "tomllib", None):
+            self.test_a_raised_version_fails()
+
+    def test_a_raised_version_hides_no_other_change_to_a_manifest(self):
+        switched = toml("0.2.0") + "\n[lib]\ntest = false\n"
+        spread = toml().replace('"0.1.0"', '"0.2.0\n[lib]\ntest = false\n"')
+        for text in (switched, spread):
+            with self.subTest(text), mock.patch.object(gate, "tomllib", None):
+                self.build({"web/app.css": "b {}\n"}, {"web/other.css": "c {}\n"}, {TOML: text, "web/app.css": "b {}\n"})
+                self.assert_refused(self.base, self.old, "tomllib")
 
     # ---- what is refused ------------------------------------------------------------------------------------------
 

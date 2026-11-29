@@ -54,16 +54,21 @@ left it (a Rust test function or a Playwright test, by file, name and text, attr
 every guarded file, the `#[cfg(test)]` items of every other Rust file (with the attributes above them) and the whole of
 a file declared for tests is the branch's where main left it alone, main's where the branch left it alone or both made it
 the same, and otherwise differs from main's by the same lines added and removed as the branch's own change (git's
-minimal diff, so a line moved counts), with the mode that change gives it; no file changed from main's holds a conflict
-marker, and one that is neither side's is an ordinary file of UTF-8 text; and the version line is the new base's. It
-runs no test: the flow's own gates follow it.
+minimal diff, so a line moved counts), or is what `git merge-file` makes of the two with no conflict, with the mode the
+branch's change gives it. A file's inner `cfg` and `cfg_attr` attributes count with its test code. So judged too, for
+this gate alone, are what else decides what a check runs (`RESOLVED_CHECKS`); of each other Cargo.toml only the test
+switches are, each three ways by itself (read with tomllib; without it, a Cargo.toml that is neither a side's nor git's
+clean merge, its version line aside, is refused). No file changed from main's holds a conflict marker, and one that is neither side's is an
+ordinary file of UTF-8 text; and the version line is the new base's. It reads the history as it was made: replace refs
+are off, and a grafts file is refused. It runs no test: the flow's own gates follow it.
 
 The red, green and tests gates need DATABASE_URL (the server's tests); the docs and resolved gates, accept-scope and
 verdict do not.
 Exit 0 passes, 1 fails with the problems listed, 2 refuses to run (a dirty worktree, a red commit not in the history, no
 database, no pinned cargo-mutants, a fault left by a stopped run, a verdict file that cannot be read as JSON, a
 scratch folder that is not a directory, or is in or around the worktree; for resolved, a HEAD not after the new base, an
-`--old` already on it, with no commit of its own or with no single merge base with it, or a history git cannot read).
+`--old` already on it, with no commit of its own or with no single merge base with it, a grafts file, a Cargo.toml it
+needs tomllib to read and has none, or a history git cannot read).
 Standard library only; scripts/include/tests/test_factory_gate.py tests it, and test_factory_accept.py accept-scope
 and verdict.
 """
@@ -88,6 +93,11 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
+
+try:
+    import tomllib  # Python 3.11 and later; without it a hand-resolved Cargo.toml is refused, never passed unread
+except ImportError:
+    tomllib = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "ci"))
 
@@ -123,6 +133,24 @@ GUARDED = TEST_FILES + (
     "crates/cityloom_editor/src/layout_guard.rs",
     "crates/cityloom_editor/src/dependency_guard.rs",
     "crates/cityloom_editor/src/shared/contrast.rs",
+)
+
+# What else decides what a check runs or lets pass. Only a conflict's resolution is held to these (`resolved`): a branch's
+# own change to one is reviewed like any other, but resolving a conflict is no occasion to make one.
+RESOLVED_CHECKS = (
+    "justfile",
+    "package.json",
+    "tests/e2e/package.json",
+    "tests/e2e/playwright.config.ts",
+    "sonar-project.properties",
+    "crates/*/src/**/*_guard.rs",
+    "crates/*/build.rs",
+    "dockerfiles/**",
+    "**/.cargo/**",
+    "**/.prettierignore",
+    "**/rust-toolchain*",
+    "**/rustfmt.toml",
+    "**/.rustfmt.toml",
 )
 
 # What the Documentation workflow (.github/workflows/docs.yml) runs, from tests/e2e/ and website/ (test_factory_gate.py checks they agree).
@@ -307,19 +335,38 @@ def _above_attributes(src: str, mask: List[bool], start: int) -> int:
                 if depth == 0:
                     break
             at -= 1
-        hash_at = at - 2 if src[:at].endswith("!") else at - 1
-        if hash_at < 0 or src[hash_at] != "#":
+        if not src[:at].endswith("#"):  # not an attribute, or an inner one (`#![…]`), which is what holds it's
             return start
-        start = hash_at
+        start = at - 1
+
+
+_INNER_CFG = re.compile(r"#\s*!\s*\[\s*cfg(?:_attr)?\b")
 
 
 def items_for_tests(src: str) -> List[str]:
-    """The text of each item built only for tests (`faults.test_items`), with the attributes above its `#[cfg(test)]`
-    too: one of them can switch the whole item off. The items are found in the code alone: a `#[cfg(` in a comment or a
-    string would otherwise be read to the next `)]`, taking a real attribute with it."""
+    """What decides a Rust file's tests: each inner `cfg` or `cfg_attr` attribute (`#![…]` can switch off the file or
+    module it is in), then the text of each item built only for tests (`faults.test_items`), with the attributes above
+    its `#[cfg(test)]` too, which can switch the item off. Both are found in the code alone: a `#[cfg(` in a comment or
+    a string would otherwise be read to the next `)]`, taking a real attribute with it."""
     mask = fl.code_mask(src)
     code = "".join(c if is_code else " " for c, is_code in zip(src, mask))
-    return [src[_above_attributes(src, mask, start) : end] for start, end in fl.test_items(code, mask)]
+    spans = [(_above_attributes(src, mask, start), end) for start, end in fl.test_items(code, mask)]
+    inner = [
+        src[found.start() : _bracket_end(code, found.start())]
+        for found in _INNER_CFG.finditer(code)
+        if not any(start <= found.start() < end for start, end in spans)
+    ]
+    return inner + [src[start:end] for start, end in spans]
+
+
+def _bracket_end(code: str, start: int) -> int:
+    """Where the first `[` at or after `start` is closed, in code with its comments and strings blanked."""
+    depth = 0
+    for at in range(code.index("[", start), len(code)):
+        depth += {"[": 1, "]": -1}.get(code[at], 0)
+        if depth == 0:
+            return at + 1
+    return len(code)
 
 
 # ---- judging --------------------------------------------------------------------------------------------------------
@@ -369,6 +416,59 @@ def judge_kept(listed: set, ignored: set, results: Dict[str, str]) -> List[str]:
         elif skipped[name] > skipped_before[name]:
             problems.append(f"Rust: the test {name} is ignored")
     return problems
+
+
+@contextmanager
+def _history_as_made() -> Iterator[None]:
+    """Has every git command run inside, those of the scripts the gate runs too, read each object as it was made:
+    `git replace` puts another in its place for all who share the repository's refs."""
+    saved = os.environ.get("GIT_NO_REPLACE_OBJECTS")
+    os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
+    try:
+        yield
+    finally:
+        if saved is None:
+            del os.environ["GIT_NO_REPLACE_OBJECTS"]
+        else:
+            os.environ["GIT_NO_REPLACE_OBJECTS"] = saved
+
+
+_TARGET_SWITCHES = ("test", "harness", "doctest", "required-features")
+
+
+def test_switches(manifest: dict) -> Dict[str, List[str]]:
+    """What of a parsed Cargo.toml says which tests are built and run, by name: `autotests`, each target's switches, and
+    each `[[test]]` entry whole. Raises ValueError for a manifest not shaped as one."""
+    found: Dict[str, List[str]] = {}
+
+    def table(value: object, name: str) -> dict:
+        if not isinstance(value, dict):
+            raise ValueError(f"{name} is not a table")
+        return value
+
+    def note(name: str, value: object) -> None:
+        found.setdefault(name, []).append(json.dumps(value, sort_keys=True, default=str))
+
+    for name in ("package", "project"):
+        package = table(manifest.get(name, {}), name)
+        if "autotests" in package:
+            note(f"{name}.autotests", package["autotests"])
+    targets = [("lib", table(manifest.get("lib", {}), "lib"))]
+    for kind in ("bin", "example", "bench", "test"):
+        entries = manifest.get(kind, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"{kind} is not a list of tables")
+        for entry in entries:
+            label = f"{kind}[{table(entry, kind).get('name')}]"
+            if kind == "test":
+                note(label, entry)
+            else:
+                targets.append((label, entry))
+    for label, target in targets:
+        for key in _TARGET_SWITCHES:
+            if key in target:
+                note(f"{label}.{key}", target[key])
+    return found
 
 
 # ---- running --------------------------------------------------------------------------------------------------------
@@ -932,7 +1032,14 @@ class Gate:
     def resolved(self, base: str, old: str) -> Report:
         """Whether HEAD, the branch rebased from `old` onto `base`, kept both sides' tests and checks; what git cannot
         read is refused."""
+        with _history_as_made():
+            return self._resolved(base, old)
+
+    def _resolved(self, base: str, old: str) -> Report:
         try:
+            # A grafts file gives a commit other parents, and no setting turns it off.
+            if os.path.lexists(self.repo / self.git("rev-parse", "--git-path", "info/grafts")):
+                raise Refused("the repository has a grafts file, which rewrites the history to judge from: remove it")
             self._ready(database=False)
             base, old = (self.git("rev-parse", "--verify", f"{rev}^{{commit}}") for rev in (base, old))
             head = self.git("rev-parse", "HEAD")
@@ -988,6 +1095,17 @@ class Gate:
         added = Counter(line[1:] for line in lines[first:] if line.startswith(b"+"))
         removed = Counter(line[1:] for line in lines[first:] if line.startswith(b"-"))
         return added, removed
+
+    def _clean_merge(self, old_base: str, old: str, base: str) -> Optional[str]:
+        """What git makes of the branch's change and main's, when it merges them with no conflict; else None."""
+        with tempfile.TemporaryDirectory() as tmp:
+            names = []
+            for name, text in (("base", base), ("old-base", old_base), ("old", old)):
+                (Path(tmp) / name).write_bytes(text.encode("utf-8"))
+                names.append(name)
+            done = subprocess.run(["git", "merge-file", "-p", *names], cwd=tmp, capture_output=True)
+        # Above 0 it counts the conflicts; text git takes for binary ends it too.
+        return done.stdout.decode("utf-8") if done.returncode == 0 else None
 
     # ---- the tests flow -------------------------------------------------------------------------------------------
 
@@ -1427,6 +1545,8 @@ class Gate:
 _ABSENT = "000000"  # git's mode of a path that is not there
 _ORDINARY = ("100644", "100755")  # not a link (120000) nor a submodule (160000)
 _CONFLICT_MARKERS = ("<" * 7 + " ", ">" * 7 + " ")
+# A version on one line, holding nothing that could end its string: what changes in it changes nothing else.
+_VERSION_LINE = re.compile(r'(?m)^version = "[0-9A-Za-z.+-]*"\r?$')
 
 
 class _Resolution:
@@ -1498,12 +1618,22 @@ class _Resolution:
         return problems
 
     def checks_changed(self) -> List[str]:
-        """Rule 2: each guarded file, and each other Rust file's test code, differs from main's only by the branch's own
-        change. A Rust file declared for tests, or one whose test code cannot be told apart, is judged whole."""
+        """Rule 2: each guarded file or other check, and each other Rust file's test code, differs from main's only by
+        the branch's own change. A Rust file declared for tests, or one whose test code cannot be told apart, is judged
+        whole; of another Cargo.toml, only its test switches."""
         problems = []
         for path in self.paths:
-            if is_guarded(path):
+            if is_guarded(path) or any(glob(pattern, path) for pattern in RESOLVED_CHECKS):
                 kept = self._file_kept(path)
+            elif Path(path).name == "Cargo.toml":
+                # By lines moved, a switch could go from one table to another: git's own merge, or the switches.
+                if self._file_kept(path, by_lines=False) or self._differs_in_version_alone(path):
+                    continue
+                try:
+                    kept = self._switches_kept(path)
+                except ValueError as why:
+                    problems.append(f"{path}: its test switches cannot be read: {why}")
+                    continue
             elif not path.endswith(".rs"):
                 continue
             elif self._judged_whole(path):
@@ -1519,7 +1649,52 @@ class _Resolution:
             return True
         return any(self.gate._declared_for_tests(rev, path) for rev in self.revisions)
 
-    def _file_kept(self, path: str) -> bool:
+    def _differs_in_version_alone(self, path: str) -> bool:
+        """Whether a manifest is the one a side or git's clean merge gives but for its version line, which is no test
+        switch: rule 4 judges it, with or without tomllib."""
+        modes, texts = self.modes(path), self.texts(path)
+        if any(mode not in _ORDINARY for mode in modes[1:]) or None in texts:
+            return False
+        old_base, old, base, head = texts
+        if path not in self.main:
+            expected = old
+        elif path not in self.branch or path not in self.sides_differ:
+            expected = base
+        else:
+            expected = self.gate._clean_merge(old_base, old, base)
+        return expected is not None and _VERSION_LINE.sub("", head, count=1) == _VERSION_LINE.sub("", expected, count=1)
+
+    def _switches_kept(self, path: str) -> bool:
+        """Whether each test switch of a manifest, and its being there, is the side's that changed it."""
+        if tomllib is None:
+            raise Refused(
+                f"{path} is neither side's nor git's clean merge, and reading its test switches needs tomllib: run the "
+                "gate with Python 3.11 or later"
+            )
+        if any(mode not in (_ABSENT, *_ORDINARY) for mode in self.modes(path)):
+            return False
+        read = []
+        for mode, text in zip(self.modes(path), self.texts(path)):
+            if text is None:
+                raise ValueError("it is not UTF-8 text")
+            switches = test_switches(tomllib.loads(text))  # TOMLDecodeError is a ValueError
+            if mode != _ABSENT:
+                switches["the manifest"] = ["present"]
+            read.append(switches)
+        old_base, old, base, head = read
+        for key in {*old_base, *old, *base, *head}:
+            was, mine, theirs = old_base.get(key), old.get(key), base.get(key)
+            if theirs == was:
+                expected = mine
+            elif mine in (was, theirs):
+                expected = theirs
+            else:
+                return False  # both changed it, each its own way
+            if head.get(key) != expected:
+                return False
+        return True
+
+    def _file_kept(self, path: str, by_lines: bool = True) -> bool:
         if path not in self.main:
             return path not in self.not_old  # the branch's
         if path not in self.branch or path not in self.sides_differ:
@@ -1530,7 +1705,12 @@ class _Resolution:
         if head != (old if old != old_base else base):
             return False
         texts = self.texts(path)
-        return None not in texts and self._same_change(*texts)
+        if None in texts:
+            return False
+        if by_lines and self._same_lines(*texts):
+            return True
+        # A merge of a file that a side does not have would take no mode or deletion into account.
+        return _ABSENT not in (modes[1], modes[2]) and self._merged_cleanly(*texts)
 
     def _test_items_kept(self, path: str) -> bool:
         old_base, old, base, head = (items_for_tests(text) for text in self.texts(path))
@@ -1538,10 +1718,17 @@ class _Resolution:
             return head == old
         if old in (old_base, base):
             return head == base
-        return self._same_change(*("".join(item + "\n" for item in items) for items in (old_base, old, base, head)))
+        texts = ["".join(item + "\n" for item in items) for items in (old_base, old, base, head)]
+        return self._same_lines(*texts) or self._merged_cleanly(*texts)
 
-    def _same_change(self, old_base: str, old: str, base: str, head: str) -> bool:
+    def _same_lines(self, old_base: str, old: str, base: str, head: str) -> bool:
+        """Whether the resolution changes main's lines just as the branch changed the old base's."""
         return self.gate._line_changes(base, head) == self.gate._line_changes(old_base, old)
+
+    def _merged_cleanly(self, old_base: str, old: str, base: str, head: str) -> bool:
+        """Whether the resolution is git's own merge of the two, one with no conflict: where both added the same line,
+        it is there once, and so changes main's lines less than the branch changed the old base's."""
+        return self.gate._clean_merge(old_base, old, base) == head
 
     def left_unresolved(self) -> List[str]:
         """Rule 3: no file that differs from main's holds a conflict marker. One that cannot be searched for them is
