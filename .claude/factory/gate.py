@@ -7,6 +7,8 @@
     gate.py accept-scope --repo <worktree> --base <rev>          may the product owner accept HEAD
     gate.py verdict --repo <worktree> --verdict <file> --folder <scratch>
                                                                  the product owner's verdict of HEAD carries its proof
+    gate.py resolved --repo <worktree> --base <new base> --old <head before the rebase>
+                                                                 a conflict's resolution at HEAD kept both sides
 
 The red gate passes a red commit when its new tests compile and every one of them fails, and every test that was there
 before still passes. A new test that already passes proves nothing and is refused, as is a red commit with no new test.
@@ -44,10 +46,23 @@ test-writer).
     gate.py tests  --repo <worktree> --base <rev> --faults <file> [--proved <sha>] [--brief]
     gate.py faults --repo <main checkout> --faults <file> [--browser]   the plan's faults, before it is posted
 
-The red, green and tests gates need DATABASE_URL (the server's tests); the docs gate, accept-scope and verdict do not.
+The resolved gate judges the rebase of a PR that conflicted with main, from four revisions alone: the old base (the
+merge base of `--old` and `--base`), the branch's head before the rebase (`--old`, which the caller takes from the PR,
+not from whoever resolved), the new base and HEAD. It passes HEAD when every test is as often there as the two sides
+left it (a Rust test function or a Playwright test, by file, name and text, attributes included; new ones may be added);
+every guarded file, the `#[cfg(test)]` items of every other Rust file (with the attributes above them) and the whole of
+a file declared for tests is the branch's where main left it alone, main's where the branch left it alone or both made it
+the same, and otherwise differs from main's by the same lines added and removed as the branch's own change (git's
+minimal diff, so a line moved counts), with the mode that change gives it; no file changed from main's holds a conflict
+marker, and one that is neither side's is an ordinary file of UTF-8 text; and the version line is the new base's. It
+runs no test: the flow's own gates follow it.
+
+The red, green and tests gates need DATABASE_URL (the server's tests); the docs and resolved gates, accept-scope and
+verdict do not.
 Exit 0 passes, 1 fails with the problems listed, 2 refuses to run (a dirty worktree, a red commit not in the history, no
 database, no pinned cargo-mutants, a fault left by a stopped run, a verdict file that cannot be read as JSON, a
-scratch folder that is not a directory, or is in or around the worktree).
+scratch folder that is not a directory, or is in or around the worktree; for resolved, a HEAD not after the new base, an
+`--old` already on it, with no commit of its own or with no single merge base with it, or a history git cannot read).
 Standard library only; scripts/include/tests/test_factory_gate.py tests it, and test_factory_accept.py accept-scope
 and verdict.
 """
@@ -273,6 +288,36 @@ def cfg_test_blocks(src: str) -> List[str]:
             j += 1
         blocks.append(src[found.start() : j])
     return blocks
+
+
+def _above_attributes(src: str, mask: List[bool], start: int) -> int:
+    """Where the attributes that stand right above `start` begin, whatever comments and blank lines are between them."""
+    while True:
+        end = start - 1
+        while end >= 0 and (not mask[end] or src[end].isspace()):
+            end -= 1
+        if end < 0 or src[end] != "]":
+            return start
+        depth, at = 0, end
+        while at >= 0:
+            if mask[at]:
+                depth += {"]": 1, "[": -1}.get(src[at], 0)
+                if depth == 0:
+                    break
+            at -= 1
+        hash_at = at - 2 if src[:at].endswith("!") else at - 1
+        if hash_at < 0 or src[hash_at] != "#":
+            return start
+        start = hash_at
+
+
+def items_for_tests(src: str) -> List[str]:
+    """The text of each item built only for tests (`faults.test_items`), with the attributes above its `#[cfg(test)]`
+    too: one of them can switch the whole item off. The items are found in the code alone: a `#[cfg(` in a comment or a
+    string would otherwise be read to the next `)]`, taking a real attribute with it."""
+    mask = fl.code_mask(src)
+    code = "".join(c if is_code else " " for c, is_code in zip(src, mask))
+    return [src[_above_attributes(src, mask, start) : end] for start, end in fl.test_items(code, mask)]
 
 
 # ---- judging --------------------------------------------------------------------------------------------------------
@@ -829,6 +874,68 @@ class Gate:
             raise Refused(f"the verdict cannot be read as JSON: {why}")
         return Report("verdict", problems=accept.verdict_problems(verdict, head, scratch, Path(verdict_file)))
 
+    # ---- a resolved conflict --------------------------------------------------------------------------------------
+
+    def resolved(self, base: str, old: str) -> Report:
+        """Whether HEAD, the branch rebased from `old` onto `base`, kept both sides' tests and checks; what git cannot
+        read is refused."""
+        try:
+            self._ready(database=False)
+            base, old = (self.git("rev-parse", "--verify", f"{rev}^{{commit}}") for rev in (base, old))
+            head = self.git("rev-parse", "HEAD")
+            if head == base or not self._is_ancestor(base, head):
+                raise Refused(f"HEAD {head[:12]} is not a commit after the base {base[:12]}")
+            history = _Resolution(self, self._old_base(base, old), old, base, head)
+            report = Report("resolved")
+            report.problems += history.tests_lost()
+            report.problems += history.checks_changed()
+            report.problems += history.left_unresolved()
+        except (subprocess.CalledProcessError, OSError, UnicodeDecodeError) as why:
+            detail = getattr(why, "stderr", None) or str(why)
+            detail = detail.decode("utf-8", "replace") if isinstance(detail, bytes) else detail
+            raise Refused(f"git cannot read the history: {detail.strip()}")
+        cmd = ["scripts/check-version.sh", "--unchanged", base]
+        code, out = self._tool(cmd, self.repo)
+        if code != 0:
+            report.problems.append(f"`{' '.join(cmd)}` fails: {_last_error(out)}")
+        return report
+
+    def _old_base(self, base: str, old: str) -> str:
+        """Where the branch left main before the rebase. An `old` that cannot be that branch's head is refused: judged
+        against itself, anything would pass."""
+        if self._is_ancestor(base, old):
+            raise Refused(f"--old {old[:12]} is already on the base {base[:12]}: it is not the head from before the rebase")
+        try:
+            found = self.git("merge-base", "--all", old, base).split()
+        except subprocess.CalledProcessError as why:
+            if why.returncode != 1:  # 1: the two have no common commit
+                raise
+            found = []
+        if len(found) != 1:
+            raise Refused(f"--old {old[:12]} and the base {base[:12]} have no single common commit to judge from")
+        if found[0] == old:
+            raise Refused(f"--old {old[:12]} is in the base's history: it holds no change of its own")
+        return found[0]
+
+    def _line_changes(self, before: str, after: str) -> Tuple[Counter, Counter]:
+        """The lines a minimal diff from one text to the other adds and removes, each with how often. A line moved is
+        one removed and one added. No setting of git's or attribute of the repository changes what is compared."""
+
+        def blob(text: str) -> str:
+            cmd = ["git", "hash-object", "-w", "--stdin", "--no-filters"]
+            done = subprocess.run(cmd, cwd=self.repo, check=True, capture_output=True, input=text.encode("utf-8"))
+            return done.stdout.decode("ascii").strip()
+
+        cmd = [
+            "git", "diff", "--text", "--no-ext-diff", "--no-textconv", "--no-color", "--diff-algorithm=myers",
+            "--minimal", "--no-indent-heuristic", "--unified=0", blob(before), blob(after),
+        ]
+        lines = subprocess.run(cmd, cwd=self.repo, check=True, capture_output=True).stdout.split(b"\n")
+        first = next((i for i, line in enumerate(lines) if line.startswith(b"@@")), len(lines))
+        added = Counter(line[1:] for line in lines[first:] if line.startswith(b"+"))
+        removed = Counter(line[1:] for line in lines[first:] if line.startswith(b"-"))
+        return added, removed
+
     # ---- the tests flow -------------------------------------------------------------------------------------------
 
     def note_path(self) -> Path:
@@ -1270,6 +1377,143 @@ class Gate:
         return cfg_test_blocks(shown.stdout) if shown.returncode == 0 else []
 
 
+_ABSENT = "000000"  # git's mode of a path that is not there
+_ORDINARY = ("100644", "100755")  # not a link (120000) nor a submodule (160000)
+_CONFLICT_MARKERS = ("<" * 7 + " ", ">" * 7 + " ")
+
+
+class _Resolution:
+    """A rebased conflict as the history shows it: the old base, the branch's head before the rebase (`old`), the new
+    base and the resolution (`head`). Whether two of them have a path the same (content and mode) is git's own list of
+    what changed between them."""
+
+    def __init__(self, gate: Gate, old_base: str, old: str, base: str, head: str):
+        self.gate = gate
+        self.revisions = (old_base, old, base, head)
+        self.branch = gate._modes(old_base, old)
+        self.main = gate._modes(old_base, base)
+        self.ours = gate._modes(base, head)  # what the resolved branch changes
+        self.not_old = set(gate._changed(old, head))
+        self.sides_differ = set(gate._changed(old, base))
+        # Where only main changed a path and HEAD has main's, every rule holds as it is, so those are left unread.
+        self.paths = sorted({*self.branch, *self.ours})
+        self._texts: Dict[Tuple[str, str], Optional[str]] = {}
+
+    def modes(self, path: str) -> Tuple[str, str, str, str]:
+        """git's mode of the path at each of the four revisions."""
+        old_base = (self.branch.get(path) or self.main.get(path) or self.ours[path])[0]
+        old = self.branch[path][1] if path in self.branch else old_base
+        base = self.main[path][1] if path in self.main else old_base
+        head = self.ours[path][1] if path in self.ours else base
+        return old_base, old, base, head
+
+    def text(self, which: int, path: str) -> Optional[str]:
+        """The path's text at one of the four revisions: empty when it is not there (a link's is its target), None
+        when it is a submodule or not UTF-8."""
+        mode, rev = self.modes(path)[which], self.revisions[which]
+        if mode == _ABSENT:
+            return ""
+        if mode == "160000":
+            return None
+        if (rev, path) not in self._texts:
+            try:
+                found = self.gate._exact(rev, path)
+            except UnicodeDecodeError:
+                self._texts[rev, path] = None
+            else:
+                if found is None:
+                    raise Refused(f"git cannot read {path} at {rev[:12]}")
+                self._texts[rev, path] = found
+        return self._texts[rev, path]
+
+    def texts(self, path: str) -> List[Optional[str]]:
+        return [self.text(which, path) for which in range(4)]
+
+    def tests_lost(self) -> List[str]:
+        """Rule 1: each test is in the resolution as often as main's copies the branch did not remove, and the branch's
+        own that main did not add too."""
+        problems = []
+        for path in self.paths:
+            if path.endswith(".rs"):
+                read = test_functions
+            elif glob("tests/e2e/tests/**/*.spec.ts", path):
+                read = playwright_tests
+            else:
+                continue
+            texts = self.texts(path)
+            if None in texts:
+                problems.append(f"{path}: is not UTF-8 text, so its tests cannot be read")
+                continue
+            old_base, old, base, head = (Counter(read(text)) for text in texts)
+            expected = (base - (old_base - old)) + ((old - old_base) - (base - old_base))
+            for name in sorted({name for name, _ in expected - head}):
+                problems.append(f"{path}: the test {name} is not as the branch or main left it")
+        return problems
+
+    def checks_changed(self) -> List[str]:
+        """Rule 2: each guarded file, and each other Rust file's test code, differs from main's only by the branch's own
+        change. A Rust file declared for tests, or one whose test code cannot be told apart, is judged whole."""
+        problems = []
+        for path in self.paths:
+            if is_guarded(path):
+                kept = self._file_kept(path)
+            elif not path.endswith(".rs"):
+                continue
+            elif self._judged_whole(path):
+                kept = self._file_kept(path)
+            else:
+                kept = self._test_items_kept(path)
+            if not kept:
+                problems.append(f"{path}: differs from main by more than the branch's own change")
+        return problems
+
+    def _judged_whole(self, path: str) -> bool:
+        if any(mode not in (_ABSENT, *_ORDINARY) for mode in self.modes(path)) or None in self.texts(path):
+            return True
+        return any(self.gate._declared_for_tests(rev, path) for rev in self.revisions)
+
+    def _file_kept(self, path: str) -> bool:
+        if path not in self.main:
+            return path not in self.not_old  # the branch's
+        if path not in self.branch or path not in self.sides_differ:
+            return path not in self.ours  # main's
+        old_base, old, base, head = modes = self.modes(path)
+        if any(mode not in (_ABSENT, *_ORDINARY) for mode in modes):
+            return False
+        if head != (old if old != old_base else base):
+            return False
+        texts = self.texts(path)
+        return None not in texts and self._same_change(*texts)
+
+    def _test_items_kept(self, path: str) -> bool:
+        old_base, old, base, head = (items_for_tests(text) for text in self.texts(path))
+        if base == old_base:
+            return head == old
+        if old in (old_base, base):
+            return head == base
+        return self._same_change(*("".join(item + "\n" for item in items) for items in (old_base, old, base, head)))
+
+    def _same_change(self, old_base: str, old: str, base: str, head: str) -> bool:
+        return self.gate._line_changes(base, head) == self.gate._line_changes(old_base, old)
+
+    def left_unresolved(self) -> List[str]:
+        """Rule 3: no file that differs from main's holds a conflict marker. One that cannot be searched for them is
+        passed only when it is the branch's as it was."""
+        problems = []
+        for path in sorted(self.ours):
+            mode = self.modes(path)[3]
+            if mode == _ABSENT:
+                continue
+            text = self.text(3, path) if mode in _ORDINARY else None
+            if text is not None:
+                if any(line.startswith(_CONFLICT_MARKERS) for line in text.split("\n")):
+                    problems.append(f"{path}: a conflict marker is left")
+            elif path in self.not_old:
+                what = "not UTF-8 text" if mode in _ORDINARY else "not an ordinary file"
+                problems.append(f"{path}: neither the branch's nor main's, and {what}, so it cannot be checked")
+        return problems
+
+
 def _holds(outer: Path, inner: Path) -> bool:
     """Whether the resolved folder `inner` is the folder `outer` or is in it. By the files themselves, not their names:
     a file system that ignores case (macOS's) has more than one name for each."""
@@ -1342,10 +1586,11 @@ def build_error(output: str, limit: int = 12) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("gate", choices=["red", "green", "docs", "accept-scope", "verdict", "tests", "faults"])
+    parser.add_argument("gate", choices=["red", "green", "docs", "accept-scope", "verdict", "tests", "faults", "resolved"])
     parser.add_argument("--repo", required=True, help="the issue's worktree (faults: the main checkout)")
     parser.add_argument("--base", help="where the branch started (origin/main); all but faults and verdict")
     parser.add_argument("--red", help="the red commit (green only)")
+    parser.add_argument("--old", help="resolved: the branch's head before the rebase, as the PR had it")
     parser.add_argument("--faults", help="the plan's faults: its ## Faults JSON, or the plan (tests and faults)")
     parser.add_argument("--proved", help="tests: the head the faults were last run at, kept over a rebase that changed nothing they rest on")
     parser.add_argument("--brief", action="store_true", help="tests: name no fault in the report (for the test-writer)")
@@ -1358,6 +1603,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error(f"{args.gate} needs --base")
     if args.gate in ("tests", "faults") and not args.faults:
         parser.error(f"{args.gate} needs --faults")
+    if args.gate == "resolved" and not args.old:
+        parser.error("resolved needs --old")
     if args.gate == "verdict" and not (args.verdict and args.folder):
         parser.error("verdict needs --verdict and --folder")
     try:
@@ -1372,6 +1619,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             report = gate.faults(Path(args.faults), browser=args.browser)
         elif args.gate == "red":
             report = gate.red(args.base)
+        elif args.gate == "resolved":
+            report = gate.resolved(args.base, args.old)
         elif args.gate == "docs":
             report = gate.docs(args.base)
         elif args.gate == "accept-scope":

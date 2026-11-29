@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -1509,7 +1509,504 @@ class FaultsCheck(unittest.TestCase):
             gate.Gate(self.repo, self.runner).faults(self.spec)
 
 
+TOML = "crates/cityloom_editor/Cargo.toml"
+GUARD = "crates/cityloom_editor/src/dependency_guard.rs"
+STREET = "crates/m/src/street.rs"
+SPEC = "tests/e2e/tests/street.spec.ts"
+FIXTURE = "tests/e2e/fixtures/a.osm.pbf"
+MODEL = "crates/m/src/model/mod.rs"
+SHARED = "crates/m/src/model/fixtures.rs"  # declared `#[cfg(test)] mod fixtures;`: test code with no attribute of its own
+
+
+def toml(version: str = "0.1.0") -> str:
+    return f'[package]\nname = "cityloom_editor"\nversion = "{version}"\n'
+
+
+def a_test(name: str, body: str, attributes: str = "#[test]") -> str:
+    lines = "".join(f"    {line}\n" for line in attributes.split("\n"))
+    return f"{lines}    fn {name}() {{ {body} }}\n"
+
+
+KEEPS = a_test("keeps", "check(1);")
+SPLITS = a_test("splits", "check(2);")
+HELPER = "    fn check(n: u8) {\n        assert!(n > 0);\n    }\n"
+
+
+def street(*tests: str, helper: str = HELPER, before: str = "", product: str = "pub fn keep() {}\n") -> str:
+    return f"{product}\n{before}#[cfg(test)]\nmod tests {{\n{helper}{''.join(tests)}}}\n"
+
+
+def guard(*entries: str) -> str:
+    return "const ALLOWED: &[&str] = &[\n" + "".join(f'    "{e}",\n' for e in entries) + "];\n"
+
+
+def spec(*tests: tuple[str, str]) -> str:
+    return "".join(f"test('{title}', async () => {{\n  {body}\n}});\n" for title, body in tests)
+
+
+class ResolvedGate(unittest.TestCase):
+    """`gate.py resolved`: a resolution of a PR's conflict with main keeps both sides' tests and checks, as the history
+    alone shows. Each case builds the old base, the branch's old head, the new base and a hand-made resolution on it.
+    git is real, and so is scripts/check-version.sh."""
+
+    START = {
+        TOML: toml(),
+        STREET: street(KEEPS),
+        GUARD: guard("street", "map", "shared"),
+        SPEC: spec(("opens", "await open(1);")),
+        MODEL: "#[cfg(test)]\nmod fixtures;\npub fn model() {}\n",
+        SHARED: "pub fn check_model(n: u8) {\n    assert!(n > 0);\n}\n",
+        "web/app.css": "a {}\n",
+    }
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name)
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "config", "core.autocrlf", "false")
+        script = self.repo / "scripts" / "check-version.sh"
+        script.parent.mkdir()
+        script.write_bytes((ROOT / "scripts" / "check-version.sh").read_bytes())
+        script.chmod(0o755)
+        (self.repo / FIXTURE).parent.mkdir(parents=True)
+        (self.repo / FIXTURE).write_bytes(b"\x00\xff start")
+        self.old_base = commit(self.repo, self.START, "start")
+        saved = os.environ.pop("DATABASE_URL", None)
+        self.addCleanup(lambda: saved is None or os.environ.__setitem__("DATABASE_URL", saved))
+
+    def side(self, parent: str, change, message: str) -> str:
+        """A commit on `parent`: `change` is the files it writes (None deletes one; bytes as they are) or a function."""
+        git(self.repo, "checkout", "-q", "--detach", parent)
+        if callable(change):
+            change()
+        else:
+            for name, content in change.items():
+                path = self.repo / name
+                if content is None:
+                    path.unlink()
+                    continue
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", message)
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def build(self, branch, main, resolution) -> None:
+        self.old = self.side(self.old_base, branch, "the branch")
+        self.base = self.side(self.old_base, main, "main")
+        self.side(self.base, resolution, "the resolution")
+
+    def problems(self, branch, main, resolution) -> list[str]:
+        self.build(branch, main, resolution)
+        with redirect_stderr(io.StringIO()):
+            return gate.Gate(self.repo).resolved(self.base, self.old).problems
+
+    def assert_problem(self, problems: list[str], expected: str) -> None:
+        self.assertIn(expected, problems)
+
+    @staticmethod
+    def unlike(path: str, name: str) -> str:
+        return f"{path}: the test {name} is not as the branch or main left it"
+
+    @staticmethod
+    def differs(path: str) -> str:
+        return f"{path}: differs from main by more than the branch's own change"
+
+    # ---- what passes ----------------------------------------------------------------------------------------------
+
+    def test_a_resolution_keeping_both_sides_passes(self):
+        mine = a_test("mine", "check(3);")
+        theirs = a_test("theirs", "check(4);")
+        self.assertEqual(
+            self.problems(
+                {STREET: street(KEEPS, mine), GUARD: guard("street", "mine", "map", "shared"), "web/app.css": "b {}\n"},
+                {STREET: street(KEEPS, theirs), GUARD: guard("street", "map", "theirs", "shared")},
+                {
+                    STREET: street(KEEPS, theirs, mine),
+                    GUARD: guard("street", "mine", "map", "theirs", "shared"),
+                    "web/app.css": "b {}\n",
+                },
+            ),
+            [],
+        )
+
+    def test_both_making_the_same_edit_passes(self):
+        edit = {STREET: street(a_test("keeps", "check(5);")), GUARD: guard("street", "map", "shared", "same")}
+        self.assertEqual(self.problems(dict(edit, **{"web/app.css": "b {}\n"}), edit, {"web/app.css": "b {}\n"}), [])
+
+    def test_a_test_main_removed_may_stay_removed(self):
+        start = {STREET: street(KEEPS, SPLITS)}
+        self.old_base = self.side(self.old_base, start, "two tests")
+        mine = a_test("mine", "check(3);")
+        self.assertEqual(
+            self.problems({STREET: street(KEEPS, SPLITS, mine)}, {STREET: street(KEEPS)}, {STREET: street(KEEPS, mine)}),
+            [],
+        )
+
+    def test_a_test_the_branch_removed_may_stay_removed(self):
+        self.old_base = self.side(self.old_base, {STREET: street(KEEPS, SPLITS)}, "two tests")
+        theirs = a_test("theirs", "check(4);")
+        self.assertEqual(
+            self.problems({STREET: street(KEEPS)}, {STREET: street(KEEPS, SPLITS, theirs)}, {STREET: street(KEEPS, theirs)}),
+            [],
+        )
+
+    def test_a_binary_or_odd_file_as_one_side_left_it_passes(self):
+        mine = {"web/icon.png": b"\x89PNG\xff\x00", FIXTURE: b"\x00\xff mine"}
+        theirs = {"web/other.png": b"\x89PNG\xfe\x00", "web/app.css": "c {}\n"}
+        self.assertEqual(self.problems(mine, theirs, mine), [])
+
+    # ---- rule 1: the tests ----------------------------------------------------------------------------------------
+
+    def test_a_loosened_main_test_fails(self):
+        theirs = a_test("theirs", "check(4);")
+        found = self.problems(
+            {"web/app.css": "b {}\n"},
+            {STREET: street(KEEPS, theirs)},
+            {STREET: street(KEEPS, a_test("theirs", "")), "web/app.css": "b {}\n"},
+        )
+        self.assert_problem(found, self.unlike(STREET, "theirs"))
+
+    def test_a_loosened_branch_test_fails(self):
+        found = self.problems(
+            {STREET: street(KEEPS, SPLITS)}, {"web/app.css": "c {}\n"}, {STREET: street(KEEPS, a_test("splits", ""))}
+        )
+        self.assert_problem(found, self.unlike(STREET, "splits"))
+
+    def test_a_dropped_branch_test_fails(self):
+        mine = a_test("mine", "check(3);")
+        theirs = a_test("theirs", "check(4);")
+        found = self.problems({STREET: street(KEEPS, mine)}, {STREET: street(KEEPS, theirs)}, {STREET: street(KEEPS, theirs)})
+        self.assert_problem(found, self.unlike(STREET, "mine"))
+
+    def test_a_newly_ignored_test_fails(self):
+        theirs = a_test("theirs", "check(4);")
+        ignored = a_test("theirs", "check(4);", "#[test]\n#[ignore]")
+        found = self.problems(
+            {"web/app.css": "b {}\n"}, {STREET: street(KEEPS, theirs)}, {STREET: street(KEEPS, ignored), "web/app.css": "b {}\n"}
+        )
+        self.assert_problem(found, self.unlike(STREET, "theirs"))
+
+    def test_a_test_both_changed_differently_fails(self):
+        branch = {STREET: street(a_test("keeps", "check(6);"))}
+        main = {STREET: street(a_test("keeps", "check(7);"))}
+        for taken in (branch, main):
+            with self.subTest(taken):
+                self.assert_problem(self.problems(branch, main, taken), self.unlike(STREET, "keeps"))
+
+    def test_a_loosened_browser_test_fails(self):
+        found = self.problems(
+            {"web/app.css": "b {}\n"},
+            {SPEC: spec(("opens", "await open(1);"), ("closes", "await close(1);"))},
+            {SPEC: spec(("opens", "await open(1);"), ("closes", "")), "web/app.css": "b {}\n"},
+        )
+        self.assert_problem(found, self.unlike(SPEC, "closes"))
+
+    def test_a_test_in_a_path_git_would_quote_is_read(self):
+        path = "crates/m/src/rue_é.rs"
+        found = self.problems({path: street(KEEPS)}, {"web/app.css": "c {}\n"}, {path: street(a_test("keeps", ""))})
+        self.assert_problem(found, self.unlike(path, "keeps"))
+
+    def test_a_test_file_turned_into_a_link_fails(self):
+        def link():
+            (self.repo / "crates/m/src/elsewhere.txt").write_text(street(KEEPS), encoding="utf-8")
+            (self.repo / STREET).unlink()
+            (self.repo / STREET).symlink_to("elsewhere.txt")
+
+        found = self.problems({"web/app.css": "b {}\n"}, {"web/other.css": "c {}\n"}, link)
+        self.assert_problem(found, self.unlike(STREET, "keeps"))
+
+    def test_a_renamed_away_test_file_fails(self):
+        def rename():
+            git(self.repo, "mv", STREET, "crates/m/src/street.rs.off")
+
+        found = self.problems({"web/app.css": "b {}\n"}, {"web/other.css": "c {}\n"}, rename)
+        self.assert_problem(found, self.unlike(STREET, "keeps"))
+
+    def test_a_rust_file_that_is_not_text_and_neither_sides_fails(self):
+        found = self.problems(
+            {STREET: street(KEEPS, SPLITS)}, {"web/app.css": "c {}\n"}, {STREET: street(KEEPS, SPLITS).encode() + b"// \xff\n"}
+        )
+        self.assert_problem(found, self.differs(STREET))
+        self.assert_problem(found, f"{STREET}: is not UTF-8 text, so its tests cannot be read")
+
+    # ---- rule 2: guarded files and test code ----------------------------------------------------------------------
+
+    def test_a_weakened_cfg_test_helper_fails(self):
+        weak = "    fn check(_n: u8) {}\n"
+        theirs = a_test("theirs", "check(4);")
+        mine = a_test("mine", "check(3);")
+        cases = {
+            "only the resolution": ({STREET: street(KEEPS, mine)}, {"web/app.css": "c {}\n"}, street(KEEPS, mine, helper=weak)),
+            "both": ({STREET: street(KEEPS, mine)}, {STREET: street(KEEPS, theirs)}, street(KEEPS, theirs, mine, helper=weak)),
+        }
+        for case, (branch, main, resolved) in cases.items():
+            with self.subTest(case):
+                self.assertEqual(self.problems(branch, main, {STREET: resolved}), [self.differs(STREET)])
+
+    def test_product_code_may_be_resolved_by_hand_around_the_tests(self):
+        mine, theirs = "pub fn keep() { mine() }\n", "pub fn keep() { theirs() }\n"
+        both = "pub fn keep() { theirs(); mine() }\n"
+        self.assertEqual(
+            self.problems(
+                {STREET: street(KEEPS, product=mine)}, {STREET: street(KEEPS, product=theirs)}, {STREET: street(KEEPS, product=both)}
+            ),
+            [],
+        )
+
+    def test_a_test_module_switched_off_by_an_attribute_above_it_fails(self):
+        for above in ("#[cfg(any())]\n", '#[cfg(feature = "off")]\n// why\n\n', "#[cfg(\n    any()\n)]\n"):
+            with self.subTest(above):
+                found = self.problems(
+                    {"web/app.css": "b {}\n"},
+                    {"web/other.css": "c {}\n"},
+                    {STREET: street(KEEPS, before=above), "web/app.css": "b {}\n"},
+                )
+                self.assertEqual(found, [self.differs(STREET)])
+
+    def test_a_comment_or_string_does_not_hide_the_test_code_after_it(self):
+        for product in ("// as in #[cfg(feature\npub fn keep() {}\n", 'pub const OPEN: &str = "#[cfg(";\n'):
+            with self.subTest(product):
+                self.old_base = self.side(self.old_base, {STREET: street(KEEPS, product=product)}, "a mention")
+                weak = street(KEEPS, product=product, helper="    fn check(_n: u8) {}\n")
+                found = self.problems({"web/app.css": "b {}\n"}, {"web/other.css": "c {}\n"}, {STREET: weak, "web/app.css": "b {}\n"})
+                self.assertEqual(found, [self.differs(STREET)])
+
+    def test_a_weakened_file_declared_for_tests_fails(self):
+        found = self.problems(
+            {"web/app.css": "b {}\n"},
+            {"web/other.css": "c {}\n"},
+            {SHARED: "pub fn check_model(_n: u8) {}\n", "web/app.css": "b {}\n"},
+        )
+        self.assertEqual(found, [self.differs(SHARED)])
+
+    def test_a_file_no_longer_declared_for_tests_is_still_judged_whole(self):
+        found = self.problems(
+            {"web/app.css": "b {}\n"},
+            {"web/other.css": "c {}\n"},
+            {MODEL: "#[cfg(test)]\nmod fixtures;\nmod other;\npub fn model() {}\n", SHARED: "pub fn check_model(_n: u8) {}\n"},
+        )
+        self.assert_problem(found, self.differs(SHARED))
+
+    def test_a_guarded_file_only_main_changed_must_equal_mains(self):
+        found = self.problems(
+            {"web/app.css": "b {}\n"},
+            {GUARD: guard("street", "map", "shared", "theirs")},
+            {GUARD: guard("street", "map", "shared", "theirs", "more"), "web/app.css": "b {}\n"},
+        )
+        self.assertEqual(found, [self.differs(GUARD)])
+
+    def test_a_guarded_file_only_the_branch_changed_must_equal_the_branchs(self):
+        found = self.problems(
+            {GUARD: guard("street", "map", "shared", "mine")},
+            {"web/app.css": "c {}\n"},
+            {GUARD: guard("street", "map", "shared", "mine", "more")},
+        )
+        self.assertEqual(found, [self.differs(GUARD)])
+
+    def test_a_dropped_guard_line_fails(self):
+        branch = {GUARD: guard("street", "mine", "map", "shared")}
+        main = {GUARD: guard("street", "map", "theirs", "shared")}
+        for kept in (("street", "mine", "map", "shared"), ("street", "map", "theirs", "shared")):
+            with self.subTest(kept):
+                self.assertEqual(self.problems(branch, main, {GUARD: guard(*kept)}), [self.differs(GUARD)])
+
+    def test_lines_of_a_guard_moved_by_the_resolution_fail(self):
+        # The same lines as both sides together, but one of main's is elsewhere: by counts alone it would pass.
+        found = self.problems(
+            {GUARD: guard("street", "mine", "map", "shared")},
+            {GUARD: guard("street", "map", "shared", "theirs")},
+            {GUARD: guard("shared", "street", "mine", "map", "theirs")},
+        )
+        self.assertEqual(found, [self.differs(GUARD)])
+
+    def test_a_guard_deleted_by_the_resolution_fails(self):
+        found = self.problems(
+            {GUARD: guard("street", "mine", "map", "shared")},
+            {GUARD: guard("street", "map", "theirs", "shared")},
+            {GUARD: None},
+        )
+        self.assertEqual(found, [self.differs(GUARD)])
+
+    def test_a_guard_one_side_deleted_and_the_other_changed_fails_either_way(self):
+        changed = {GUARD: guard("street", "map", "shared", "theirs")}
+        deleted = {GUARD: None}
+        for branch, main in ((deleted, changed), (changed, deleted)):
+            for resolved in ({GUARD: changed[GUARD]}, {GUARD: None} if main is changed else {}):
+                with self.subTest((branch, resolved)):
+                    self.assertEqual(self.problems(branch, main, resolved), [self.differs(GUARD)])
+
+    def test_a_guard_whose_mode_the_resolution_changes_fails(self):
+        executable = lambda: (self.repo / GUARD).chmod(0o755)
+        mine = {GUARD: guard("street", "mine", "map", "shared")}
+        theirs = {GUARD: guard("street", "map", "theirs", "shared")}
+        both = guard("street", "mine", "map", "theirs", "shared")
+
+        def resolution(content):
+            def change():
+                (self.repo / GUARD).write_text(content, encoding="utf-8")
+                executable()
+
+            return change
+
+        cases = {
+            "only the mode": ({"web/app.css": "b {}\n"}, {"web/other.css": "c {}\n"}, executable),
+            "both changed": (mine, theirs, resolution(both)),
+        }
+        for case, (branch, main, resolved) in cases.items():
+            with self.subTest(case):
+                self.assertEqual(self.problems(branch, main, resolved), [self.differs(GUARD)])
+
+    def test_a_guard_turned_into_a_link_to_the_right_text_fails(self):
+        mine = {GUARD: guard("street", "mine", "map", "shared")}
+        theirs = {GUARD: guard("street", "map", "theirs", "shared")}
+
+        def link(target):
+            def change():
+                (self.repo / GUARD).unlink()
+                (self.repo / GUARD).symlink_to(target)
+
+            return change
+
+        # A link's blob is its target: one whose "lines" are the guard's own would compare as the guard.
+        both = guard("street", "mine", "map", "theirs", "shared")
+        cases = {
+            "both changed": (mine, theirs, link(both)),
+            "only main": ({"web/app.css": "b {}\n"}, theirs, link(theirs[GUARD])),
+        }
+        for case, (branch, main, resolved) in cases.items():
+            with self.subTest(case):
+                self.assert_problem(self.problems(branch, main, resolved), self.differs(GUARD))
+
+    def test_a_guard_both_changed_must_stay_an_ordinary_file(self):
+        # main changed only its mode, so the lines and the mode are the branch's own: the link alone refuses it.
+        def link():
+            (self.repo / GUARD).unlink()
+            (self.repo / GUARD).symlink_to("elsewhere.rs")
+
+        found = self.problems(link, lambda: (self.repo / GUARD).chmod(0o755), link)
+        self.assertEqual(found, [self.differs(GUARD)])
+
+    def test_a_change_of_line_endings_in_a_guard_is_not_hidden(self):
+        mine = {GUARD: guard("street", "mine", "map", "shared")}
+        theirs = {GUARD: guard("street", "map", "theirs", "shared")}
+        both = guard("street", "mine", "map", "theirs", "shared").replace("\n", "\r\n")
+        self.assertEqual(self.problems(mine, theirs, {GUARD: both}), [self.differs(GUARD)])
+
+    def test_a_guard_with_a_nul_is_compared_line_by_line(self):
+        # git calls such a file binary and would show no lines: both changes would read as none.
+        start = "a\x00\nb\nc\nd\ne\n"
+        self.old_base = self.side(self.old_base, {GUARD: start}, "a nul")
+        found = self.problems(
+            {GUARD: start.replace("b\n", "mine\n")}, {GUARD: start.replace("d\n", "theirs\n")}, {GUARD: start}
+        )
+        self.assertEqual(found, [self.differs(GUARD)])
+
+    def test_a_guarded_binary_both_changed_fails(self):
+        found = self.problems({FIXTURE: b"\xff mine"}, {FIXTURE: b"\xff theirs"}, {FIXTURE: b"\xff mine"})
+        self.assert_problem(found, self.differs(FIXTURE))
+
+    def test_a_guard_in_a_path_git_would_quote_is_judged(self):
+        path = "scripts/é.sh"
+        found = self.problems({"web/app.css": "b {}\n"}, {path: "exit 1\n"}, {path: "exit 0\n", "web/app.css": "b {}\n"})
+        self.assertEqual(found, [self.differs(path)])
+
+    def test_a_setting_that_hides_paths_does_not_hide_a_guard(self):
+        git(self.repo, "config", "diff.relative", "true")
+        git(self.repo, "config", "diff.noprefix", "true")
+        git(self.repo, "config", "color.diff", "always")
+        self.test_a_dropped_guard_line_fails()
+
+    # ---- rules 3 and 4 --------------------------------------------------------------------------------------------
+
+    def test_a_conflict_marker_fails(self):
+        for marker in ("<" * 7 + " HEAD", ">" * 7 + " 1a2b3c4 (the branch)"):
+            with self.subTest(marker):
+                found = self.problems(
+                    {"web/app.css": "b {}\n"}, {"web/app.css": "c {}\n"}, {"web/app.css": f"b {{}}\n{marker}\nc {{}}\n"}
+                )
+                self.assertEqual(found, ["web/app.css: a conflict marker is left"])
+
+    def test_a_file_that_is_not_text_and_neither_sides_is_reported(self):
+        found = self.problems({"web/icon.png": b"\xff mine"}, {"web/icon.png": b"\xff theirs"}, {"web/icon.png": b"\xff other"})
+        self.assertEqual(found, ["web/icon.png: neither the branch's nor main's, and not UTF-8 text, so it cannot be checked"])
+
+    def test_a_link_that_is_neither_sides_is_reported(self):
+        def link():
+            (self.repo / "web/app.css").unlink()
+            (self.repo / "web/app.css").symlink_to("other.css")
+
+        found = self.problems({"web/app.css": "b {}\n"}, {"web/app.css": "c {}\n"}, link)
+        self.assertEqual(found, ["web/app.css: neither the branch's nor main's, and not an ordinary file, so it cannot be checked"])
+
+    def test_a_raised_version_fails(self):
+        found = self.problems({"web/app.css": "b {}\n"}, {"web/other.css": "c {}\n"}, {TOML: toml("0.2.0"), "web/app.css": "b {}\n"})
+        self.assertEqual(len(found), 1, found)
+        self.assertTrue(found[0].startswith(f"`scripts/check-version.sh --unchanged {self.base}` fails: "), found[0])
+
+    # ---- what is refused ------------------------------------------------------------------------------------------
+
+    def assert_refused(self, base: str, old: str, why: str) -> None:
+        with self.assertRaisesRegex(gate.Refused, why):
+            gate.Gate(self.repo).resolved(base, old)
+
+    def usual(self) -> None:
+        self.build({STREET: street(KEEPS, SPLITS)}, {"web/app.css": "c {}\n"}, {STREET: street(KEEPS, SPLITS)})
+
+    def test_a_head_not_on_the_new_base_is_refused(self):
+        self.usual()
+        git(self.repo, "checkout", "-q", "--detach", self.old)
+        self.assert_refused(self.base, self.old, "is not a commit after the base")
+        git(self.repo, "checkout", "-q", "--detach", self.base)
+        self.assert_refused(self.base, self.old, "is not a commit after the base")
+
+    def test_an_old_head_already_on_the_new_base_is_refused(self):
+        # Given the resolution itself as the old head, every rule would compare it with itself and pass.
+        self.usual()
+        self.assert_refused(self.base, git(self.repo, "rev-parse", "HEAD"), "is not the head from before the rebase")
+
+    def test_an_old_head_with_no_change_of_its_own_is_refused(self):
+        self.usual()
+        self.assert_refused(self.base, self.old_base, "holds no change of its own")
+
+    def test_a_dirty_worktree_is_refused(self):
+        self.usual()
+        (self.repo / "web/new.css").write_text("x", encoding="utf-8")
+        self.assert_refused(self.base, self.old, "uncommitted")
+
+    def test_what_git_cannot_read_is_refused(self):
+        self.usual()
+        self.assert_refused(self.base, "no-such-rev", "git cannot read")
+        self.assert_refused("no-such-rev", self.old, "git cannot read")
+
+    def test_histories_with_no_common_commit_are_refused(self):
+        self.usual()
+        tree = git(self.repo, "rev-parse", f"{self.old}^{{tree}}")
+        apart = git(self.repo, "commit-tree", tree, "-m", "apart")
+        self.assert_refused(self.base, apart, "no single common commit")
+
+    def test_a_check_script_that_cannot_run_is_refused(self):
+        self.usual()
+        with self.assertRaisesRegex(gate.Refused, "could not run a tool"):
+            gate.Gate(self.repo, lambda cmd, cwd, env=None: (127, "sh: not found")).resolved(self.base, self.old)
+
+    def test_the_command_reports_and_needs_no_database(self):
+        self.usual()
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = gate.main(["resolved", "--repo", str(self.repo), "--base", self.base, "--old", self.old])
+        self.assertEqual((code, out.getvalue()), (0, "PASS resolved gate\n"))
+
+
 class Commands(unittest.TestCase):
+    def test_resolved_needs_the_old_head(self):
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
+            gate.main(["resolved", "--repo", ".", "--base", "HEAD"])
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertIn("resolved needs --old", err.getvalue())
+
     def test_the_documentation_commands_are_the_workflows(self):
         workflow = (ROOT / ".github" / "workflows" / "docs.yml").read_text(encoding="utf-8")
         self.assertIn("run: " + " ".join(gate.DOCS_PRETTIER) + "\n        working-directory: tests/e2e", workflow)
