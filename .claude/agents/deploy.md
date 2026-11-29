@@ -23,7 +23,11 @@ A merge to `main` is deployed by the Postsubmit workflow (`.github/workflows/pos
 
 ## For each merge, oldest first
 
-1. **Look.** `gh pr view <N> --repo alandovskis/cityloom --json state,mergeCommit,mergedAt --jq '{state, sha: .mergeCommit.oid, mergedAt}'`. `state` not `MERGED`, or a merge commit other than the one you were given: FAILED, with what it says. Then list the merge's files from git, which lists them all (a batch's list may be too long for the PR's): `git fetch -q origin main` (on a lock error, wait a minute and run it again, at most five times), then `git -c core.quotePath=false diff --no-renames --name-only <merge>^1 <merge>`, where `<merge>` is the full merge commit. Either command fails, or the list is empty: FAILED, with the command and its output. From the files, note whether the merge changes `website/**`, and whether it is documentation alone.
+1. **Look.** `gh pr view <N> --repo alandovskis/cityloom --json state,mergeCommit,mergedAt --jq '{state, sha: .mergeCommit.oid, mergedAt}'`. `state` not `MERGED`, or a merge commit other than the one you were given: FAILED, with what it says. Then list the merge's files; call the full merge commit `<merge>`. `git fetch -q origin main` (on a lock error, wait a minute and run it again, at most five times), then `git rev-list --parents -n 1 <merge>`, which prints the commit and then each of its parents.
+   - **Three shas** (two parents: a merge commit, as every batch's is): `git -c core.quotePath=false diff --no-renames --name-only <merge>^1 <merge>`. It lists them all, however many.
+   - **Any other count** (a person's squash or rebase merge, where `<merge>^1` may be only the last of several commits): `gh api --paginate repos/alandovskis/cityloom/pulls/<N>/files --jq '.[] | .filename, (.previous_filename // empty)'`. It gives a renamed file's old path too.
+
+   Any of these commands fails, or the list is empty: FAILED, with the command and its output. From the files, note whether the merge changes `website/**`, and whether it is documentation alone.
 2. **Find the runs.** `gh run list --repo alandovskis/cityloom --branch main --workflow postsubmit.yml --limit 20 --json databaseId,headSha,status,conclusion,createdAt,url`: the run whose `headSha` is the merge commit. When it changes `website/**`, the same with `--workflow docs.yml`.
    - Documentation alone, outside `website/`: there is no run to watch. Go to step 4.
    - No run for the merge commit yet: wait a minute and look again. None 120 minutes after `mergedAt`: FAILED, `no run`.
