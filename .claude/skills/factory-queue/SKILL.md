@@ -26,9 +26,11 @@ When either is reached, say which, with the count, and return none. Otherwise th
    - it already has a worktree `<worktrees>/clm-<n>`, or a branch of its own on `origin` (`git ls-remote --heads origin '<gitBranchName>*'`) with a PR of any author on it: someone is working on it, or did.
 3. Rank the rest by priority, Urgent (1) first, then High (2), Medium (3), Low (4), then those with none: an issue with no priority is taken only when nothing with one is ready; among equals, the oldest `createdAt` first.
 4. **Nothing ready in the intake.** When steps 1 to 3 leave fewer issues than the room, take the rest from the states of `linear.fallback`, one state at a time in its order (the next state only while there is room left): steps 1 to 3 again with `state` that state. These are issues no person has moved to the intake yet; the line takes them all the same, and triage judges each.
-5. Return the first ones, at most the room: each one's key (`CLM-<n>`), title, `gitBranchName` and the state it was in, or none with the reason ("no issue in Todo, Triage or Backlog", "CLM-31 is blocked by CLM-30", ...).
+5. Return the first ones, at most the room: each one's key (`CLM-<n>`), title, `gitBranchName` and the state it was in (the `state` of the `list_issues` call that listed it, so the state before any move; `factory-triage` records it as `From:`), or none with the reason ("no issue in Todo, Triage or Backlog", "CLM-31 is blocked by CLM-30", ...).
 
-The issues are not judged yet: the caller sends each to `factory-triage` next, side by side.
+The issues are not judged yet: the caller sends each to `factory-triage` next, side by side, with the state it was in.
+
+No factory agent or skill moves an issue to `linear.intake`: that state is where the user puts their picks, and an issue the line took from there may count on that.
 
 ## Report
 
