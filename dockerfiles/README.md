@@ -77,9 +77,13 @@ capped at 10 GB, only approximately while containers run at once, and a running 
 sccache does not cache binaries, tests, build scripts, procedural macros or `cdylib` crates, such as the editor.
 `sccache --show-stats` counts one container's compiles, so run it in the same container, after the build.
 
-Every container that mounts `cityloom-sccache` can write to it, and later builds use what is there. To build code that
-you do not trust, mount neither it nor `cityloom-cargo`. If either may have been tampered with, remove both with
-`docker volume rm cityloom-sccache cityloom-cargo`.
+Every container that mounts `cityloom-sccache` or `cityloom-cargo` can write to it, and later builds use what is there.
+Build code that you do not trust only in a separate, throwaway clone, and mount neither of the two. Such code can also
+leave files in the clone and in its own volumes, and `scripts/build.sh` runs the tools it finds in `.tools/bin`. So
+afterwards, remove that clone and its volumes, and run none of its files. If either shared volume may have been tampered
+with, stop the containers and remove every CityLoom build volume, because each checkout's volumes can hold output built
+from the shared ones. Then start again from a fresh clone:
+`docker volume ls -q --filter "name=^cityloom-" | xargs docker volume rm`.
 
 To keep target volumes small and let sccache work, incremental builds are off, and debug info keeps only files and line
 numbers. Backtraces name lines, but a debugger shows no variables. To get them back, add
