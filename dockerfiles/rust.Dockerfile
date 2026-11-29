@@ -26,13 +26,17 @@ RUN apt-get update \
 # The wasm target and the components the recipes use.
 RUN rustup target add wasm32-unknown-unknown \
     && rustup component add rustfmt clippy
+# sccache (see ENV below) keeps only its local disk cache, so it is built without the cloud backends. It has its own
+# layer, above the wasm-bindgen pin, so that a new pin does not build it again. It and the tools below go in
+# /usr/local/bin, outside CARGO_HOME (below).
+RUN cargo install sccache --locked --no-default-features --root /usr/local \
+    && rm -rf /usr/local/.crates.toml /usr/local/.crates2.json \
+        "$CARGO_HOME/registry" "$CARGO_HOME/git" "$CARGO_HOME"/.package-cache* "$CARGO_HOME"/.global-cache
 # wasm-bindgen-cli must match the wasm-bindgen crate exactly, so its version is the editor's pin, as the
-# justfile's `setup` reads it. sccache (below) keeps only its local disk cache, so it is built without the cloud
-# backends. All three tools go in /usr/local/bin, outside CARGO_HOME (below).
+# justfile's `setup` reads it. Both tools go in /usr/local/bin too.
 COPY --from=pin /wasm-bindgen-version /tmp/wasm-bindgen-version
 RUN cargo install wasm-bindgen-cli --version "$(cat /tmp/wasm-bindgen-version)" --locked --root /usr/local \
     && cargo install just --locked --root /usr/local \
-    && cargo install sccache --locked --no-default-features --root /usr/local \
     && rm -rf /tmp/wasm-bindgen-version /usr/local/.crates.toml /usr/local/.crates2.json \
         "$CARGO_HOME/registry" "$CARGO_HOME/git" "$CARGO_HOME"/.package-cache* "$CARGO_HOME"/.global-cache
 # Cargo's downloads (the registry, the git dependencies) and the locks that guard them, in one directory, so that
@@ -48,8 +52,10 @@ ENV CARGO_HOME=/cargo CARGO_TARGET_DIR=/target
 # they are off. Debug info keeps files and line numbers, for backtraces, and no variables. CI turns sccache off
 # (RUSTC_WRAPPER in presubmit.yml and postsubmit.yml) and sets incremental builds and debug info itself. Each
 # container's sccache server listens on a socket in its own /tmp: over TCP, containers on the host's network
-# (`--network host`) would share one server, which compiles in its own container's files.
+# (`--network host`) would share one server, which compiles in its own container's files. The server does not stop when
+# idle, so that `sccache --show-stats` still has the build's counts however long the container runs on.
 ENV RUSTC_WRAPPER=sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=10G SCCACHE_SERVER_UDS=/tmp/sccache.sock \
+    SCCACHE_IDLE_TIMEOUT=0 \
     CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only
 RUN mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR" "$SCCACHE_DIR" /src/target /src/node_modules /src/.tools \
     && chmod 1777 "$CARGO_HOME" "$CARGO_TARGET_DIR" "$SCCACHE_DIR" /src/target /src/node_modules /src/.tools

@@ -60,7 +60,8 @@ v=cityloom-$(basename "$PWD" | tr -c 'A-Za-z0-9_.\n-' '-')-$(pwd -P | cksum | cu
 
 The exception is `cityloom-cargo`, which every checkout shares, even when several containers run at once. It holds
 Cargo's downloads (the registry and the git dependencies) along with the locks that guard them. A checkout's target
-volume is large: about 45 GB after `just test` and `just e2e-ui`. Before you remove a worktree, remove its volumes. Run
+volume is large: about 9 GB after `scripts/build.sh` and `just test-host`, and about 12 GB after rebuilding and testing
+the editor following an edit; the browser tests add to it. Before you remove a worktree, remove its volumes. Run
 this from the worktree's root, with `v` set as above:
 
 ```bash
@@ -69,15 +70,22 @@ docker volume ls -q --filter "name=^$v-" | xargs docker volume rm
 
 The other shared volume is `cityloom-sccache`, the compile cache. In these images rustc runs through
 [sccache](https://github.com/mozilla/sccache), so a crate compiled once is reused by other checkouts and by new target
-volumes. Mount it in any other command that compiles Rust too: without it the build works, but its cache is lost with the
-container. The cache is capped at 10 GB, only approximately while containers run at once. sccache does not cache what
-needs linking, such as binaries and tests. `sccache --show-stats` counts one container's compiles, so run it in the same
-container, after the build.
+volumes. Images built before sccache was added do not use it: build them again. Mount the volume in any other command
+that compiles Rust too: without it the build works, but its cache is lost with the container. Run every command that
+mounts it with `--user`, because a run as root can leave folders in it that later runs cannot write to. The cache is
+capped at 10 GB, only approximately while containers run at once, and a running container may not see what another adds.
+sccache does not cache binaries, tests, build scripts, procedural macros or `cdylib` crates, such as the editor.
+`sccache --show-stats` counts one container's compiles, so run it in the same container, after the build.
+
+Every container that mounts `cityloom-sccache` can write to it, and later builds use what is there. To build code that
+you do not trust, mount neither it nor `cityloom-cargo`. If either may have been tampered with, remove both with
+`docker volume rm cityloom-sccache cityloom-cargo`.
 
 To keep target volumes small and let sccache work, incremental builds are off, and debug info keeps only files and line
 numbers. Backtraces name lines, but a debugger shows no variables. To get them back, add
-`-e CARGO_PROFILE_DEV_DEBUG=full` to the command. A target volume made before these settings keeps its old files until it
-is removed.
+`-e CARGO_PROFILE_DEV_DEBUG=full` to the command. To turn incremental builds back on, add
+`-e CARGO_INCREMENTAL=1 -e RUSTC_WRAPPER=`: sccache refuses incremental builds, so this turns it off as well. A target
+volume made before these settings keeps its old files until it is removed.
 
 `--user` makes the files the container writes into the checkout belong to you. You need it on Linux. On macOS it does
 no harm.

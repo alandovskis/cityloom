@@ -553,8 +553,17 @@ class Pipelines(unittest.TestCase):
             # A socket in the container's own /tmp: over TCP, containers on the host's network would share one server,
             # which compiles in its own container's files.
             "SCCACHE_SERVER_UDS=/tmp/sccache.sock",
+            # The server, which counts what `sccache --show-stats` reports, lasts as long as its container.
+            "SCCACHE_IDLE_TIMEOUT=0",
         ):
             self.assertIn(setting, image)
+
+    def test_the_rust_image_installs_sccache_with_a_cache_any_user_can_write(self):
+        # CI turns the wrapper off, so no CI build would notice a missing sccache or an unwritable cache.
+        image = (ROOT / "dockerfiles" / "rust.Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("cargo install sccache --locked", image)
+        self.assertRegex(image, r'mkdir -p [^\n]*"\$SCCACHE_DIR"')
+        self.assertRegex(image, r'chmod 1777 [^\n]*"\$SCCACHE_DIR"')
 
     def test_every_documented_rust_build_mounts_the_compile_cache(self):
         readme = (ROOT / "dockerfiles" / "README.md").read_text(encoding="utf-8")
