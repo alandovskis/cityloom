@@ -18,7 +18,7 @@ When either is reached, say which, with the count, and return none. Otherwise th
 
 ## Pick
 
-1. List the candidates: `list_issues` with `team: linear.team`, `state: linear.intake`, every page (follow `cursor` while `hasNextPage`), with the fields `title, priority, labels, createdAt, gitBranchName`.
+1. List the candidates: `list_issues` with `team: linear.team`, `state: linear.intake`, every page (follow `cursor` while `hasNextPage`), with the fields `title, priority, labels, createdAt, gitBranchName, status`. Linear's `state` also matches a state's type, and `Backlog` names both a state and the type of others, `linear.proposed` among them. So keep only the issues whose returned `status` is exactly the name of the state asked for, spelled the same; drop one with another status or none. Never return an issue whose status is `linear.proposed`: those are proposals the user has not picked (`factory-propose`).
 2. An issue's priority is its Linear priority; when that is none (0), it is its `P-` label instead, which issues migrated from GitHub carry (`P-critical` Urgent, `P-high` High, `P-medium` Medium, `P-low` Low). Skip an issue when:
    - it carries `labels.needsReview`, `labels.needsSetup`, `labels.deployFailed`, `labels.blocked` or `labels.feasible` (waiting for a person, or already taken);
    - it has sub-issues (`list_issues` with `parentId`): it is a tracking issue, and its sub-issues are the work;
@@ -26,9 +26,11 @@ When either is reached, say which, with the count, and return none. Otherwise th
    - it already has a worktree `<worktrees>/clm-<n>`, or a branch of its own on `origin` (`git ls-remote --heads origin '<gitBranchName>*'`) with a PR of any author on it: someone is working on it, or did.
 3. Rank the rest by priority, Urgent (1) first, then High (2), Medium (3), Low (4), then those with none: an issue with no priority is taken only when nothing with one is ready; among equals, the oldest `createdAt` first.
 4. **Nothing ready in the intake.** When steps 1 to 3 leave fewer issues than the room, take the rest from the states of `linear.fallback`, one state at a time in its order (the next state only while there is room left): steps 1 to 3 again with `state` that state. These are issues no person has moved to the intake yet; the line takes them all the same, and triage judges each.
-5. Return the first ones, at most the room: each one's key (`CLM-<n>`), title, `gitBranchName` and the state it was in, or none with the reason ("no issue in Todo, Triage or Backlog", "CLM-31 is blocked by CLM-30", ...).
+5. Return the first ones, at most the room: each one's key (`CLM-<n>`), title, `gitBranchName` and the state it was in (the `state` of the `list_issues` call that listed it, so the state before any move; `factory-triage` records it as `From:`), or none with the reason ("no issue in Todo, Triage or Backlog", "CLM-31 is blocked by CLM-30", ...).
 
-The issues are not judged yet: the caller sends each to `factory-triage` next, side by side.
+The issues are not judged yet: the caller sends each to `factory-triage` next, side by side, with the state it was in.
+
+No factory agent or skill moves an issue to `linear.intake`, or creates one there, for any reason. That state is where the user puts their picks, and an issue the line took from there may count on that.
 
 ## Report
 

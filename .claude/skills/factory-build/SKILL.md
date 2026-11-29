@@ -1,6 +1,6 @@
 ---
 name: factory-build
-description: Use when the software factory has a planned CityLoom issue and its worktree and must turn the plan into tests and code - the test-writer's red commit, the red gate, the implementer, the green gate and the push - or, for a documentation issue, into pages - the writer, the docs gate and the push - or, for an issue that asks only for tests, into tests proved by faults - the test-writer, the tests gate and the push - or when the review sends findings back to the implementer, the writer or the test-writer.
+description: Use when the software factory has a planned CityLoom issue and its worktree and must turn the plan into tests and code - the test-writer's red commit, the red gate, the implementer, the green gate and the push - or, for a documentation issue, into pages - the writer, the docs gate and the push - or, for an issue that asks only for tests, into tests proved by faults - the test-writer, the tests gate and the push - or when the review sends findings back to the implementer, the writer or the test-writer, or the product owner rejects a feature.
 ---
 
 # Factory build: tests first, then the code, each through its gate
@@ -13,7 +13,7 @@ Run the gates from the main checkout's copy of `gate.py` (`$F`), never from the 
 
 ## 1. The red commit
 
-Skip to step 3 when a `**Factory · red**` record's sha is in `<wt>`'s history (`git -C <wt> merge-base --is-ancestor <sha> HEAD`). When `<wt>` already has commits after `BASE` but no such record (the line stopped mid-station), go to step 2 with them.
+This step and step 2 are skipped in a round with findings (but see **A rejection round**). Skip to step 3 when a `**Factory · red**` record's sha is in `<wt>`'s history (`git -C <wt> merge-base --is-ancestor <sha> HEAD`). When `<wt>` already has commits after `BASE` but no such record (the line stopped mid-station), go to step 2 with them.
 
 Dispatch the `test-writer` agent with `<wt>`, the issue's key, title, description and comments, and the `**Factory · plan**` record's plan. Do not write tests yourself. It returns `{ red, tests, stubs, notes }`, or `{ question }`: hand the question back (below).
 
@@ -29,9 +29,9 @@ python3 "$F/gate.py" red --repo <wt> --base "$BASE"
 
 ## 3. The implementer
 
-Skip to step 4 when a `**Factory · green**` record names `<wt>`'s HEAD.
+Skip to step 4 when a `**Factory · green**` record names `<wt>`'s HEAD, unless this round brings findings (the review's, the evidence check's gaps, or the product owner's rejection: **A rejection round**): a round with findings always dispatches, whatever record names the head.
 
-Dispatch the `implement` agent with `<wt>`, the issue's key, title, description and comments, the plan, the red record's sha and its gate report, and on a later round the green gate's problems or the review's findings (the `factory-review` skill sends you back here with them). Do not write the code yourself. The guard of `.claude/settings.json` refuses its edits to the tests; it may still try, and the green gate catches whatever got through.
+Dispatch the `implement` agent with `<wt>`, the issue's key, title, description and comments, the plan, the red record's sha and its gate report, and on a later round the green gate's problems or the findings of the round (the `factory-review` skill sends you back here with the review's, `factory-accept` with the product owner's). Do not write the code yourself. The guard of `.claude/settings.json` refuses its edits to the tests; it may still try, and the green gate catches whatever got through.
 
 It returns `{ head, commits, version, checks, notes }`, or `{ dispute }`: a test it believes is wrong, or a dependency between slices the plan did not name, which the dependency guard refuses. A dispute is handed back, quoting it whole: a person decides whether the test or the implementer is right, and changes the test (or the guard's table) in `<wt>` if it is the test (a new commit with the `Factory-Red` trailer, then a new red record by hand or by running step 2).
 
@@ -41,19 +41,42 @@ It returns `{ head, commits, version, checks, notes }`, or `{ dispute }`: a test
 python3 "$F/gate.py" green --repo <wt> --base "$BASE" --red <red sha>
 ```
 
-`<red sha>` is the red record's sha while it is in `<wt>`'s history. After a rebase (the `merge` agent brings the PR up to date with `main`) the red commit has a new sha: it is then the last commit of the branch carrying the trailer, `git -C <wt> log -1 --format=%H --grep '^Factory-Red: CLM-<n>$' "$BASE"..HEAD`; say so in the green record. No such commit means the history lost the red commit: hand back.
+`<red sha>` is the latest red record's sha while it is in `<wt>`'s history. After a rebase (the `merge` agent brings the PR up to date with `main`) the red commit has a new sha: it is then the last commit of the branch carrying the trailer, `git -C <wt> log -1 --format=%H --grep '^Factory-Red: CLM-<n>$' "$BASE"..HEAD`; say so in the green record. No such commit means the history lost the red commit: hand back.
 
-- `PASS`: push the branch as the App (README, **Acting on GitHub as the App**): `git -C <wt> push -u origin HEAD` with the App's credential helper. The red commit goes up with the green ones, so the branch shows the tests failing and then passing. Then post `**Factory · green** \`<HEAD sha>\``, the gate's report and the implementer's `notes`. The issue goes on to `factory-review`.
+- `PASS`: push the branch as the App (README, **Acting on GitHub as the App**): `git -C <wt> push -u origin HEAD` with the App's credential helper. The red commit goes up with the green ones, so the branch shows the tests failing and then passing. Then post `**Factory · green** \`<HEAD sha>\``, directly under it the record's `Fixes rejection:` lines if it has any (below), then the gate's report and the implementer's `notes`. The issue goes on to `factory-review`. (When `factory-evidence` step 5 runs this gate again on a head that moved, the issue goes on as that step says.)
 - `FAIL`: back to step 3 with the gate's problems, quoted; at most `rounds.green` rounds in all, then hand back with the last report. A problem that says a test or a guarded file changed since the red commit is never fixed by the implementer changing it back by hand: send it back, and if it comes again, hand back.
 - `REFUSED`: as for the red gate. A red commit not in the history means the history was rewritten: hand back.
 
 A push that git rejects (someone else pushed to the branch) is a hand-back: never force-push.
 
+## The `Fixes rejection:` lines
+
+They are what lets the product owner judge a rejected feature again (`factory-accept` step 4), so they are written by these rules alone. They are the lines of a `**Factory · green**` record directly under its header, before anything else, each exactly `Fixes rejection: <k>`. Only lines there count: the same text anywhere else in a record (the gate's report, anyone's notes) is not one.
+
+- **Added** in one case: on the green record of a rejection round (below) in which the implementer made new commits for rejection `<k>`'s findings.
+- **Carried**: once written, a line is on every later green record of the branch, whoever posts it: after a later build round (this skill), or after the gate runs again on a rebased head (this skill, or `factory-evidence` step 5). Copy every such line from the newest green record before the new one that counts (`factory-triage`, **Whose records count**), as long as the branch keeps the fix commits: they are still in it, rebased or built upon. A history that dropped one, or one where you cannot tell, gets none.
+- **Never otherwise**: not from your reading of the diff, and not added to a record afterwards. A newer rejection needs a line of its own `<k>`: an earlier line says nothing about it.
+
+## A rejection round
+
+The product owner rejected the feature (`**Factory · rejected <k>**`). `factory-accept` step 9 sends you here, or README **Where an issue is**, step 3, does in a later pass. The PR is open and its issue stays in `linear.states.working`. The round's input is the `findings` of the newest `rejected` record that counts (criterion, what was observed, the steps; nothing else of that verdict), given as findings and as rejection `<k>`'s. If they cannot be read, build nothing: run `factory-accept`, which defers (its step 0).
+
+- **A finding that needs a new test** (a behaviour a test of the repository can check, and none does): the implementer may not write it, so the `test-writer` goes first. Where a red record already says it is for rejection `<k>` and its commit is in the branch (its sha, or after a rebase the trailer), that is done: go to step 3. Take `START`, the sha of the newest green record that counts: the last head the gates passed, never the worktree's HEAD, so that test commits a failed or stopped red gate left count as new, not as old tests, when it runs again. It must be `HEAD` or an ancestor of it; otherwise hand back. Dispatch it with what step 1 gives it, the findings, and that this is a rejection round: the branch already holds the change; it adds failing tests for these findings alone, as a new commit with the `Factory-Red` trailer, and changes no existing test. Then run step 2's gate with `--base "$START"`, not `"$BASE"` (the earlier tests pass by now). On `PASS`, post a new red record, saying it is for rejection `<k>`, and go to step 3 with its sha. Its `FAIL`, `REFUSED` and `question` are as in steps 1 and 2.
+- **A finding against an existing test or the plan** (a test asserts what was rejected, or the fix needs a dependency or a behaviour the plan does not allow): that is the implementer's dispute (step 3), and a hand-back. A person changes the test or posts a new plan. A person who holds that the finding is wrong takes the PR over instead, with a comment that begins `**Factory · deferred**`; say both in the hand-back.
+- Otherwise go to step 3.
+
+Steps 3 and 4 run with their own rounds. The implementer **made new commits for the findings** when this round's green gate passes and commits it made in this round, after its first dispatch, are in the branch: the green record then adds `Fixes rejection: <k>` (above). A test-writer's commit or the merge agent's is not the implementer's.
+
+When the implementer ends the round with no new commit (and no dispute), post no green record and never write the line:
+
+- the worktree's HEAD is the PR's head (`gh pr view <pr> --repo <github.repo> --json headRefOid`): run `factory-accept`, saying the build for rejection `<k>` ended with no new commit. It defers the PR to the person (its step 0);
+- otherwise the branch holds commits the PR does not (a red commit, or what a stopped run left): hand back, naming them. A person decides what becomes of them, or takes the PR over with a `**Factory · deferred**` comment.
+
 ## The docs flow
 
-Its build is one agent and one gate. Skip to step D2 when `<wt>` already has commits after `BASE` and no `**Factory · docs**` record names its HEAD (the line stopped mid-station); skip the station when one does.
+Its build is one agent and one gate. In a round with findings, always start at step D1. Otherwise, skip to step D2 when `<wt>` already has commits after `BASE` and no `**Factory · docs**` record names its HEAD (the line stopped mid-station); skip the station when one does.
 
-**D1. The writer.** Dispatch the `writer` agent with `<wt>`, the issue's key, title, description and comments, the `**Factory · plan**` record's plan, and on a later round the docs gate's problems or the review's findings (the `factory-review` skill sends you back here with them). Do not write the pages yourself. It returns `{ head, commits, pages, checks, notes }`, or `{ question }`: hand the question back (below).
+**D1. The writer.** Dispatch the `writer` agent with `<wt>`, the issue's key, title, description and comments, the `**Factory · plan**` record's plan, and on a later round the docs gate's problems or the findings of the round (the `factory-review` skill sends you back here with them). Do not write the pages yourself. It returns `{ head, commits, pages, checks, notes }`, or `{ question }`: hand the question back (below).
 
 **D2. The docs gate.** It needs no database.
 
@@ -69,7 +92,7 @@ A push that git rejects is a hand-back: never force-push.
 
 ## The tests flow
 
-Its build is one agent and one gate, and no implementer: the code already works. The plan is the latest `**Factory · plan**` record; write it to a scratch file outside the worktree, `<plan file>`, for the gate, which reads its `## Faults`. Skip to step T2 when `<wt>` already has commits after `BASE` and no `**Factory · tests**` record names its HEAD; skip the station when one does.
+Its build is one agent and one gate, and no implementer: the code already works. The plan is the latest `**Factory · plan**` record; write it to a scratch file outside the worktree, `<plan file>`, for the gate, which reads its `## Faults`. In a round with findings, always start at step T1. Otherwise, skip to step T2 when `<wt>` already has commits after `BASE` and no `**Factory · tests**` record names its HEAD; skip the station when one does.
 
 **T1. The test-writer.** Dispatch the `test-writer` agent with `<wt>`, the flow (`tests`), the issue's key, title, description and comments, the plan, the port, and on a later round the tests gate's brief report (never the full one: the test-writer does not see the faults) or the review's findings. It returns `{ head, tests, bugs, notes }`, or `{ question }`: hand the question back (below).
 
