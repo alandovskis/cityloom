@@ -35,15 +35,20 @@ ALLOWED = (
     "docs/**",
 )
 
-# The rules, the standard and what decides whether a check passes.
+_AGENTS = "instructions or configuration of an agent"
+_TOOLS = "configuration of a tool that builds, checks or reads the change"
+
+# The rules, the standard and what decides whether a check passes. A name that starts `**/` is refused at any depth, an
+# allowed folder's included. These and `RISKY` are matched without regard to case (`_names`).
 PROTECTED = (
-    (".claude/**", "the factory itself"),
+    ("**/.claude/**", "the factory itself"),
     (".github/**", "the repository's automation and CI"),
     ("scripts/**", "the scripts that check and ship the product"),
     (f"{_EDITOR}/src/i18n_guard.rs", "a guard"),
     (f"{_EDITOR}/src/layout_guard.rs", "a guard"),
     (f"{_EDITOR}/src/dependency_guard.rs", "a guard"),
     (f"{_EDITOR}/src/shared/contrast.rs", "a guard"),
+    ("crates/*/src/**/*_guard.rs", "a guard"),
     ("PRODUCT.md", "the standard a feature is judged by"),
     ("**/CLAUDE.md", "the rules the code is written by"),
     ("DESIGN.md", "the rules of the design"),
@@ -51,6 +56,17 @@ PROTECTED = (
     ("justfile", "what the checks run"),
     ("sonar-project.properties", "what the analysis checks"),
     ("tests/e2e/playwright.config.ts", "what the browser tests run"),
+    ("**/CLAUDE.local.md", _AGENTS),
+    ("**/AGENTS.md", _AGENTS),
+    ("**/.mcp.json", _AGENTS),
+    ("**/.npmrc", _TOOLS),
+    ("**/npm-shrinkwrap.json", _TOOLS),
+    ("**/tsconfig*.json", _TOOLS),
+    ("**/.cargo/**", _TOOLS),
+    ("**/.prettierrc*", _TOOLS),
+    ("**/.prettierignore", _TOOLS),
+    ("**/.gitattributes", _TOOLS),
+    ("**/.gitmodules", _TOOLS),
 )
 
 _ACCOUNTS = "accounts, sign-in, sharing or sync"
@@ -65,6 +81,7 @@ RISKY = (
     (f"{_EDITOR}/src/**/store.rs", _STORED),
     (f"{_EDITOR}/src/**/store/**", _STORED),
     (f"{_EDITOR}/src/project/migrate.rs", _STORED),
+    (f"{_EDITOR}/src/project/migrate/**", _STORED),
     (f"{_EDITOR}/src/account/**", _ACCOUNTS),
     (f"{_EDITOR}/src/share/**", _ACCOUNTS),
     (f"{_EDITOR}/src/sync/**", _ACCOUNTS),
@@ -89,8 +106,14 @@ Reader = Callable[[str], Tuple[Optional[str], Optional[str]]]
 VersionOnly = Callable[[str, str, str], bool]
 
 
+def _names(pattern: str, path: str) -> bool:
+    """Whether a refusing pattern names the path. Without regard to case: on a file system that ignores it (macOS's),
+    `Claude.md` is read as `CLAUDE.md`. What lets a path through (`ALLOWED`, `LISTS`, `VERSION_FILES`) is exact."""
+    return glob(pattern.casefold(), path.casefold())
+
+
 def _reason_in(table: Tuple[Tuple[str, str], ...], path: str) -> Optional[str]:
-    return next((reason for pattern, reason in table if glob(pattern, path)), None)
+    return next((reason for pattern, reason in table if _names(pattern, path)), None)
 
 
 def _unique_keys(pairs: List[Tuple[str, object]]) -> dict:
@@ -175,7 +198,7 @@ def _problem(path: str, read: Reader, version_only: VersionOnly) -> Optional[str
     reason = _reason_in(RISKY, path)
     if reason:
         return f"risky: {reason}"
-    if any(glob(pattern, path) for pattern in _CARGO_FILES):
+    if any(_names(pattern, path) for pattern in _CARGO_FILES):
         if path in VERSION_FILES:
             before, after = read(path)
             if before is not None and after is not None and version_only(path, before, after):

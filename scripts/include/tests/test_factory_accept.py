@@ -141,6 +141,54 @@ class Scope(unittest.TestCase):
             with self.subTest(path):
                 self.assertEqual(problems(edited(path)), [])
 
+    def assert_refused_by_its_own_rule(self, paths: list[str]) -> None:
+        """Each of `paths` is in an allowed folder, so only a rule that names it can refuse it."""
+        for path in paths:
+            with self.subTest(path):
+                found = problems(edited(path))
+                self.assertEqual(len(found), 1, found)
+                self.assertTrue(found[0].startswith(f"{path}: "), found[0])
+                self.assertNotIn("outside the folders", found[0])
+
+    def test_rules_and_tool_configuration_refuse_at_any_depth(self) -> None:
+        self.assert_refused_by_its_own_rule([
+            "web/.claude/settings.json",
+            "docs/CLAUDE.md",
+            "web/CLAUDE.local.md",
+            "docs/AGENTS.md",
+            "web/.mcp.json",
+            "tests/e2e/tests/.npmrc",
+            "web/npm-shrinkwrap.json",
+            "tests/e2e/tests/tsconfig.json",
+            "website/docs/tsconfig.base.json",
+            "crates/cityloom_ui/src/.cargo/config.toml",
+            "web/.prettierrc",
+            "docs/.prettierrc.json",
+            "web/.prettierignore",
+            "web/.gitattributes",
+            "docs/.gitmodules",
+        ])
+
+    def test_every_guard_of_a_crates_source_refuses(self) -> None:
+        self.assert_refused_by_its_own_rule([f"{SRC}/ui_guard.rs", "crates/cityloom_model/src/street/new_guard.rs"])
+
+    def test_the_case_of_a_name_does_not_get_it_through(self) -> None:
+        self.assert_refused_by_its_own_rule([
+            "docs/Claude.md",
+            "web/.NPMRC",
+            "web/Package.json",
+            "web/Cargo.TOML",
+            "web/RustFmt.toml",
+            "web/Railway.toml",
+            f"{SRC}/UI_Guard.rs",
+            f"{SRC}/Shared/Contrast.rs",
+            f"{SRC}/Sync/hub.rs",
+            f"{SRC}/city/Store.rs",
+        ])
+
+    def test_the_migration_refuses_as_a_folder_too(self) -> None:
+        self.assert_refused_by_its_own_rule([f"{SRC}/project/migrate/mod.rs"])
+
     def test_another_crates_version_alone_still_refuses(self) -> None:
         path = "crates/cityloom_model/Cargo.toml"
         self.assert_refused({path: ('version = "0.1.0"\n', 'version = "0.2.0"\n')}, path)
