@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -327,7 +328,20 @@ class Lists(unittest.TestCase):
                 self.refuses(path, dumps(SPEC_MAP), changed(SPEC_MAP, change))
 
 
-class AcceptScopeGate(unittest.TestCase):
+def tree_commit(repo: Path, entries: list[tuple[str, str, bytes]]) -> str:
+    """A commit on HEAD that adds `entries` (mode, object, path) to its tree, made in the index alone, so a path or a
+    mode the file system cannot hold can be in it. HEAD and the index are left as they were."""
+    info = b"".join(f"{mode} {sha}\t".encode() + path + b"\0" for mode, sha, path in entries)
+    subprocess.run(["git", "update-index", "-z", "--index-info"], cwd=repo, input=info, check=True)
+    tree = git(repo, "write-tree")
+    made = git(repo, "commit-tree", tree, "-p", "HEAD", "-m", "from the index")
+    git(repo, "read-tree", "HEAD")
+    return made
+
+
+class Repository(unittest.TestCase):
+    """A throwaway repository with one commit, the base."""
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -346,6 +360,40 @@ class AcceptScopeGate(unittest.TestCase):
         saved = os.environ.pop("DATABASE_URL", None)
         self.addCleanup(lambda: saved is None or os.environ.__setitem__("DATABASE_URL", saved))
 
+    def blob(self) -> str:
+        return git(self.repo, "rev-parse", f"{self.base}:web/app.css")
+
+
+class ChangedPaths(Repository):
+    """`Gate._changed`, which every gate reads the change by."""
+
+    def changed(self, made: str, repo: Path | None = None) -> list[str]:
+        return gate.Gate(repo or self.repo)._changed(self.base, made)
+
+    def test_the_first_path_keeps_its_leading_space_or_newline(self) -> None:
+        for path in [" scripts/a.py", "\nscripts/a.py"]:
+            with self.subTest(repr(path)):
+                made = tree_commit(self.repo, [("100644", self.blob(), path.encode())])
+                self.assertEqual(self.changed(made), [path])
+
+    def test_a_path_that_is_not_utf8_is_refused(self) -> None:
+        made = tree_commit(self.repo, [("100644", self.blob(), b"scripts/\xff.py")])
+        with self.assertRaisesRegex(gate.Refused, "not UTF-8"):
+            self.changed(made)
+
+    def test_a_submodule_set_to_be_ignored_is_listed(self) -> None:
+        ignored = '[submodule "s"]\n\tpath = web/s\n\turl = ./s\n\tignore = all\n'
+        self.base = commit(self.repo, {".gitmodules": ignored}, "a submodule's settings")
+        made = tree_commit(self.repo, [("160000", self.base, b"web/s")])
+        self.assertEqual(self.changed(made), ["web/s"])
+
+    def test_a_folder_of_the_repository_lists_every_change(self) -> None:
+        git(self.repo, "config", "diff.relative", "true")
+        made = commit(self.repo, {"scripts/a.py": "changed\n"}, "a script")
+        self.assertEqual(self.changed(made, self.repo / "web"), ["scripts/a.py"])
+
+
+class AcceptScopeGate(Repository):
     def command(self, base: str | None = None) -> tuple[int, str]:
         out = io.StringIO()
         with redirect_stdout(out):

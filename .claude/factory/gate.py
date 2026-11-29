@@ -569,10 +569,20 @@ class Gate:
     def _is_ancestor(self, older: str, newer: str) -> bool:
         return subprocess.run(["git", "merge-base", "--is-ancestor", older, newer], cwd=self.repo).returncode == 0
 
+    def _diff(self, a: str, b: str, form: str) -> List[str]:
+        """The fields of `git diff <form>` from a to b, each as it is, whatever the repository's configuration hides."""
+        # Both sides of a rename: a file renamed away is a change to the path it had. NUL-separated and not stripped: by
+        # lines, git quotes a path that is not ASCII, and no pattern would match it. No setting may leave a path out: a
+        # submodule's `ignore`, or `diff.relative` in a folder of the repository.
+        cmd = ["git", "diff", form, "-z", "--no-renames", "--ignore-submodules=none", "--no-relative", f"{a}..{b}"]
+        out = subprocess.run(cmd, cwd=self.repo, check=True, capture_output=True).stdout
+        try:
+            return [field.decode("utf-8") for field in out.split(b"\0") if field]
+        except UnicodeDecodeError as why:
+            raise Refused(f"a changed path is not UTF-8: {why.object!r}")
+
     def _changed(self, a: str, b: str) -> List[str]:
-        # Both sides of a rename: a file renamed away is a change to the path it had.
-        # NUL-separated: by lines, git quotes a path that is not ASCII, and no pattern would match it.
-        return [p for p in self.git("diff", "--name-only", "--no-renames", "-z", f"{a}..{b}").split("\0") if p]
+        return self._diff(a, b, "--name-only")
 
     def _ready(self, database: bool = True) -> None:
         if database and not os.environ.get("DATABASE_URL"):
