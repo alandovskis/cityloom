@@ -89,7 +89,8 @@ ce que produit l’importateur change pour les mêmes données.
 
 `just test-scripts` exécute `python3 -m unittest discover -s scripts/include/tests`, avec la bibliothèque standard
 seulement. Les tests sont `test_ci_changes.py` (le sélecteur de changements de l’intégration continue, et le fait que
-chaque spécification est dans un seul niveau et un seul groupe), `test_factory_config.py`, `test_factory_gate.py`,
+chaque spécification est dans un seul niveau et un seul groupe), `test_deploy.py` (les scripts de déploiement : aucune
+étape de construction ne voit le jeton de Railway, et le téléversement envoie ce que la construction a préparé), `test_factory_config.py`, `test_factory_gate.py`,
 `test_factory_guard.py` et `test_factory_faults.py` (l’usine logicielle; le dernier, les défauts que son flux de tests
 introduit dans le code), `test_issue_system.py` (les étiquettes, les formulaires de billets et
 les règles d’étiquetage concordent), `test_architecture_docs.py` (les pages d’Architecture nomment chaque tranche, clé

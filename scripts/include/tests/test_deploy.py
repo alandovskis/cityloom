@@ -128,13 +128,28 @@ class DeployScripts(unittest.TestCase):
         self.assertTrue(args.startswith(f"up {stage} --path-as-root --ci "), args)
         self.assertIn("--environment production --service cityloom", args)
 
+    def test_the_upload_leaves_no_compressed_copy_older_than_its_file(self) -> None:
+        # An artifact keeps no file times either, and the server does not send a copy older than its file.
+        stage = self.stage()
+        for suffix in ("br", "gz"):
+            copy = stage / "web" / f"index.html.{suffix}"
+            self.write(copy, "x")
+            os.utime(copy, (1_000_000, 1_000_000))
+        done = self.run_script("deploy-upload.sh", "stage")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        web = self.dir / "uploaded" / "web"
+        for suffix in ("br", "gz"):
+            self.assertGreaterEqual((web / f"index.html.{suffix}").stat().st_mtime, (web / "index.html").stat().st_mtime)
+
     def test_the_upload_refuses_an_incomplete_stage(self) -> None:
         for missing in ("cityloom_server", "Dockerfile", "web"):
             with self.subTest(missing):
                 stage = self.stage()
                 target = stage / missing
                 shutil.rmtree(target) if target.is_dir() else target.unlink()
-                self.assertNotEqual(self.run_script("deploy-upload.sh", "stage").returncode, 0)
+                done = self.run_script("deploy-upload.sh", "stage")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(f"stage has no {missing}", done.stderr)
                 self.assertEqual(self.logged(), [])
                 shutil.rmtree(stage)
 

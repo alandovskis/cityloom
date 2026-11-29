@@ -577,25 +577,58 @@ class Pipelines(unittest.TestCase):
         # What is compiled can read its build's environment (env!, include_str!) and ship it in the public wasm.
         jobs = self.jobs("postsubmit.yml")
         secret = "${{ secrets.RAILWAY_TOKEN }}"
+        in_production = []
         for workflow in self.WORKFLOWS.glob("*.yml"):
             with self.subTest(workflow.name):
+                text = self.text(workflow.name)
                 expected = 1 if workflow.name == "postsubmit.yml" else 0
-                self.assertEqual(self.text(workflow.name).count(secret), expected)
-                self.assertNotIn("secrets: inherit", self.text(workflow.name))
+                self.assertEqual(len(self.TOKEN_REFERENCE.findall(text)), expected)
+                self.assertNotRegex(text, r"(?i)secrets: inherit|tojson\(\s*secrets\s*\)")
+            in_production += [(workflow.name, n) for n, job in self.jobs(workflow.name).items() if self.in_production(job)]
         holding = [s for s in self.steps(jobs["deploy"]) if secret in s]
         self.assertEqual(len(holding), 1)
         self.assertIn(f"        env:\n          RAILWAY_TOKEN: {secret}", holding[0])
         self.assertIn('run: scripts/deploy-upload.sh "$RUNNER_TEMP/deploy-stage"', holding[0])
         self.assertEqual(holding[0], self.steps(jobs["deploy"])[-1])
         # The secret belongs to the environment, so a job outside it cannot read it.
-        self.assertEqual([n for n, text in jobs.items() if "environment: production" in text], ["deploy"])
+        self.assertEqual(in_production, [("postsubmit.yml", "deploy")])
+
+    # Any way an expression names the secret, or picks one by a computed name.
+    TOKEN_REFERENCE = re.compile(r"\bsecrets\s*(?:\.\s*RAILWAY_TOKEN\b|\[)", re.IGNORECASE)
+
+    def in_production(self, job: str) -> bool:
+        """Whether a job's `environment`, on one line or as a mapping, is production (GitHub ignores the case)."""
+        found = re.search(r"(?m)^    environment:(.*(?:\n      .*)*)", job)
+        return bool(found and re.search(r"(?i)\bproduction\b", found.group(1)))
+
+    def test_the_token_guard_reads_every_spelling(self) -> None:
+        for reference in ("secrets.RAILWAY_TOKEN", "secrets . railway_token", "secrets['RAILWAY_TOKEN']"):
+            with self.subTest(reference):
+                self.assertTrue(self.TOKEN_REFERENCE.search(f"${{{{{reference}}}}}"))
+        self.assertFalse(self.TOKEN_REFERENCE.search("${{ secrets.GITHUB_TOKEN }}"))
+        for job in (
+            "    environment: production\n",
+            "    environment: 'Production'\n",
+            "    environment:\n      name: production\n      url: https://x\n",
+            "    environment: { name: production }\n",
+        ):
+            with self.subTest(job):
+                self.assertTrue(self.in_production(job))
+        self.assertFalse(self.in_production("    environment:\n      name: github-pages\n    # production\n"))
+
+    def actions(self, job: str) -> list[str]:
+        """What a job's `uses:` lines name, without the pinned commit; a local action has none."""
+        return re.findall(r"(?m)^\s*(?:- )?uses:\s*([^\s@#]+)", job)
+
+    def test_a_local_action_is_not_missed(self) -> None:
+        self.assertEqual(self.actions("      - uses: ./.github/actions/browser-tests\n"), ["./.github/actions/browser-tests"])
 
     def test_the_upload_job_runs_nothing_the_build_could_have_changed(self) -> None:
         # A step can reach the later ones of its job (GITHUB_ENV, GITHUB_PATH, the workspace, the installed tools, a
         # process left running), so the token's job builds nothing, restores no cache and runs none of what was built.
         jobs = self.jobs("postsubmit.yml")
         upload = jobs["deploy"]
-        used = re.findall(r"uses: ([\w./-]+)@", upload)
+        used = self.actions(upload)
         self.assertEqual(used, ["actions/checkout", "actions/download-artifact", "actions/setup-node"])
         self.assertIn("package-manager-cache: false", upload)
         self.assertNotIn("cache:", upload.replace("package-manager-cache: false", ""))
