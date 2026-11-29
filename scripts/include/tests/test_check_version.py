@@ -74,10 +74,11 @@ class CheckVersion(unittest.TestCase):
         self.assert_statuses(1, 0, "--pull-request", HEAD_REF="alex/topic", PR_BODY="Releases: patch")
 
     def test_two_different_release_lines_fail(self) -> None:
-        status = self.status(
-            BASE_VERSION, "--pull-request", HEAD_REF="alex/topic", PR_BODY="Release: patch\nRelease: minor"
-        )
-        self.assertEqual(status, 1)
+        # Both heads: at the base's version alone, falling back to the "higher" rule would fail too.
+        self.assert_statuses(1, 1, "--pull-request", HEAD_REF="alex/topic", PR_BODY="Release: patch\r\nRelease: minor")
+
+    def test_the_same_release_line_twice_means_unchanged(self) -> None:
+        self.assert_statuses(0, 1, "--pull-request", HEAD_REF="alex/topic", PR_BODY="Release: patch\r\nRelease: patch")
 
 
 if __name__ == "__main__":
