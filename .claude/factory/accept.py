@@ -1,9 +1,9 @@
 """What the product owner may accept in the user's place (`gate.py accept-scope`).
 
 An accepted pull request merges with no action from the user, and merging deploys, so this fails closed: what cannot be
-read or parsed is refused. A change waits for the user when it touches what the product owner is judged by (`PROTECTED`)
-or is of a risky kind (`RISKY`), or changes more than the editor's version in the Cargo files. The shared lists a
-feature must add itself to (`LISTS`) may only gain entries.
+read or parsed is refused. A change waits for the user when it touches a path outside those a feature is made of
+(`ALLOWED`), or what the product owner is judged by (`PROTECTED`), or is of a risky kind (`RISKY`), or changes more than
+the editor's version in the Cargo files. The shared lists a feature must add itself to (`LISTS`) may only gain entries.
 
 Standard library only; scripts/include/tests/test_factory_accept.py tests it.
 """
@@ -20,6 +20,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "ci"))
 from ci_changes import glob  # noqa: E402
 
 _EDITOR = "crates/cityloom_editor"
+
+# Where a feature's own files are; a path none of these names is refused. Besides these, only `LISTS` and
+# `VERSION_FILES` may change, each by its own rule.
+ALLOWED = (
+    "crates/*/src/**",
+    "crates/*/tests/**",
+    "web/**",
+    "tests/e2e/tests/**",
+    "tests/e2e/fixtures/**",
+    "website/docs/**",
+    "website/i18n/**",
+    "website/sidebars.ts",
+    "docs/**",
+)
 
 # The rules, the standard and what decides whether a check passes.
 PROTECTED = (
@@ -167,6 +181,8 @@ def _problem(path: str, read: Reader, version_only: VersionOnly) -> Optional[str
             if before is not None and after is not None and version_only(path, before, after):
                 return None
         return f"risky: {_DEPENDENCIES} (only the version of cityloom_editor may change)"
+    if not any(glob(pattern, path) for pattern in ALLOWED):
+        return "outside the folders a feature is made of"
     return None
 
 

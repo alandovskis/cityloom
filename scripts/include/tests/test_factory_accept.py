@@ -106,6 +106,41 @@ class Scope(unittest.TestCase):
             with self.subTest(path):
                 self.assert_refused(edited(path), path)
 
+    def test_each_path_outside_the_allow_list_refuses(self) -> None:
+        for path in [
+            "unittest/__init__.py",
+            ".cargo/config.toml",
+            "tests/e2e/.npmrc",
+            "tests/e2e/npm-shrinkwrap.json",
+            "rust-toolchain.toml",
+            f"{EDITOR}/build.rs",
+            ".gitattributes",
+            ".prettierignore",
+            ".mcp.json",
+            "tests/e2e/helpers.ts",
+            "website/docusaurus.config.ts",
+            "website/src/pages/index.tsx",
+            "cities/montreal.toml",
+            "Web/app.css",
+        ]:
+            with self.subTest(path):
+                self.assert_refused(edited(path), path)
+
+    def test_each_allowed_folder_passes(self) -> None:
+        for path in [
+            f"{SRC}/junction/view/iso/build.rs",
+            "crates/cityloom_model/tests/import.rs",
+            "web/street.html",
+            "tests/e2e/tests/street.spec.ts",
+            "tests/e2e/fixtures/plateau.osm.pbf",
+            "website/docs/projects.md",
+            "website/i18n/fr-CA/docusaurus-plugin-content-docs/current/projects.md",
+            "website/sidebars.ts",
+            "docs/notes.md",
+        ]:
+            with self.subTest(path):
+                self.assertEqual(problems(edited(path)), [])
+
     def test_another_crates_version_alone_still_refuses(self) -> None:
         path = "crates/cityloom_model/Cargo.toml"
         self.assert_refused({path: ('version = "0.1.0"\n', 'version = "0.2.0"\n')}, path)
