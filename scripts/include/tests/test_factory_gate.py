@@ -572,7 +572,7 @@ class Gates(unittest.TestCase):
 
     def green_setup(self):
         red = self.red_commit()
-        green = commit(self.repo, {"crates/m/src/street.rs": (self.repo / "crates/m/src/street.rs").read_text().replace("todo!()", "2"), "crates/m/Cargo.toml": '[package]\nname = "m"\nversion = "0.2.0"\n'}, "Split")
+        green = commit(self.repo, {"crates/m/src/street.rs": (self.repo / "crates/m/src/street.rs").read_text().replace("todo!()", "2")}, "Split")
         return red, green
 
     def passing_runner(self, *heads: str) -> FakeRunner:
@@ -588,7 +588,7 @@ class Gates(unittest.TestCase):
         cargo_envs = [e for c, e in zip(runner.commands, runner.envs) if c[0] == "cargo"]
         self.assertTrue(cargo_envs and all(e.get("RUSTFLAGS") == "-D warnings" for e in cargo_envs))
         self.assertIn(("just", "format-check"), runner.commands)
-        self.assertIn(("scripts/check-version.sh", self.base), runner.commands)
+        self.assertIn(("scripts/check-version.sh", "--unchanged", self.base), runner.commands)
 
     def test_the_green_gate_refuses_a_change_to_a_test_block(self):
         red, _ = self.green_setup()
@@ -1102,7 +1102,6 @@ class TestsGate(unittest.TestCase):
 
     def tests_commit(self, extra: dict[str, str] | None = None, test: str = NEW_TEST) -> str:
         files = {"crates/m/src/street.rs": PRODUCT.replace("    #[test]\n    fn keeps() {}\n", test)}
-        files.update(self.raise_version())
         files.update(extra or {})
         return commit(self.repo, files, "Test the word")
 
@@ -1129,7 +1128,7 @@ class TestsGate(unittest.TestCase):
         full = [e for c, e in zip(runner.commands, runner.envs) if c[:2] == ("cargo", "test") and "--no-fail-fast" in c]
         self.assertTrue(full and all(e.get("RUSTFLAGS") == "-D warnings" for e in full))
         self.assertIn(("just", "format-check"), runner.commands)
-        self.assertIn(("scripts/check-version.sh", self.base), runner.commands)
+        self.assertIn(("scripts/check-version.sh", "--unchanged", self.base), runner.commands)
         self.assertIn(("just", "test-scripts"), runner.commands)
         # Each new test runs alone, by its full name, in its own process: once with no fault, then once per fault.
         self.assertEqual(len(runner.exe_runs()), 4)
@@ -1227,7 +1226,7 @@ class TestsGate(unittest.TestCase):
     def test_product_code_beside_new_tests_in_one_file_is_refused(self):
         head = commit(
             self.repo,
-            dict(self.raise_version(), **{"crates/m/src/street.rs": PRODUCT.replace("    2\n", "    3 - 1\n").replace("    #[test]\n    fn keeps() {}\n", NEW_TEST)}),
+            {"crates/m/src/street.rs": PRODUCT.replace("    2\n", "    3 - 1\n").replace("    #[test]\n    fn keeps() {}\n", NEW_TEST)},
             "Also change the code",
         )
         report = self.gate(self.runner(head)).tests(self.base, self.spec)
@@ -1248,10 +1247,18 @@ class TestsGate(unittest.TestCase):
         report = self.gate(self.runner(head)).tests(self.base, self.spec)
         self.assertEqual(report.problems, [])
 
-    def test_more_than_the_version_line_of_the_lockfile_is_refused(self):
-        head = self.tests_commit({"Cargo.lock": '[[package]]\nname = "cityloom_editor"\nversion = "0.1.1"\n\n[[package]]\nname = "m"\nversion = "0.2.0"\n'})
-        report = self.gate(self.runner(head)).tests(self.base, self.spec)
-        self.assertEqual(report.problems, ["Cargo.lock: changes more than the version line of cityloom_editor"])
+    def test_the_tests_flow_refuses_a_raised_version(self):
+        head = self.tests_commit(self.raise_version())
+        runner = self.runner(head)
+        report = self.gate(runner).tests(self.base, self.spec)
+        self.assertEqual(
+            report.problems,
+            [
+                "Cargo.lock: not a test, and the tests flow changes only tests",
+                "crates/cityloom_editor/Cargo.toml: not a test, and the tests flow changes only tests",
+            ],
+        )
+        self.assertEqual(runner.exe_runs(), [])
 
     def test_checks_the_factory_and_documentation_are_refused_whatever_matches_a_test_file(self):
         head = self.tests_commit(
@@ -1291,7 +1298,7 @@ class TestsGate(unittest.TestCase):
         self.assertEqual(report.problems, ["tests/e2e/tests/street.spec.ts: the existing test adds a lane is changed or gone"])
 
     def test_a_branch_with_no_new_test_fails(self):
-        head = commit(self.repo, self.raise_version(), "Only the version")
+        head = commit(self.repo, {"crates/m/tests/helpers.rs": "pub fn helper() {}\n"}, "Only a helper")
         listing = BINARY + "tests::keeps: test\n"
         runner = TestsRunner(self.repo, listings={self.base: listing, head: listing}, runs={head: (0, BINARY + "test tests::keeps ... ok\n")})
         report = self.gate(runner).tests(self.base, self.spec)

@@ -14,8 +14,9 @@ It lists the tests at the base by checking the base out in the same worktree (on
 incrementally) and comes back to where it started.
 
 The green gate passes a head when every test passes, built as CI builds it (RUSTFLAGS=-D warnings), formatting and the
-version bump hold, and nothing the test-writer owns changed since the red commit: no test file (`is_test_file`), no
-`#[cfg(test)]` block, and nothing else of the guarded set (`is_guarded`: the checks and the factory itself).
+version line is the base's, and nothing the test-writer owns changed since the red commit: no test file
+(`is_test_file`), no `#[cfg(test)]` block, and nothing else of the guarded set (`is_guarded`: the checks and the factory
+itself).
 
 The docs gate is the documentation flow's, which has no red commit: it passes a head when every file the branch changes
 is documentation (the `docs` rule of scripts/ci/spec-map.json) and none is guarded or the site's configuration,
@@ -33,11 +34,12 @@ rules). It wants the worktree clean, so that what was judged is HEAD, and the sc
 neither in the worktree nor around it.
 
 The tests gate is the tests flow's (CLM-100), for an issue that asks only for tests of code that already works: there is
-no red commit, so each new test is proved by mutation instead. It passes a head when the branch changes only tests (and
-the version line), keeps every existing test as it was, adds at least one test, every test passes as the green gate
-runs them, and each new test catches at least one fault of the code the plan's `## Faults` names (faults.py): the gate
-applies each fault, runs the new tests, and takes it back. `--proved <sha>` keeps the proof made at that head over a
-rebase that changed nothing it rests on; `--brief` leaves the faults out of the report (for the test-writer).
+no red commit, so each new test is proved by mutation instead. It passes a head when the branch changes only tests,
+leaves the version line as the base's, keeps every existing test as it was, adds at least one test, every test passes as
+the green gate runs them, and each new test catches at least one fault of the code the plan's `## Faults` names
+(faults.py): the gate applies each fault, runs the new tests, and takes it back. `--proved <sha>` keeps the proof made
+at that head over a rebase that changed nothing it rests on; `--brief` leaves the faults out of the report (for the
+test-writer).
 
     gate.py tests  --repo <worktree> --base <rev> --faults <file> [--proved <sha>] [--brief]
     gate.py faults --repo <main checkout> --faults <file> [--browser]   the plan's faults, before it is posted
@@ -332,7 +334,7 @@ def run(cmd: List[str], cwd: Path, env: Optional[dict] = None, timeout: Optional
 # ---- the tests flow: what is test code, and what an existing test is ------------------------------------------------
 
 # Besides the test files, what the tests flow may change: the feature list (a new test file's feature), the contrast
-# measures (a test file in all but name), and the editor's version line (`VERSION_FILES`, checked line by line).
+# measures (a test file in all but name). Not the editor's version: the batch's integration branch raises it.
 TESTS_FLOW_FILES = (
     "scripts/ci/features.json",
     "scripts/ci/spec-map.json",
@@ -726,7 +728,7 @@ class Gate:
         else:
             report.problems += [f"Rust: {name} fails" for name, outcome in sorted(results.items()) if outcome == "failed"]
             report.problems += problems
-        for cmd in (["just", "format-check"], ["scripts/check-version.sh", base]):
+        for cmd in (["just", "format-check"], ["scripts/check-version.sh", "--unchanged", base]):
             code, out = self._tool(cmd, self.repo)
             if code != 0:
                 report.problems.append(f"`{' '.join(cmd)}` fails: {_last_error(out)}")
@@ -902,10 +904,7 @@ class Gate:
         checks = [p for p in GUARDED if p not in TEST_FILES]
         for path in sorted(changed):
             before, after = self._show(base, path), self._show(head, path)
-            if path in VERSION_FILES:
-                if not version_only(path, before or "", after or ""):
-                    problems.append(f"{path}: changes more than the version line of cityloom_editor")
-            elif path in TESTS_FLOW_FILES:
+            if path in TESTS_FLOW_FILES:
                 continue
             elif any(glob(p, path) for p in checks):
                 problems.append(f"{path}: a check or the factory's own file, which the tests flow may not change")
@@ -1053,7 +1052,7 @@ class Gate:
             rust_new = sorted(set(results) - rust_before)
             report.problems += [f"Rust: the new test {name} is ignored" for name in rust_new if results[name] == "ignored"]
             report.problems += problems
-        for cmd in (["just", "format-check"], ["scripts/check-version.sh", base], ["just", "test-scripts"]):
+        for cmd in (["just", "format-check"], ["scripts/check-version.sh", "--unchanged", base], ["just", "test-scripts"]):
             code, out = self._tool(cmd, self.repo)
             if code != 0:
                 report.problems.append(f"`{' '.join(cmd)}` fails: {_last_error(out)}")
