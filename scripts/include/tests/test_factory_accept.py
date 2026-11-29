@@ -1,0 +1,327 @@
+"""What the product owner may accept in the user's place (.claude/factory/accept.py): `just test-scripts`.
+
+An accepted pull request merges, and merging deploys, so `gate.py accept-scope` fails closed: these tests pin which
+paths it refuses, which changes to the shared lists it lets through, and that what it cannot read is refused. git is
+real, in a throwaway repository.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from typing import Callable
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / ".claude" / "factory"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import accept  # noqa: E402
+import gate  # noqa: E402
+from test_factory_gate import commit, git  # noqa: E402
+
+EDITOR = "crates/cityloom_editor"
+SRC = f"{EDITOR}/src"
+TOML = f"{EDITOR}/Cargo.toml"
+
+TOML_BASE = '[package]\nname = "cityloom_editor"\nversion = "0.1.0"\n\n[dependencies]\nserde = "1.0.0"\n'
+LOCK_BASE = '[[package]]\nname = "cityloom_editor"\nversion = "0.1.0"\n\n[[package]]\nname = "serde"\nversion = "1.0.0"\n'
+
+
+def problems(files: dict) -> list:
+    """scope_problems over `files`: each path with its text at the base and at the head."""
+    return accept.scope_problems(sorted(files), files.__getitem__, gate.version_only)
+
+
+def edited(path: str) -> dict:
+    return {path: ("before\n", "after\n")}
+
+
+class Scope(unittest.TestCase):
+    def assert_refused(self, files: dict, path: str) -> None:
+        found = problems(files)
+        self.assertEqual(len(found), 1, found)
+        self.assertTrue(found[0].startswith(f"{path}: "), found[0])
+
+    def test_a_normal_feature_passes(self) -> None:
+        files = {}
+        for path in [
+            f"{SRC}/street/model/mod.rs",
+            f"{SRC}/street/i18n/fr.ftl",
+            "web/app.css",
+            "tests/e2e/tests/street.spec.ts",
+            "website/docs/projects.md",
+        ]:
+            files.update(edited(path))
+        files[TOML] = (TOML_BASE, TOML_BASE.replace('version = "0.1.0"', 'version = "0.2.0"'))
+        files["Cargo.lock"] = (LOCK_BASE, LOCK_BASE.replace('version = "0.1.0"', 'version = "0.2.0"'))
+        self.assertEqual(problems(files), [])
+
+    def test_each_protected_path_refuses(self) -> None:
+        for path in [
+            ".claude/agents/product-owner.md",
+            ".github/labels.yml",
+            "scripts/check-version.sh",
+            f"{SRC}/i18n_guard.rs",
+            f"{SRC}/layout_guard.rs",
+            f"{SRC}/dependency_guard.rs",
+            f"{SRC}/shared/contrast.rs",
+            "PRODUCT.md",
+            "CLAUDE.md",
+            f"{SRC}/street/CLAUDE.md",
+            "DESIGN.md",
+            "docs/glossary-fr-ca.md",
+            "justfile",
+            "sonar-project.properties",
+            "tests/e2e/playwright.config.ts",
+        ]:
+            with self.subTest(path):
+                self.assert_refused(edited(path), path)
+
+    def test_each_risky_path_refuses(self) -> None:
+        for path in [
+            "crates/cityloom_server/migrations/0007_x.sql",
+            "crates/cityloom_server/src/work.rs",
+            f"{SRC}/shared/store.rs",
+            f"{SRC}/city/store/mod.rs",
+            f"{SRC}/project/migrate.rs",
+            f"{SRC}/account/vm.rs",
+            f"{SRC}/share/model.rs",
+            f"{SRC}/sync/hub.rs",
+            "package.json",
+            "tests/e2e/package-lock.json",
+            "website/package.json",
+            "rustfmt.toml",
+            "deploy/Dockerfile",
+            "dockerfiles/rust.Dockerfile",
+            "railway.toml",
+            ".railwayignore",
+            "crates/cityloom_model/Cargo.toml",
+        ]:
+            with self.subTest(path):
+                self.assert_refused(edited(path), path)
+
+    def test_another_crates_version_alone_still_refuses(self) -> None:
+        path = "crates/cityloom_model/Cargo.toml"
+        self.assert_refused({path: ('version = "0.1.0"\n', 'version = "0.2.0"\n')}, path)
+
+    def test_a_path_with_a_control_character_refuses(self) -> None:
+        # `**` in a pattern does not cross a newline, so such a path would match nothing and pass.
+        path = "scripts/a\nb.sh"
+        found = problems(edited(path))
+        self.assertEqual(len(found), 1, found)
+        self.assertIn(repr(path), found[0])
+
+    def test_cargo_files_may_change_only_the_editors_version(self) -> None:
+        added = TOML_BASE + 'left-pad = "1.0.0"\n'
+        other = LOCK_BASE.replace('name = "serde"\nversion = "1.0.0"', 'name = "serde"\nversion = "1.0.1"')
+        for name, path, texts in [
+            ("a dependency added", TOML, (TOML_BASE, added)),
+            ("another package's version", "Cargo.lock", (LOCK_BASE, other)),
+            ("a new Cargo.toml", "crates/new/Cargo.toml", (None, TOML_BASE)),
+            ("the editor's Cargo.toml new", TOML, (None, TOML_BASE)),
+            ("the editor's Cargo.toml gone", TOML, (TOML_BASE, None)),
+            ("a second Cargo.lock", "website/Cargo.lock", (LOCK_BASE, LOCK_BASE)),
+        ]:
+            with self.subTest(name):
+                self.assert_refused({path: texts}, path)
+
+
+FEATURES = {
+    "_comment": "the features",
+    "unmapped_limit_percent": 19.47,
+    "features": [
+        {"id": "a", "en": "A", "code": ["a.rs", "b.rs"], "specs": ["street"]},
+        {"id": "b", "en": "B", "code": ["c.rs"], "specs": []},
+    ],
+}
+TIERS = {"_comment": "the tiers", "ui": ["about", "street"], "e2e": ["serve"], "archive_also": ["street"]}
+SPEC_MAP = {
+    "_comment": "the map",
+    "groups": {"street": ["street", "edits"]},
+    "rules": [
+        {"paths": ["docs/**"], "docs": True},
+        {"paths": ["crates/**"], "specs": ["@street"]},
+    ],
+}
+
+
+def dumps(value: object) -> str:
+    return json.dumps(value, indent=2) + "\n"
+
+
+def changed(value: dict, change: Callable[[dict], object]) -> str:
+    copy = json.loads(json.dumps(value))
+    change(copy)
+    return dumps(copy)
+
+
+class Lists(unittest.TestCase):
+    def passes(self, path: str, base: dict, change: Callable[[dict], object]) -> None:
+        self.assertEqual(problems({path: (dumps(base), changed(base, change))}), [])
+
+    def refuses(self, path: str, before: str | None, after: str | None) -> None:
+        found = problems({path: (before, after)})
+        self.assertEqual(len(found), 1, found)
+        self.assertTrue(found[0].startswith(f"{path}: "), found[0])
+
+    def test_a_list_may_only_gain_entries(self) -> None:
+        features, tiers = "scripts/ci/features.json", "tests/e2e/tiers.json"
+        new = {"id": "c", "en": "C", "code": ["d.rs"], "specs": []}
+        for name, path, base, change in [
+            ("a new feature", features, FEATURES, lambda f: f["features"].append(new)),
+            ("a new feature between two", features, FEATURES, lambda f: f["features"].insert(1, new)),
+            ("a new glob", features, FEATURES, lambda f: f["features"][0]["code"].insert(1, "e.rs")),
+            ("a new spec in a tier", tiers, TIERS, lambda t: t["ui"].insert(1, "green")),
+        ]:
+            with self.subTest(name):
+                self.passes(path, base, change)
+
+        repeated = dict(FEATURES["features"][0], code=["a.rs", "b.rs", "z.rs"])
+        for name, path, base, change in [
+            ("a feature removed", features, FEATURES, lambda f: f["features"].pop()),
+            ("a glob removed", features, FEATURES, lambda f: f["features"][0]["code"].pop()),
+            ("a key removed", features, FEATURES, lambda f: f["features"][0].pop("en")),
+            ("a string changed", features, FEATURES, lambda f: f["features"][0].update(en="Other")),
+            ("an id changed", features, FEATURES, lambda f: f["features"][0].update(id="z")),
+            ("features reordered", features, FEATURES, lambda f: f["features"].reverse()),
+            ("globs reordered", features, FEATURES, lambda f: f["features"][0]["code"].reverse()),
+            ("the limit raised", features, FEATURES, lambda f: f.update(unmapped_limit_percent=50)),
+            ("the limit lowered", features, FEATURES, lambda f: f.update(unmapped_limit_percent=1)),
+            ("an id repeated", features, FEATURES, lambda f: f["features"].insert(0, repeated)),
+            ("a list made an object", features, FEATURES, lambda f: f.update(features={})),
+            ("a spec removed", tiers, TIERS, lambda t: t["ui"].pop()),
+            ("a spec changed", tiers, TIERS, lambda t: t.update(ui=["about", "streets"])),
+            ("specs reordered", tiers, TIERS, lambda t: t["ui"].reverse()),
+            ("a tier removed", tiers, TIERS, lambda t: t.pop("e2e")),
+        ]:
+            with self.subTest(name):
+                self.refuses(path, dumps(base), changed(base, change))
+
+        for path, base in [(features, FEATURES), (tiers, TIERS)]:
+            text = dumps(base)
+            for name, before, after in [
+                ("deleted", text, None),
+                ("new", None, text),
+                ("invalid at the head", text, "{"),
+                ("invalid at the base", "{", text),
+                ("a key twice", text, text.replace("{", '{"_comment": "x",', 1)),
+                ("not a number JSON knows", text, text.replace("{", '{"x": NaN,', 1)),
+                ("nested too deep to read", text, "[" * 100_000),
+            ]:
+                with self.subTest(f"{path} {name}"):
+                    self.refuses(path, before, after)
+
+    def test_a_number_is_not_a_boolean(self) -> None:
+        self.refuses("tests/e2e/tiers.json", '{"a": 1}', '{"a": true}')
+
+    def test_the_spec_map_may_only_gain_groups_and_members(self) -> None:
+        path = "scripts/ci/spec-map.json"
+        for name, change in [
+            ("a new group", lambda m: m["groups"].update(green=["green"])),
+            ("a new member", lambda m: m["groups"]["street"].insert(1, "green")),
+        ]:
+            with self.subTest(name):
+                self.passes(path, SPEC_MAP, change)
+
+        rule = {"paths": ["web/**"], "specs": "none"}
+        for name, change in [
+            ("a rule at the start", lambda m: m["rules"].insert(0, rule)),
+            ("a rule at the end", lambda m: m["rules"].append(rule)),
+            ("a path in a rule", lambda m: m["rules"][0]["paths"].append("web/**")),
+            ("a boolean made a number", lambda m: m["rules"][0].update(docs=1)),
+            ("a member removed", lambda m: m["groups"]["street"].pop()),
+            ("a group removed", lambda m: m["groups"].pop("street")),
+            ("the rules gone", lambda m: m.pop("rules")),
+            ("a new key beside the groups", lambda m: m.update(skip=["street"])),
+        ]:
+            with self.subTest(name):
+                self.refuses(path, dumps(SPEC_MAP), changed(SPEC_MAP, change))
+
+
+class AcceptScopeGate(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name)
+        git(self.repo, "init", "-q", "-b", "work")
+        self.base = commit(
+            self.repo,
+            {
+                "scripts/a.py": "print('a')\n",
+                "web/app.css": "a {}\n",
+                TOML: TOML_BASE,
+                "tests/e2e/tiers.json": dumps(TIERS),
+            },
+            "base",
+        )
+        saved = os.environ.pop("DATABASE_URL", None)
+        self.addCleanup(lambda: saved is None or os.environ.__setitem__("DATABASE_URL", saved))
+
+    def command(self, base: str | None = None) -> tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = gate.main(["accept-scope", "--repo", str(self.repo), "--base", base or self.base])
+        return code, out.getvalue()
+
+    def test_a_rename_out_of_a_protected_path_refuses(self) -> None:
+        (self.repo / "tools").mkdir()
+        git(self.repo, "mv", "scripts/a.py", "tools/a.py")
+        git(self.repo, "commit", "-q", "-m", "move")
+        code, out = self.command()
+        self.assertEqual(code, 1, out)
+        self.assertIn("problem: scripts/a.py: ", out)
+
+    def test_a_path_git_would_quote_is_still_refused(self) -> None:
+        commit(self.repo, {"scripts/é.py": "x\n"}, "a new script")
+        report = gate.Gate(self.repo).accept_scope(self.base)
+        self.assertEqual(len(report.problems), 1, report.problems)
+        self.assertTrue(report.problems[0].startswith("scripts/é.py: "), report.problems[0])
+
+    def test_no_database_is_needed(self) -> None:
+        grown = changed(TIERS, lambda t: t["ui"].append("world"))
+        version = TOML_BASE.replace('version = "0.1.0"', 'version = "0.2.0"')
+        commit(self.repo, {"web/app.css": "b {}\n", TOML: version, "tests/e2e/tiers.json": grown}, "a feature")
+        self.assertNotIn("DATABASE_URL", os.environ)
+        self.assertEqual(self.command(), (0, "PASS accept-scope gate\n"))
+
+    def test_the_blobs_are_read_as_they_are(self) -> None:
+        # A trailing newline lost by stripping would hide this change to a version file.
+        commit(self.repo, {TOML: TOML_BASE + "\n"}, "a blank line")
+        self.assertEqual(self.command()[0], 1)
+
+    def test_a_list_that_is_not_text_is_refused(self) -> None:
+        (self.repo / "tests/e2e/tiers.json").write_bytes(b"\xff\xfe")
+        git(self.repo, "commit", "-q", "-am", "bytes")
+        code, out = self.command()
+        self.assertEqual(code, 2, out)
+        self.assertIn("tests/e2e/tiers.json", out)
+
+    def test_a_dirty_worktree_is_refused(self) -> None:
+        commit(self.repo, {"web/app.css": "b {}\n"}, "a feature")
+        (self.repo / "web/app.css").write_text("c {}\n", encoding="utf-8")
+        code, out = self.command()
+        self.assertEqual(code, 2, out)
+        self.assertIn("uncommitted", out)
+
+    def test_a_head_not_after_the_base_is_refused(self) -> None:
+        self.assertEqual(self.command()[0], 2)
+        later = commit(self.repo, {"web/app.css": "b {}\n"}, "later")
+        git(self.repo, "checkout", "-q", "--detach", self.base)
+        self.assertEqual(self.command(later)[0], 2)
+
+    def test_what_git_cannot_read_is_refused(self) -> None:
+        commit(self.repo, {"web/app.css": "b {}\n"}, "a feature")
+        self.assertEqual(self.command("no-such-rev")[0], 2)
+
+    def test_the_version_files_are_the_other_gates(self) -> None:
+        self.assertEqual(accept.VERSION_FILES, gate.VERSION_FILES)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,6 +4,7 @@
     gate.py red   --repo <worktree> --base <rev>                 the test-writer's red commit is HEAD
     gate.py green --repo <worktree> --base <rev> --red <sha>     the implementer's green head is HEAD
     gate.py docs  --repo <worktree> --base <rev>                 the writer's documentation head is HEAD
+    gate.py accept-scope --repo <worktree> --base <rev>          may the product owner accept HEAD
 
 The red gate passes a red commit when its new tests compile and every one of them fails, and every test that was there
 before still passes. A new test that already passes proves nothing and is refused, as is a red commit with no new test.
@@ -20,6 +21,9 @@ code or dependencies (`SITE_CONFIGURATION`), each page of the site's docs has it
 other language's page (`website/docs/` and fr-CA's), and, when the branch changes website/, the site passes the
 Documentation workflow's Prettier check and builds in both languages (a broken link fails the build).
 
+The accept-scope check passes a head the product owner may accept in the user's place: nothing it changes is protected or
+of a risky kind, and the shared lists only gain entries (accept.py has the paths and the rules).
+
 The tests gate is the tests flow's (CLM-100), for an issue that asks only for tests of code that already works: there is
 no red commit, so each new test is proved by mutation instead. It passes a head when the branch changes only tests (and
 the version line), keeps every existing test as it was, adds at least one test, every test passes as the green gate
@@ -30,10 +34,10 @@ rebase that changed nothing it rests on; `--brief` leaves the faults out of the 
     gate.py tests  --repo <worktree> --base <rev> --faults <file> [--proved <sha>] [--brief]
     gate.py faults --repo <main checkout> --faults <file> [--browser]   the plan's faults, before it is posted
 
-The red, green and tests gates need DATABASE_URL (the server's tests); the docs gate does not. Exit 0 passes, 1 fails
-with the problems listed, 2 refuses to run (a dirty worktree, a red commit not in the history, no database, no pinned
-cargo-mutants, a fault left by a stopped run). Standard library only; scripts/include/tests/test_factory_gate.py tests
-it.
+The red, green and tests gates need DATABASE_URL (the server's tests); the docs gate and accept-scope do not. Exit 0
+passes, 1 fails with the problems listed, 2 refuses to run (a dirty worktree, a red commit not in the history, no
+database, no pinned cargo-mutants, a fault left by a stopped run). Standard library only;
+scripts/include/tests/test_factory_gate.py tests it, and test_factory_accept.py accept-scope.
 """
 
 from __future__ import annotations
@@ -62,6 +66,7 @@ from ci_changes import ROOT, glob, rule_for  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import accept  # noqa: E402
 import faults as fl  # noqa: E402
 
 # What `just test` runs (the justfile is the source; test_factory_gate.py checks they agree).
@@ -324,7 +329,7 @@ TESTS_FLOW_FILES = (
     "tests/e2e/tiers.json",
     "crates/cityloom_editor/src/shared/contrast.rs",
 )
-VERSION_FILES = ("crates/cityloom_editor/Cargo.toml", "Cargo.lock")
+VERSION_FILES = accept.VERSION_FILES
 
 # The faults: cargo-mutants, pinned and installed once in the main checkout's .tools (the README says how), and the
 # limits of a run (CLM-100's design measured a native fault at about 16 s and a browser one at about 64 s).
@@ -566,7 +571,8 @@ class Gate:
 
     def _changed(self, a: str, b: str) -> List[str]:
         # Both sides of a rename: a file renamed away is a change to the path it had.
-        return [p for p in self.git("diff", "--name-only", "--no-renames", f"{a}..{b}").splitlines() if p]
+        # NUL-separated: by lines, git quotes a path that is not ASCII, and no pattern would match it.
+        return [p for p in self.git("diff", "--name-only", "--no-renames", "-z", f"{a}..{b}").split("\0") if p]
 
     def _ready(self, database: bool = True) -> None:
         if database and not os.environ.get("DATABASE_URL"):
@@ -749,6 +755,26 @@ class Gate:
                 if code != 0:
                     report.problems.append(f"{failure}: {cause(out)}")
         return report
+
+    def accept_scope(self, base: str) -> Report:
+        """Whether the product owner may accept what HEAD changes since the base; what git cannot read is refused."""
+
+        def read(path: str) -> Tuple[Optional[str], Optional[str]]:
+            try:
+                return self._show(base, path), self._show(head, path)
+            except UnicodeDecodeError:
+                raise Refused(f"{path} is not text, so it cannot be compared")
+
+        try:
+            self._ready(database=False)
+            base, head = self.git("rev-parse", "--verify", f"{base}^{{commit}}"), self.git("rev-parse", "HEAD")
+            if base == head or not self._is_ancestor(base, head):
+                raise Refused(f"HEAD {head[:12]} is not a commit after the base {base[:12]}")
+            changed = self._changed(base, head)
+        except (subprocess.CalledProcessError, OSError, UnicodeDecodeError) as why:
+            detail = getattr(why, "stderr", None) or str(why)
+            raise Refused(f"git cannot read the change: {detail.strip()}")
+        return Report("accept-scope", problems=accept.scope_problems(changed, read, version_only))
 
     # ---- the tests flow -------------------------------------------------------------------------------------------
 
@@ -1255,7 +1281,7 @@ def build_error(output: str, limit: int = 12) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("gate", choices=["red", "green", "docs", "tests", "faults"])
+    parser.add_argument("gate", choices=["red", "green", "docs", "accept-scope", "tests", "faults"])
     parser.add_argument("--repo", required=True, help="the issue's worktree (faults: the main checkout)")
     parser.add_argument("--base", help="where the branch started (origin/main); all but faults")
     parser.add_argument("--red", help="the red commit (green only)")
@@ -1283,6 +1309,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             report = gate.red(args.base)
         elif args.gate == "docs":
             report = gate.docs(args.base)
+        elif args.gate == "accept-scope":
+            report = gate.accept_scope(args.base)
         else:
             if not args.red:
                 parser.error("green needs --red")

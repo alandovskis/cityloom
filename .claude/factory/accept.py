@@ -1,0 +1,182 @@
+"""What the product owner may accept in the user's place (`gate.py accept-scope`).
+
+An accepted pull request merges with no action from the user, and merging deploys, so this fails closed: what cannot be
+read or parsed is refused. A change waits for the user when it touches what the product owner is judged by (`PROTECTED`)
+or is of a risky kind (`RISKY`), or changes more than the editor's version in the Cargo files. The shared lists a
+feature must add itself to (`LISTS`) may only gain entries.
+
+Standard library only; scripts/include/tests/test_factory_accept.py tests it.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "ci"))
+
+from ci_changes import glob  # noqa: E402
+
+_EDITOR = "crates/cityloom_editor"
+
+# The rules, the standard and what decides whether a check passes.
+PROTECTED = (
+    (".claude/**", "the factory itself"),
+    (".github/**", "the repository's automation and CI"),
+    ("scripts/**", "the scripts that check and ship the product"),
+    (f"{_EDITOR}/src/i18n_guard.rs", "a guard"),
+    (f"{_EDITOR}/src/layout_guard.rs", "a guard"),
+    (f"{_EDITOR}/src/dependency_guard.rs", "a guard"),
+    (f"{_EDITOR}/src/shared/contrast.rs", "a guard"),
+    ("PRODUCT.md", "the standard a feature is judged by"),
+    ("**/CLAUDE.md", "the rules the code is written by"),
+    ("DESIGN.md", "the rules of the design"),
+    ("docs/glossary-fr-ca.md", "the terms of the French wording"),
+    ("justfile", "what the checks run"),
+    ("sonar-project.properties", "what the analysis checks"),
+    ("tests/e2e/playwright.config.ts", "what the browser tests run"),
+)
+
+_ACCOUNTS = "accounts, sign-in, sharing or sync"
+_STORED = "stored data or its migration"
+_DEPENDENCIES = "dependencies or the format they are checked against"
+_DEPLOYMENT = "deployment"
+
+# The first entry that names a path gives its reason.
+RISKY = (
+    ("crates/cityloom_server/migrations/**", _STORED),
+    ("crates/cityloom_server/**", f"the server ({_ACCOUNTS})"),
+    (f"{_EDITOR}/src/**/store.rs", _STORED),
+    (f"{_EDITOR}/src/**/store/**", _STORED),
+    (f"{_EDITOR}/src/project/migrate.rs", _STORED),
+    (f"{_EDITOR}/src/account/**", _ACCOUNTS),
+    (f"{_EDITOR}/src/share/**", _ACCOUNTS),
+    (f"{_EDITOR}/src/sync/**", _ACCOUNTS),
+    ("**/package.json", _DEPENDENCIES),
+    ("**/package-lock.json", _DEPENDENCIES),
+    ("**/rustfmt.toml", _DEPENDENCIES),
+    ("deploy/**", _DEPLOYMENT),
+    ("dockerfiles/**", _DEPLOYMENT),
+    ("**/railway*", _DEPLOYMENT),
+    ("**/.railway*", _DEPLOYMENT),
+)
+
+# The two Cargo files a feature changes, in the editor's version alone; any other change to a Cargo file is refused.
+VERSION_FILES = (f"{_EDITOR}/Cargo.toml", "Cargo.lock")
+_CARGO_FILES = ("**/Cargo.toml", "**/Cargo.lock")
+
+# A feature adds itself to these, which are in protected folders or decide which tests run.
+_SPEC_MAP = "scripts/ci/spec-map.json"
+LISTS = ("scripts/ci/features.json", _SPEC_MAP, "tests/e2e/tiers.json")
+
+Reader = Callable[[str], Tuple[Optional[str], Optional[str]]]
+VersionOnly = Callable[[str, str, str], bool]
+
+
+def _reason_in(table: Tuple[Tuple[str, str], ...], path: str) -> Optional[str]:
+    return next((reason for pattern, reason in table if glob(pattern, path)), None)
+
+
+def _unique_keys(pairs: List[Tuple[str, object]]) -> dict:
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("a key is there twice")
+    return found
+
+
+def _not_json(constant: str) -> object:
+    raise ValueError(f"{constant} is not JSON")
+
+
+def _parse(text: str) -> object:
+    return json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_not_json)
+
+
+def _same(before: object, after: object) -> bool:
+    """Equal as JSON: unlike `==`, true is not 1."""
+    return json.dumps(before, sort_keys=True) == json.dumps(after, sort_keys=True)
+
+
+def _id_of(item: object) -> Optional[str]:
+    found = item.get("id") if isinstance(item, dict) else None
+    return found if isinstance(found, str) else None
+
+
+def _only_gains(before: object, after: object) -> bool:
+    """Whether `after` is `before` with entries added: every key and item of `before` is there, the items in their order,
+    and nothing else differs. Items with an `id` are matched by it and may gain entries; others must be equal."""
+    if isinstance(before, dict):
+        return isinstance(after, dict) and all(k in after and _only_gains(v, after[k]) for k, v in before.items())
+    if not isinstance(before, list):
+        return _same(before, after)
+    if not isinstance(after, list):
+        return False
+    # An id used twice would let the entry that counts be one that was never compared.
+    ids = [i for i in map(_id_of, after) if i is not None]
+    if len(ids) != len(set(ids)):
+        return False
+    left = iter(after)
+    for old in before:
+        wanted = _id_of(old)
+        if wanted is None:
+            if not any(_same(old, new) for new in left):
+                return False
+        else:
+            match = next((new for new in left if _id_of(new) == wanted), None)
+            if match is None or not _only_gains(old, match):
+                return False
+    return True
+
+
+def _list_problem(path: str, before: Optional[str], after: Optional[str]) -> Optional[str]:
+    if before is None or after is None:
+        return "a shared list added or deleted, and one may only gain entries"
+    try:
+        old, new = _parse(before), _parse(after)
+        if path == _SPEC_MAP:
+            # The rules are first-match, so an added one can stop specs running: only the groups may gain.
+            if not (isinstance(old, dict) and isinstance(new, dict)):
+                return "not the object the spec map is"
+            rest_old = {k: v for k, v in old.items() if k != "groups"}
+            rest_new = {k: v for k, v in new.items() if k != "groups"}
+            if not _same(rest_old, rest_new):
+                return "changed outside its groups (its rules are first-match, so even an added one can stop specs running)"
+        if not _only_gains(old, new):
+            return "an entry removed, changed, reordered or repeated, and it may only gain entries"
+    except (ValueError, RecursionError) as why:
+        return f"cannot be compared as JSON ({why})"
+    return None
+
+
+def _problem(path: str, read: Reader, version_only: VersionOnly) -> Optional[str]:
+    if not path.isprintable():
+        return "a path with a control or unprintable character, which no pattern can be trusted to match"
+    if path in LISTS:  # before PROTECTED, which names the folder of two of them
+        return _list_problem(path, *read(path))
+    reason = _reason_in(PROTECTED, path)
+    if reason:
+        return f"protected: {reason}"
+    reason = _reason_in(RISKY, path)
+    if reason:
+        return f"risky: {reason}"
+    if any(glob(pattern, path) for pattern in _CARGO_FILES):
+        if path in VERSION_FILES:
+            before, after = read(path)
+            if before is not None and after is not None and version_only(path, before, after):
+                return None
+        return f"risky: {_DEPENDENCIES} (only the version of cityloom_editor may change)"
+    return None
+
+
+def scope_problems(changed: List[str], read: Reader, version_only: VersionOnly) -> List[str]:
+    """Why the product owner may not accept a change to the files `changed`, one problem per refused path. `read(path)`
+    is the file's text at the base and at the head, None where it is absent."""
+    problems = []
+    for path in sorted(changed):
+        why = _problem(path, read, version_only)
+        if why:
+            shown = path if path.isprintable() else repr(path)
+            problems.append(f"{shown}: {why}")
+    return problems
