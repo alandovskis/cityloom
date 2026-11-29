@@ -217,7 +217,12 @@ class Scope(unittest.TestCase):
             for name in configuration + others:
                 path = folder + name
                 with self.subTest(path):
-                    self.assert_refused(edited(path), path)
+                    self.assertEqual(problems(edited(path)), [f"{path}: not a type of file a feature has in that folder"])
+
+    def test_a_name_that_is_only_a_type_has_no_extension(self) -> None:
+        for path in ["docs/md", f"{SRC}/street/rs", "tests/e2e/tests/ts", "web/js"]:
+            with self.subTest(path):
+                self.assertEqual(problems(edited(path)), [f"{path}: not a type of file a feature has in that folder"])
 
     def test_rules_and_tool_configuration_refuse_at_any_depth(self) -> None:
         self.assert_refused_by_its_own_rule([
