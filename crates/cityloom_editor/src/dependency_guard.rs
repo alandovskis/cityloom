@@ -119,7 +119,7 @@ const ALLOWED: &[Entry] = &[
     Entry {
         by: &["street/view/notes_tray.rs", "junction/view/notes_tray.rs"],
         uses: &["shell::tray"],
-        why: "The Notes trays of the street and junction pages are the shell's tray.",
+        why: "The notes trays of the street and junction pages use the shell's helper functions (checks_page, changes_page, tr) but not Tray itself, which is now in cityloom_ui.",
     },
     Entry {
         by: &["street/mod.rs", "junction/mod.rs", "map/mod.rs", "account/mod.rs"],

@@ -7,25 +7,32 @@ use std::rc::Rc;
 use leptos::prelude::*;
 
 use crate::shared::i18n::I18n;
-use crate::shell::tray::{Tray, TrayPage, TrayTab, Words, changes_page, checks_page, tr};
+use crate::shell::tray::{TrayPage, TrayTab, Words, changes_page, checks_page, tr};
 use crate::street::vm::StreetVm;
 
 #[component]
 pub fn StreetNotes(vm: Rc<StreetVm>) -> impl IntoView {
     let i18n: Rc<I18n> = vm.i18n().clone();
     let words = StoredValue::new_local(i18n.clone());
+    let signal = move |key: &'static str| Signal::derive(tr(words, key));
     let pages = vec![impact(words), checks(words), changes(words)];
     view! {
-        <Tray i18n=i18n pages=pages status=vec!["fit-slot", "fit-checks-slot"]>
+        <cityloom_ui::tray::Tray
+            label=signal("ui-notes")
+            toggle_title=signal("ui-notes-toggle-title")
+            sections_label=signal("ui-notes-sections")
+            pages=pages
+            status=vec!["fit-slot", "fit-checks-slot"]
+        >
             <div class="title-block" id="title-block" aria-label=tr(words, "st-about-street")></div>
-        </Tray>
+        </cityloom_ui::tray::Tray>
     }
 }
 
 /// Impact: one band of three parts side by side (stacked where narrow): the Last change card, the width drawn as bars
 /// (the table read instead), People moved as one figure (the table read instead).
 fn impact(words: Words) -> TrayPage {
-    let tab = TrayTab { id: "t-space", panel: "p-space", label: "ui-tab-impact", badge: None };
+    let tab = TrayTab { id: "t-space", panel: "p-space", label: Signal::derive(tr(words, "ui-tab-impact")), badge: None };
     TrayPage::new(
         tab,
         view! {
