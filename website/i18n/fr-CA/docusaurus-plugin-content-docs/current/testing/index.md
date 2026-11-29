@@ -206,7 +206,7 @@ ne couvre, ce palier et le numéro de son billet.
   pas une fusion.
 - Aucune vérification d’état n’est exigée sur `main`; les flux de travail le disent.
 - L’archive du niveau de bout en bout est une seule tuile du Plateau. Aucun test ne s’exécute sur les vraies données de
-  Montréal, que seule la tâche de déploiement produit.
+  Montréal, que seul le déploiement produit.
 - Les vrais fournisseurs de connexion ne sont jamais éprouvés de bout en bout : les spécifications utilisent le faux
   fournisseur, et les [vérifications manuelles](../getting-started.md#vérifications-manuelles-une-fois-par-fournisseur)
   se font à la main.

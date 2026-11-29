@@ -1,4 +1,4 @@
-"""The retry with exponential backoff (scripts/retry.sh) that scripts/deploy.sh runs `railway up` under: `just test-scripts`.
+"""The retry with exponential backoff (scripts/retry.sh) that scripts/deploy-upload.sh runs `railway up` under: `just test-scripts`.
 
 Each test runs the script with a stand-in command that fails a set number of times, and a `sleep` on the PATH that only
 records how long it was asked to wait, so no test waits.

@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts" / "ci"))
 
 import ci_changes  # noqa: E402
+import last_deploy  # noqa: E402
 
 MAP = json.loads((ROOT / "scripts" / "ci" / "spec-map.json").read_text(encoding="utf-8"))
 TIERS = json.loads((ROOT / "tests" / "e2e" / "tiers.json").read_text(encoding="utf-8"))
@@ -551,8 +552,11 @@ class Pipelines(unittest.TestCase):
 
     def test_the_deploy_waits_for_every_check(self):
         jobs = self.jobs("postsubmit.yml")
-        self.assertRegex(jobs["deploy"], r"needs: \[changes, ci\]")
-        checks = set(jobs) - {"ci", "deploy"}
+        self.assertRegex(jobs["deploy-build"], r"needs: \[changes, ci\]")
+        self.assertRegex(jobs["deploy"], r"needs: deploy-build\n")
+        # A job-level condition such as always() would run the upload past a failed or skipped build.
+        self.assertNotRegex(jobs["deploy"], r"(?m)^    if:")
+        checks = set(jobs) - {"ci", "deploy-build", "deploy"}
         needed = re.search(r"needs: \[([^\]]*)\]", jobs["ci"])
         self.assertIsNotNone(needed)
         self.assertEqual(checks, {n.strip() for n in needed.group(1).split(",")})
@@ -562,13 +566,99 @@ class Pipelines(unittest.TestCase):
         self.assertIn("scripts/ci/last_deploy.py", jobs["changes"])
         self.assertIn("ci_changes.py --event push", jobs["changes"])
         self.assertIn("actions: read", jobs["changes"])
-        self.assertIn("needs.changes.outputs.deploy == 'true'", jobs["deploy"])
+        self.assertIn("needs.changes.outputs.deploy == 'true'", jobs["deploy-build"])
+        self.assertIn("github.ref == 'refs/heads/main'", jobs["deploy-build"])
+
+    def steps(self, job: str) -> list[str]:
+        """The steps of a job, each with its own text."""
+        return re.split(r"(?m)^      - ", job.split("\n    steps:\n", 1)[1])[1:]
+
+    def test_only_the_upload_step_sees_the_railway_token(self) -> None:
+        # What is compiled can read its build's environment (env!, include_str!) and ship it in the public wasm.
+        jobs = self.jobs("postsubmit.yml")
+        secret = "${{ secrets.RAILWAY_TOKEN }}"
+        in_production = []
+        for workflow in self.WORKFLOWS.glob("*.y*ml"):  # GitHub runs .yaml files too
+            with self.subTest(workflow.name):
+                text = self.text(workflow.name)
+                expected = 1 if workflow.name == "postsubmit.yml" else 0
+                self.assertEqual(len(self.TOKEN_REFERENCE.findall(text)), expected)
+                self.assertNotRegex(text, r"(?i)secrets: inherit|tojson\(\s*secrets\s*\)")
+            in_production += [(workflow.name, n) for n, job in self.jobs(workflow.name).items() if self.in_production(job)]
+        holding = [s for s in self.steps(jobs["deploy"]) if secret in s]
+        self.assertEqual(len(holding), 1)
+        self.assertIn(f"        env:\n          RAILWAY_TOKEN: {secret}", holding[0])
+        self.assertIn('run: scripts/deploy-upload.sh "$RUNNER_TEMP/deploy-stage"', holding[0])
+        self.assertEqual(holding[0], self.steps(jobs["deploy"])[-1])
+        # The secret belongs to the environment, so a job outside it cannot read it.
+        self.assertEqual(in_production, [("postsubmit.yml", "deploy")])
+
+    # Any way an expression names the secret, or picks one by a computed name.
+    TOKEN_REFERENCE = re.compile(r"\bsecrets\s*(?:\.\s*RAILWAY_TOKEN\b|\[)", re.IGNORECASE)
+
+    def in_production(self, job: str) -> bool:
+        """Whether a job's `environment`, on one line or as a mapping, is production (GitHub ignores the case)."""
+        found = re.search(r"(?m)^    environment:(.*(?:\n      .*)*)", job)
+        return bool(found and re.search(r"(?i)\bproduction\b", found.group(1)))
+
+    def test_the_token_guard_reads_every_spelling(self) -> None:
+        for reference in ("secrets.RAILWAY_TOKEN", "secrets . railway_token", "secrets['RAILWAY_TOKEN']"):
+            with self.subTest(reference):
+                self.assertTrue(self.TOKEN_REFERENCE.search(f"${{{{{reference}}}}}"))
+        self.assertFalse(self.TOKEN_REFERENCE.search("${{ secrets.GITHUB_TOKEN }}"))
+        for job in (
+            "    environment: production\n",
+            "    environment: 'Production'\n",
+            "    environment:\n      name: production\n      url: https://x\n",
+            "    environment: { name: production }\n",
+        ):
+            with self.subTest(job):
+                self.assertTrue(self.in_production(job))
+        self.assertFalse(self.in_production("    environment:\n      name: github-pages\n    # production\n"))
+
+    def actions(self, job: str) -> list[str]:
+        """What a job's `uses:` lines name, without the pinned commit; a local action has none."""
+        return re.findall(r"(?m)^\s*(?:- )?uses:\s*([^\s@#]+)", job)
+
+    def test_a_local_action_is_not_missed(self) -> None:
+        self.assertEqual(self.actions("      - uses: ./.github/actions/browser-tests\n"), ["./.github/actions/browser-tests"])
+
+    def test_the_upload_job_runs_nothing_the_build_could_have_changed(self) -> None:
+        # A step can reach the later ones of its job (GITHUB_ENV, GITHUB_PATH, the workspace, the installed tools, a
+        # process left running), so the token's job builds nothing, restores no cache and runs none of what was built.
+        jobs = self.jobs("postsubmit.yml")
+        upload = jobs["deploy"]
+        used = self.actions(upload)
+        self.assertEqual(used, ["actions/checkout", "actions/download-artifact", "actions/setup-node"])
+        self.assertIn("package-manager-cache: false", upload)
+        self.assertNotIn("cache:", upload.replace("package-manager-cache: false", ""))
+        self.assertEqual(
+            re.findall(r"run: (.*)", upload),
+            [
+                "npm install --global @railway/cli@${{ env.RAILWAY_CLI_VERSION }}",
+                'scripts/deploy-upload.sh "$RUNNER_TEMP/deploy-stage"',
+            ],
+        )
+        build = jobs["deploy-build"]
+        self.assertIn('run: scripts/deploy-build.sh "$RUNNER_TEMP/deploy-stage"', build)
+        code = "\n".join(line for line in build.splitlines() if not line.lstrip().startswith("#"))
+        for given_to_the_upload_only in ("RAILWAY_", "@railway/cli", "deploy-upload", "just deploy"):
+            self.assertNotIn(given_to_the_upload_only, code)
+        for text in (build, upload):
+            self.assertIn("name: deploy-stage", text)
+            self.assertIn("path: ${{ runner.temp }}/deploy-stage", text)
+        # web/.gitignore is part of what is uploaded, and an artifact leaves hidden files out unless asked.
+        self.assertIn("include-hidden-files: true", build)
+
+    def test_the_upload_job_keeps_the_name_the_last_deploy_is_found_by(self) -> None:
+        self.assertIn(f"name: {last_deploy.DEPLOY_JOB}\n", self.jobs("postsubmit.yml")["deploy"])
+        self.assertIn("group: deploy-production", self.jobs("postsubmit.yml")["deploy"])
 
     def test_no_check_waits_for_the_decision(self):
         # Every check runs in full on main; only the deploy reads what the Changes job decided.
         for name, text in self.jobs("postsubmit.yml").items():
             needs = re.search(r"needs: (.*)", text)
-            if name not in ("ci", "deploy") and needs:
+            if name not in ("ci", "deploy-build") and needs:
                 with self.subTest(name):
                     self.assertNotIn("changes", needs.group(1))
 
@@ -702,7 +792,7 @@ class Pipelines(unittest.TestCase):
     }
     RUNNER_JOBS = {
         "presubmit.yml": ("changes", "scripts", "version", "ci"),
-        "postsubmit.yml": ("changes", "scripts", "ci", "deploy"),
+        "postsubmit.yml": ("changes", "scripts", "ci", "deploy-build", "deploy"),
         "docs.yml": ("deploy",),
     }
 
@@ -797,7 +887,7 @@ class Pipelines(unittest.TestCase):
     def test_the_deploy_builds_with_the_rust_ci_tests(self):
         # CI runs on the Rust image's pinned release; the deploy and Sonar build on the runner, with the same one, read
         # from rust.Dockerfile, so what CI tested is what ships.
-        for workflow, job in (("postsubmit.yml", "deploy"), ("sonar.yml", "sonar")):
+        for workflow, job in (("postsubmit.yml", "deploy-build"), ("sonar.yml", "sonar")):
             with self.subTest(workflow):
                 text = self.jobs(workflow)[job]
                 self.assertNotIn("toolchain: stable", text)
@@ -845,6 +935,8 @@ class Deploy(unittest.TestCase):
             "package-lock.json",
             "justfile",
             "scripts/deploy.sh",
+            "scripts/deploy-build.sh",
+            "scripts/deploy-upload.sh",
             "scripts/precompress.mjs",
             ".github/workflows/postsubmit.yml",
         ):

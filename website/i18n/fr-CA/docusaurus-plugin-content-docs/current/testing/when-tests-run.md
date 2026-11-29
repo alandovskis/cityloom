@@ -38,8 +38,10 @@ browser tests, UI tests, Integration tests et Version bump, et `CI`, qui les ras
 `.github/workflows/postsubmit.yml` s’exécute à chaque poussée sur `main` (avec le même `paths-ignore`) et à la main. Il
 exécute toutes les vérifications et toutes les spécifications, le niveau de l’interface en six partitions Playwright,
 et le niveau de bout en bout par `scripts/e2e-archive.sh`. Il fixe aussi `RUSTFLAGS=-D warnings`, et ses exécutions ne
-sont jamais annulées. Sa tâche `All checks` échoue quand une tâche a échoué ou a été annulée, et `Deploy to Railway`
-l’attend. Le déploiement ne se fait que pour une poussée sur `main`; une exécution à la main ne déploie jamais.
+sont jamais annulées. Sa tâche `All checks` échoue quand une tâche a échoué ou a été annulée, et le déploiement
+l’attend. Le déploiement ne se fait que pour une poussée sur `main`; une exécution à la main ne déploie jamais. Il
+compte deux tâches : `Build for deploy`, puis `Deploy to Railway`, qui téléverse ce que la première a construit et qui
+est la seule à recevoir le jeton de Railway.
 
 Sa tâche `Changes` décide seulement si la poussée déploie; aucune vérification ne l’attend. Elle trouve le commit que
 `main` a déployé en dernier (`scripts/ci/last_deploy.py` : l’exécution antérieure la plus récente dont

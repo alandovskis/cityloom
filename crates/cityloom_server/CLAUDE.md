@@ -42,7 +42,7 @@ Workspace binary and library, not built to wasm (`just test` type-checks wasm wi
 - With `CITYLOOM_AREAS` (folder with exactly one `.citymodel`) and `DATA_ROOT` (writable; both in `.env.example`), start-up unpacks it (`lib.rs::unpack_areas`, `citymodel_builder::archive::unpack_folder`): verifies index trailer and each member's size and SHA-256 (no path taken from the tar), writes to `DATA_ROOT/.unpack-*`, renames to `DATA_ROOT/<area>/` (`metro/` with the `index.json` it writes).
 - Marker `.index-sha256` with the same trailer and every file at its size skips the unpack on restart. Any failure (none/several archives, bad index, wrong checksum, unwritable folder) is fatal.
 - `/data/metro/` is served from there by `static_files::router_with_data` with the existing rules; without the variable `web/data/` is served.
-- Limits: one archive; `scripts/deploy.sh` and `deploy/Dockerfile` still ship the folders; files verified when written, only sizes on restart; bytes after the tar end marker ignored.
+- Limits: one archive; `scripts/deploy-build.sh` and `deploy/Dockerfile` still ship the folders; files verified when written, only sizes on restart; bytes after the tar end marker ignored.
 
 ## Delivery of the code (`static_files.rs`)
 
@@ -51,7 +51,7 @@ Workspace binary and library, not built to wasm (`just test` type-checks wasm wi
 - Versioned URLs: `public, max-age=31536000, immutable`. Pages: filled per request, whole, weak `ETag` (no ranges, no `Last-Modified`; `If-None-Match` weak, lists and `*`; HEAD from the GET); a 304 carries the 200's `Cache-Control`, which keeps the configured `CACHE_CONTROL` (`no-cache` in production).
 - New code references must be `v/{{build}}/`; `cityloom_server/tests/static_files.rs` fails on any other and on a reference to a missing file. Exceptions: favicons and `logo-*` svgs by name; `boot.js` is the one script not under `v/`.
 - Not versioned: `data/` (tile index `max-age=300, stale-while-revalidate=600`; tiles `CACHE_CONTROL`: a cached old tile would persist under a new checksum), `glyphs/`, `fonts/` (one day).
-- `scripts/precompress.mjs` (run by `just build` and `scripts/deploy.sh` after `build.sh`) writes `.br`/`.gz` beside `web/pkg` and `web/vendor` files (gitignored); sent as is unless older than the file (then that coding is left out and the file compressed on the fly). Other text, the metro `.json` tiles included, is compressed on the fly (full 200 responses only; Range requests stay raw 206).
+- `scripts/precompress.mjs` (run by `just build` and `scripts/deploy-build.sh` after `build.sh`) writes `.br`/`.gz` beside `web/pkg` and `web/vendor` files (gitignored); sent as is unless older than the file (then that coding is left out and the file compressed on the fly). Other text, the metro `.json` tiles included, is compressed on the fly (full 200 responses only; Range requests stay raw 206).
 
 ### Boot failure
 

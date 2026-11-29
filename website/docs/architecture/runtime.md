@@ -58,10 +58,11 @@ The steps write their logs in `data/logs`.
 Who uses what the steps make:
 
 - The editor reads the tiles from `/data/metro/` (see [A page opening](#a-page-opening)).
-- The `deploy` job of `.github/workflows/postsubmit.yml` runs on a push to main once every check passed. It keeps
+- The `deploy-build` job of `.github/workflows/postsubmit.yml` runs on a push to main once every check passed. It keeps
   `web/data/metro` in a cache whose key hashes `cities/montreal.toml` and the sources that make the tiles. When the cache misses, it installs
-  osmium-tool and runs `just prepare montreal`. It then runs `just deploy`, which uploads `web/` with the tiles in it, not the
-  archive.
+  osmium-tool and runs `just prepare montreal`. It then runs `scripts/deploy-build.sh` and passes what that stages,
+  `web/` with the tiles in it and not the archive, to the `deploy` job, which uploads it with `scripts/deploy-upload.sh`.
+  Only that job's upload step is given the Railway token.
 - A server reads the archive only when `CITYLOOM_AREAS` names a folder holding exactly one `.citymodel`. At start-up it
   checks the archive and unpacks it into `DATA_ROOT/<area>/` (`lib.rs::unpack_areas` in `cityloom_server`), and serves
   `/data/metro/` from there. Without it, `/data/metro/` comes from `web/data/`.
@@ -110,10 +111,11 @@ flowchart LR
   the PDF writer. `web/report.js` loads `cityloom_report_pdf` the first time a report is asked for, and the editor
   reaches it through `globalThis.cityloomReportPdf`. `createMapCanvas` in `web/mapcanvas.js` makes the MapLibre map,
   from the copy `scripts/build.sh` puts in `web/vendor`.
-- `just deploy` (`scripts/deploy.sh`) refuses to run without `web/data/metro/index.json`. It runs `scripts/build.sh`,
-  builds `cityloom_server` for `x86_64-unknown-linux-musl` and checks it holds no fake provider
-  (`scripts/check-no-fake.sh`). It then copies `web/`, the server and `deploy/Dockerfile` into a folder of their own
-  and uploads it with `railway up` to the `cityloom` service.
+- `just deploy` (`scripts/deploy.sh`) runs `scripts/deploy-build.sh`, then `scripts/deploy-upload.sh`. The build
+  refuses to run without `web/data/metro/index.json`. It runs `scripts/build.sh`, builds `cityloom_server` for
+  `x86_64-unknown-linux-musl` and checks it holds no fake provider (`scripts/check-no-fake.sh`). It then copies `web/`,
+  the server and `deploy/Dockerfile` into a folder of their own, which the upload sends with `railway up` to the
+  `cityloom` service. The build is not given the Railway token.
 - The image, `deploy/Dockerfile`, is `alpine:3` with `ca-certificates`. Nothing is compiled in it. It runs
   `./cityloom_server` with `WEB_ROOT=/app/web` and `CACHE_CONTROL=no-cache`, on the port Railway gives in `PORT`.
 - The server's routes are `/auth/{provider}/start`, `/auth/{provider}/callback` and `/auth/signout`; `/api/me`,

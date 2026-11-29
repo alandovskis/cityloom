@@ -56,7 +56,7 @@ RUST_NEUTRAL = ("tests/e2e/tests/**", "website/**", "scripts/ci/**", "scripts/in
 # `just test-wasm` leaves these out: they are not built for the browser.
 NOT_WASM = ("cityloom_server", "citymodel_builder")
 CRATES = ROOT / "crates"
-# What `just deploy` and postsubmit.yml's deploy job build the site from (scripts/deploy.sh, scripts/build.sh, the tile
+# What `just deploy` and postsubmit.yml's deploy jobs build the site from (scripts/deploy*.sh, scripts/build.sh, the tile
 # cache's key): a push to main that changes one of these since the last deploy deploys; any other does not.
 DEPLOY_INPUTS = (
     "crates/**",  # every crate is served: the server links citymodel_builder, and the wasm is built from the rest
@@ -70,11 +70,13 @@ DEPLOY_INPUTS = (
     "justfile",
     "scripts/build.sh",
     "scripts/deploy.sh",
+    "scripts/deploy-build.sh",
+    "scripts/deploy-upload.sh",
     "scripts/target-dir.sh",
     "scripts/retry.sh",
     "scripts/check-no-fake.sh",
     "scripts/precompress.mjs",
-    ".github/workflows/postsubmit.yml",  # the deploy job's own steps
+    ".github/workflows/postsubmit.yml",  # the deploy jobs' own steps
     "dockerfiles/rust.Dockerfile",  # the deploy builds with its RUST_VERSION, the release CI tests on
 )
 # Inside a folder of DEPLOY_INPUTS, and not served: the tests, the guards, the notes.
