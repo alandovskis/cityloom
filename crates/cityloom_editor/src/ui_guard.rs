@@ -121,6 +121,16 @@ mod tests {
     }
 
     #[test]
+    fn every_tray_is_the_ui_crate_s() {
+        let code = code();
+        for own in [r#"class="tray-toggle""#, r#"class="tray-handle""#, r#"class="tray-body""#] {
+            assert_eq!(holding(&code, own), Vec::<&str>::new(), "{own}: use cityloom_ui's Tray");
+        }
+        let trays = ["street/view/notes_tray.rs", "junction/view/notes_tray.rs"];
+        assert_eq!(without(&code, "cityloom_ui::tray::Tray", &trays), Vec::<&str>::new());
+    }
+
+    #[test]
     fn the_helpers_the_ui_crate_replaced_are_gone() {
         let code = code();
         let replaced: [(&str, &[&str]); 3] =

@@ -9,24 +9,31 @@ use leptos::prelude::*;
 
 use crate::junction::vm::JunctionVm;
 use crate::shared::i18n::I18n;
-use crate::shell::tray::{Tray, TrayPage, TrayTab, Words, changes_page, checks_page, tr};
+use crate::shell::tray::{TrayPage, TrayTab, Words, changes_page, checks_page, tr};
 
 #[component]
 pub fn JunctionNotes(vm: Rc<JunctionVm>) -> impl IntoView {
     let i18n: Rc<I18n> = vm.i18n().clone();
     let words = StoredValue::new_local(i18n.clone());
+    let signal = move |key: &'static str| Signal::derive(tr(words, key));
     let pages = vec![streets(words), checks(words), changes(words)];
     view! {
-        <Tray i18n=i18n pages=pages status=vec!["fit-slot"]>
+        <cityloom_ui::tray::Tray
+            label=signal("ui-notes")
+            toggle_title=signal("ui-notes-toggle-title")
+            sections_label=signal("ui-notes-sections")
+            pages=pages
+            status=vec!["fit-slot"]
+        >
             <p class="fine">{tr(words, "jn-page-fine-print")}</p>
             <div class="title-block" id="title-block" aria-label=tr(words, "jn-page-about")></div>
-        </Tray>
+        </cityloom_ui::tray::Tray>
     }
 }
 
 /// Streets: how each street is crossed, the turns allowed from it, and where the paths through the junction meet.
 fn streets(words: Words) -> TrayPage {
-    let tab = TrayTab { id: "t-space", panel: "p-space", label: "jn-page-tab-streets", badge: None };
+    let tab = TrayTab { id: "t-space", panel: "p-space", label: Signal::derive(tr(words, "jn-page-tab-streets")), badge: None };
     TrayPage::new(
         tab,
         view! {

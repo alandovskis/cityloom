@@ -504,22 +504,32 @@ fn a_page_opened_offline_learns_it_is_signed_in_when_the_network_returns_and_sta
 // ---- the notes' tray (`shell::tray`) ----------------------------------------------------------
 
 fn tray_html(locale: Locale) -> String {
-    use crate::shell::tray::{Tray, TrayPage, TrayTab};
+    use crate::shell::tray::{TrayPage, TrayTab};
+    use cityloom_ui::tray::Tray;
     use leptos::prelude::*;
     let i18n = crate::i18n_for(locale);
     crate::shared::testing::html(move || {
+        let w = StoredValue::new_local(i18n.clone());
+        let tr = move |key: &'static str| Signal::derive(move || w.with_value(|i| i.tr(key, &crate::shared::i18n::Args::new())));
         let pages = vec![
-            TrayPage::new(TrayTab { id: "t-one", panel: "p-one", label: "ui-tab-checks", badge: Some("one-n-slot") }, view! { <p>"one"</p> }),
-            TrayPage::new(TrayTab { id: "t-two", panel: "p-two", label: "ui-tab-changes", badge: None }, view! { <p>"two"</p> }),
+            TrayPage::new(TrayTab { id: "t-one", panel: "p-one", label: tr("ui-tab-checks"), badge: Some("one-n-slot") }, view! { <p>"one"</p> }),
+            TrayPage::new(TrayTab { id: "t-two", panel: "p-two", label: tr("ui-tab-changes"), badge: None }, view! { <p>"two"</p> }),
         ];
         view! {
-            <Tray i18n=i18n pages=pages status=vec!["first-slot", "second-slot"]>
+            <Tray
+                label=tr("ui-notes")
+                toggle_title=tr("ui-notes-toggle-title")
+                sections_label=tr("ui-notes-sections")
+                pages=pages
+                status=vec!["first-slot", "second-slot"]
+            >
                 <div id="after-panels"></div>
             </Tray>
         }
         .into_any()
     })
 }
+
 
 /// The opening tag of the element with `id` in `html`.
 fn tag_of(html: &str, id: &str) -> String {
