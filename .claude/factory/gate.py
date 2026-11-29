@@ -340,7 +340,7 @@ def _above_attributes(src: str, mask: List[bool], start: int) -> int:
         start = at - 1
 
 
-_INNER_CFG = re.compile(r"#\s*!\s*\[\s*cfg(?:_attr)?\b")
+_INNER_CFG = re.compile(r"#\s*!\s*\[\s*(?:r#)?cfg(?:_attr)?\b")
 
 
 def items_for_tests(src: str) -> List[str]:

@@ -2177,7 +2177,14 @@ class ResolvedGate(unittest.TestCase):
     # ---- a whole file switched off --------------------------------------------------------------------------------
 
     def test_an_inner_attribute_that_switches_a_file_off_fails(self):
-        for attribute in ("#![cfg(any())]\n", "#![cfg_attr(all(), cfg(any()))]\n", "//! Notes.\n#! [ cfg (\n    any()\n) ]\n"):
+        attributes = (
+            "#![cfg(any())]\n",
+            "#![cfg_attr(all(), cfg(any()))]\n",
+            "//! Notes.\n#! [ cfg (\n    any()\n) ]\n",
+            "#![r#cfg(any())]\n",
+            "#![r#cfg_attr(all(), cfg(any()))]\n",
+        )
+        for attribute in attributes:
             with self.subTest(attribute):
                 found = self.problems(
                     {"web/app.css": "b {}\n"},
