@@ -681,9 +681,15 @@ class Verdict(unittest.TestCase):
         self.folder = self.root / "scratch"
         proof(self.folder)
         (self.root / "x").write_bytes(b"a file outside the folder")
+        self.file = self.root / "verdict.json"
+        self.file.write_text("{}", encoding="utf-8")
 
     def found(self, verdict: object) -> list:
-        return accept.verdict_problems(verdict, HEAD, self.folder)
+        return accept.verdict_problems(verdict, HEAD, self.folder, self.file)
+
+    def test_the_verdict_file_must_be_named(self) -> None:
+        with self.assertRaises(TypeError):
+            accept.verdict_problems(accepted(), HEAD, self.folder)
 
     def assert_refused(self, made: Callable[[], dict], change: Callable[[dict], object], says: str) -> None:
         """`made()` passes, and with `change` has the one problem, which names `says`."""
@@ -821,7 +827,7 @@ class Verdict(unittest.TestCase):
 
     def test_a_folder_reached_through_a_link_holds_its_files(self) -> None:
         (self.root / "link").symlink_to(self.folder)
-        self.assertEqual(accept.verdict_problems(accepted(), HEAD, self.root / "link"), [])
+        self.assertEqual(accept.verdict_problems(accepted(), HEAD, self.root / "link", self.file), [])
 
     def test_a_screenshot_that_is_no_png_refuses(self) -> None:
         signature = PNG[:8]
@@ -967,6 +973,11 @@ class VerdictGate(Repository):
         (self.repo / "web/new.css").write_text("c {}\n", encoding="utf-8")
         self.assert_dirty_refused()
 
+    def test_no_setting_hides_an_untracked_file(self) -> None:
+        git(self.repo, "config", "status.showUntrackedFiles", "no")
+        (self.repo / "web/new.css").write_text("c {}\n", encoding="utf-8")
+        self.assert_dirty_refused()
+
     def test_an_ignored_file_passes(self) -> None:
         self.base = commit(self.repo, {".gitignore": "built/\n"}, "ignore")
         (self.repo / "built").mkdir()
@@ -991,7 +1002,6 @@ class VerdictGate(Repository):
             ("a link into the worktree", self.repo, into),
             ("a way out and back in", self.repo, self.repo / "web" / ".." / "scratch"),
             ("in the worktree, which --repo names a folder of", self.repo / "web", self.repo / "scratch"),
-            ("not there yet, in the worktree", self.repo, self.repo / "scratch" / "none"),
         ]:
             with self.subTest(name):
                 code, out = self.command(repo, folder)
@@ -1014,15 +1024,22 @@ class VerdictGate(Repository):
         self.write(accepted(self.base))
         self.assertEqual(self.command(folder=beside), (0, "PASS verdict gate\n"))
 
-    def test_a_folder_that_cannot_be_read_is_refused(self) -> None:
+    def test_a_folder_that_is_no_directory_is_refused(self) -> None:
         (self.scratch / "loop").symlink_to("loop")
         # A verdict that shows no proof, so no missing file would stop it.
         self.write(dict(unjudged(), head=self.base))
-        for name in ["loop", "none"]:
+        for name, folder in [
+            ("not there", self.scratch / "none"),
+            ("a link loop", self.scratch / "loop"),
+            ("a file", self.scratch / "1.ts"),
+            ("below a file", self.scratch / "1.ts" / "none"),
+            ("a name too long", self.scratch / ("a" * 5000)),
+            ("not there, in the worktree", self.repo / "none"),
+        ]:
             with self.subTest(name):
-                code, out = self.command(folder=self.scratch / name)
+                code, out = self.command(folder=folder)
                 self.assertEqual(code, 2, out)
-                self.assertIn("--folder", out)
+                self.assertIn("REFUSED verdict gate: --folder is not a directory: ", out)
 
     def test_a_script_that_is_the_verdict_file_fails(self) -> None:
         verdict = accepted(self.base)

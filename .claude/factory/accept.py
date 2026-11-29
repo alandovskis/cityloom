@@ -363,19 +363,19 @@ def _entry_problems(where: str, entry: dict, folder: Path) -> Tuple[List[str], L
     return problems, proofs
 
 
-def _script_problem(script: Path, screenshots: List[Path], verdict_file: Optional[Path]) -> Optional[str]:
+def _script_problem(script: Path, screenshots: List[Path], verdict_file: Path) -> Optional[str]:
     """Why a script is not one: it is, by whatever name or link, a screenshot or the verdict itself."""
     try:
         if any(script.samefile(screenshot) for screenshot in screenshots):
             return "is also a screenshot"
-        if verdict_file is not None and script.samefile(verdict_file):
+        if script.samefile(verdict_file):
             return "is the verdict file itself"
     except OSError as why:
         return f"cannot be compared with the other files ({type(why).__name__})"
     return None
 
 
-def verdict_problems(verdict: object, head: str, folder: Path, verdict_file: Optional[Path] = None) -> List[str]:
+def verdict_problems(verdict: object, head: str, folder: Path, verdict_file: Path) -> List[str]:
     """Why the product owner's verdict of `head` does not carry its proof, from the scratch folder `folder`. `verdict`
     is whatever its JSON held, read from `verdict_file`: a wrong type is a problem, never an error."""
     if not isinstance(verdict, dict):

@@ -29,8 +29,8 @@ and the rules).
 
 The verdict check passes the product owner's verdict (a JSON file) when it has the required shape, its `head` is HEAD,
 and each criterion's screenshot and script are files of the judgment's scratch folder (accept.py has the shape and the
-rules). It wants the worktree clean, so that what was judged is HEAD, and the scratch folder apart from it: neither in
-the worktree nor around it.
+rules). It wants the worktree clean, so that what was judged is HEAD, and the scratch folder a directory apart from it:
+neither in the worktree nor around it.
 
 The tests gate is the tests flow's (CLM-100), for an issue that asks only for tests of code that already works: there is
 no red commit, so each new test is proved by mutation instead. It passes a head when the branch changes only tests (and
@@ -45,7 +45,7 @@ rebase that changed nothing it rests on; `--brief` leaves the faults out of the 
 The red, green and tests gates need DATABASE_URL (the server's tests); the docs gate, accept-scope and verdict do not.
 Exit 0 passes, 1 fails with the problems listed, 2 refuses to run (a dirty worktree, a red commit not in the history, no
 database, no pinned cargo-mutants, a fault left by a stopped run, a verdict file that cannot be read as JSON, a
-scratch folder in or around the worktree).
+scratch folder that is not a directory, or is in or around the worktree).
 Standard library only; scripts/include/tests/test_factory_gate.py tests it, and test_factory_accept.py accept-scope
 and verdict.
 """
@@ -597,7 +597,8 @@ class Gate:
     def _ready(self, database: bool = True) -> None:
         if database and not os.environ.get("DATABASE_URL"):
             raise Refused("DATABASE_URL is not set: the server's tests need a Postgres (`just db`)")
-        if self.git("status", "--porcelain"):
+        # Every untracked file, whatever `status.showUntrackedFiles` says.
+        if self.git("status", "--porcelain", "--untracked-files=all"):
             raise Refused("the worktree has uncommitted changes: commit or remove them first")
 
     def _cargo(self, env: Optional[dict] = None) -> Tuple[Optional[Dict[str, str]], List[str]]:
@@ -811,6 +812,8 @@ class Gate:
         except (subprocess.CalledProcessError, OSError) as why:
             detail = getattr(why, "stderr", None) or str(why)
             raise Refused(f"git cannot read the worktree: {detail.strip()}")
+        if not os.path.isdir(folder):  # False, never an error, for a link loop or a name no file can have
+            raise Refused(f"--folder is not a directory: {folder}")
         try:
             scratch, root = Path(folder).resolve(), root.resolve()
             overlaps = _holds(root, scratch) or _holds(scratch, root)
@@ -1269,9 +1272,9 @@ class Gate:
 
 
 def _holds(outer: Path, inner: Path) -> bool:
-    """Whether the resolved path `inner` is the folder `outer` or is in it, whether or not it is there yet. By the files
-    themselves, not their names: a file system that ignores case (macOS's) has more than one name for each."""
-    return any(at.exists() and at.samefile(outer) for at in (inner, *inner.parents))
+    """Whether the resolved folder `inner` is the folder `outer` or is in it. By the files themselves, not their names:
+    a file system that ignores case (macOS's) has more than one name for each."""
+    return any(at.samefile(outer) for at in (inner, *inner.parents))
 
 
 def _squash(text: str) -> str:
