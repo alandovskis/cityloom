@@ -48,7 +48,7 @@ EDITOR_TOML = "crates/cityloom_editor/Cargo.toml"  # where the product's version
 TIERS = ("ui", "integration", "e2e")  # the tiers of tests/e2e/tiers.json, and the CI job of each
 # CI configuration and its tooling: they change nothing the pages show, so they need no version bump (they still run
 # every test).
-CI_CONFIGURATION = (".github/**", "scripts/ci/**", "scripts/include/**", ".claude/**")
+CI_CONFIGURATION = (".github/**", "scripts/ci/**", "scripts/include/**", "scripts/check-version.sh", ".claude/**")
 # What no Rust crate reads: a change to only these leaves the crates' tests as they were. Anything else outside crates/
 # (web/, tests/e2e/fixtures, Cargo.lock, the justfile, the workflows) runs every crate: the tests include_str! the pages, read the
 # fixtures and are built by those files.

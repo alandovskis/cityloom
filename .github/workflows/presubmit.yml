@@ -325,9 +325,14 @@ jobs:
   # No E2E tier here: it packs and unpacks an archive and reads the real server's headers, which only main needs to prove
   # (postsubmit.yml runs it, in full, before the deploy).
 
-  # Every pull request raises the version in crates/cityloom_editor/Cargo.toml (semantic versioning); the pages show it in the menu. A change
-  # made only of documentation and CI configuration (CI_CONFIGURATION in scripts/ci/ci_changes.py) does not need one: it
-  # changes nothing the pages show.
+  # The version in crates/cityloom_editor/Cargo.toml (semantic versioning), which the pages show in the menu
+  # (scripts/check-version.sh --pull-request). Three cases:
+  #   - an integration/* branch raises it above the base's, once for the pull requests it gathers;
+  #   - else, a pull request whose description has a `Release:` line leaves it as the base's: its integration branch
+  #     raises it (two different levels fail);
+  #   - else, the pull request raises it.
+  # A change made only of documentation and CI configuration (CI_CONFIGURATION in scripts/ci/ci_changes.py) does not run
+  # this job: it changes nothing the pages show.
   version:
     name: Version bump
     needs: changes
@@ -339,9 +344,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # The branch's name and the description are the author's to write: they reach the script through the environment.
       - env:
           BASE_REF: ${{ github.base_ref }}
-        run: scripts/check-version.sh "origin/$BASE_REF"
+          HEAD_REF: ${{ github.head_ref }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: scripts/check-version.sh --pull-request "origin/$BASE_REF"
 
   # One check to require in branch protection, whatever jobs are added later.
   ci:
