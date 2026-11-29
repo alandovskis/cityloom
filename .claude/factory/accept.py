@@ -1,8 +1,8 @@
 """What the product owner may accept in the user's place (`gate.py accept-scope`).
 
 An accepted pull request merges with no action from the user, and merging deploys, so this fails closed: what cannot be
-read or parsed is refused. A change waits for the user when it touches a path outside those a feature is made of
-(`ALLOWED`), or what the product owner is judged by (`PROTECTED`), or is of a risky kind (`RISKY`), or changes more than
+read or parsed is refused. A change waits for the user when it touches a path outside those a feature is made of, or a
+type of file its folder does not admit (`ALLOWED`), or what the product owner is judged by (`PROTECTED`), or is of a risky kind (`RISKY`), or changes more than
 the editor's version in the Cargo files. The shared lists a feature must add itself to (`LISTS`) may only gain entries.
 So does a change that is not to an ordinary file's content: a link, a submodule or a mode.
 
@@ -22,18 +22,20 @@ from ci_changes import glob  # noqa: E402
 
 _EDITOR = "crates/cityloom_editor"
 
-# Where a feature's own files are; a path none of these names is refused. Besides these, only `LISTS` and
-# `VERSION_FILES` may change, each by its own rule.
+# Where a feature's own files are, each folder with the types of file it admits: those of source, messages, markup,
+# styles, images, fonts, test data and documentation git tracks there, and no type that only configures a tool. A path
+# no folder names, a dotfile, a file without an extension and any other extension are refused; the case counts. Besides
+# these, only `LISTS` and `VERSION_FILES` may change, each by its own rule.
 ALLOWED = (
-    "crates/*/src/**",
-    "crates/*/tests/**",
-    "web/**",
-    "tests/e2e/tests/**",
-    "tests/e2e/fixtures/**",
-    "website/docs/**",
-    "website/i18n/**",
-    "website/sidebars.ts",
-    "docs/**",
+    ("crates/*/src/**", ("rs", "ftl", "md")),
+    ("crates/*/tests/**", ("rs", "json", "osm")),
+    ("web/**", ("html", "css", "js", "svg", "png", "ttf", "pbf", "txt")),
+    ("tests/e2e/tests/**", ("ts",)),
+    ("tests/e2e/fixtures/**", ("osm", "pbf")),
+    ("website/docs/**", ("md",)),
+    ("website/i18n/**", ("md", "json")),
+    ("website/sidebars.ts", ("ts",)),
+    ("docs/**", ("md",)),
 )
 
 _AGENTS = "instructions or configuration of an agent"
@@ -217,6 +219,18 @@ def _mode_problem(before: str, after: str) -> Optional[str]:
     return None
 
 
+def _place_problem(path: str) -> Optional[str]:
+    """Why a path no rule names is not one of a feature's files: where it is, or what type it is."""
+    types = next((types for folder, types in ALLOWED if glob(folder, path)), None)
+    if types is None:
+        return "outside the folders a feature is made of"
+    name = path.rsplit("/", 1)[-1]
+    _, dot, extension = name.rpartition(".")
+    if name.startswith(".") or not dot or extension not in types:
+        return "not a type of file a feature has in that folder"
+    return None
+
+
 def _problem(path: str, mode: Tuple[str, str], read: Reader, version_only: VersionOnly) -> Optional[str]:
     if not path.isprintable():
         return "a path with a control or unprintable character, which no pattern can be trusted to match"
@@ -237,9 +251,7 @@ def _problem(path: str, mode: Tuple[str, str], read: Reader, version_only: Versi
             if before is not None and after is not None and version_only(path, before, after):
                 return None
         return f"risky: {_DEPENDENCIES} (only the version of cityloom_editor may change)"
-    if not any(glob(pattern, path) for pattern in ALLOWED):
-        return "outside the folders a feature is made of"
-    return None
+    return _place_problem(path)
 
 
 def scope_problems(

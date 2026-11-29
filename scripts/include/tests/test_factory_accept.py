@@ -187,6 +187,77 @@ class Scope(unittest.TestCase):
                 with self.subTest(variant):
                     self.assertEqual(problems(edited(variant)), [f"{variant}: risky: deployment"])
 
+    def test_each_area_admits_the_types_it_holds(self) -> None:
+        for folder, types in [
+            (f"{SRC}/street/", ["rs", "ftl", "md"]),
+            ("crates/cityloom_ui/tests/", ["rs", "json", "osm"]),
+            ("web/", ["css", "html", "js", "pbf", "png", "svg", "ttf", "txt"]),
+            ("tests/e2e/tests/", ["ts"]),
+            ("tests/e2e/fixtures/", ["osm", "pbf"]),
+            ("website/docs/", ["md"]),
+            ("website/i18n/fr-CA/", ["json", "md"]),
+            ("docs/", ["md"]),
+        ]:
+            for kind in types:
+                with self.subTest(f"{folder}a.{kind}"):
+                    self.assertEqual(problems(edited(f"{folder}a.{kind}")), [])
+
+    def test_each_area_refuses_any_other_type(self) -> None:
+        configuration = ["a.toml", "a.yaml", "a.yml", "a.cjs", "a.mjs", "a.mts", "a.cts", "Makefile", ".env", ".a.md"]
+        for folder, others in [
+            (f"{SRC}/street/", ["a.js", "a.ts", "a.json", "a.sh", "a.RS"]),
+            ("crates/cityloom_ui/tests/", ["a.js", "a.ts", "a.py"]),
+            ("web/", ["a.ts", "a.json", "a.rs", "a.sh", "a.wasm", "a.CSS"]),
+            ("tests/e2e/tests/", ["a.js", "a.json", "a.sh"]),
+            ("tests/e2e/fixtures/", ["a.js", "a.ts", "a.json"]),
+            ("website/docs/", ["a.js", "a.ts", "a.mdx", "a.json"]),
+            ("website/i18n/fr-CA/", ["a.js", "a.ts", "a.tsx"]),
+            ("docs/", ["a.js", "a.ts", "a.py"]),
+        ]:
+            for name in configuration + others:
+                path = folder + name
+                with self.subTest(path):
+                    self.assert_refused(edited(path), path)
+
+    def test_rules_and_tool_configuration_refuse_at_any_depth(self) -> None:
+        self.assert_refused_by_its_own_rule([
+            "web/.claude/settings.json",
+            "docs/CLAUDE.md",
+            "web/CLAUDE.local.md",
+            "docs/AGENTS.md",
+            "web/.mcp.json",
+            "tests/e2e/tests/.npmrc",
+            "web/npm-shrinkwrap.json",
+            "tests/e2e/tests/tsconfig.json",
+            "website/docs/tsconfig.base.json",
+            "crates/cityloom_ui/src/.cargo/config.toml",
+            "web/.prettierrc",
+            "docs/.prettierrc.json",
+            "web/.prettierignore",
+            "web/.gitattributes",
+            "docs/.gitmodules",
+        ])
+
+    def test_every_guard_of_a_crates_source_refuses(self) -> None:
+        self.assert_refused_by_its_own_rule([f"{SRC}/ui_guard.rs", "crates/cityloom_ui/src/deep/new_guard.rs"])
+
+    def test_the_case_of_a_name_does_not_get_it_through(self) -> None:
+        self.assert_refused_by_its_own_rule([
+            "docs/Claude.md",
+            "web/.NPMRC",
+            "web/Package.json",
+            "web/Cargo.TOML",
+            "web/RustFmt.toml",
+            "web/Railway.toml",
+            f"{SRC}/UI_Guard.rs",
+            f"{SRC}/Shared/Contrast.rs",
+            f"{SRC}/Sync/hub.rs",
+            f"{SRC}/city/Store.rs",
+        ])
+
+    def test_the_migration_refuses_as_a_folder_too(self) -> None:
+        self.assert_refused_by_its_own_rule([f"{SRC}/project/migrate/mod.rs"])
+
     def test_another_crates_version_alone_still_refuses(self) -> None:
         path = "crates/cityloom_model/Cargo.toml"
         self.assert_refused({path: ('version = "0.1.0"\n', 'version = "0.2.0"\n')}, path)
