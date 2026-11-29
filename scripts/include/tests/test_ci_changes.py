@@ -578,7 +578,7 @@ class Pipelines(unittest.TestCase):
         jobs = self.jobs("postsubmit.yml")
         secret = "${{ secrets.RAILWAY_TOKEN }}"
         in_production = []
-        for workflow in self.WORKFLOWS.glob("*.yml"):
+        for workflow in self.WORKFLOWS.glob("*.y*ml"):  # GitHub runs .yaml files too
             with self.subTest(workflow.name):
                 text = self.text(workflow.name)
                 expected = 1 if workflow.name == "postsubmit.yml" else 0

@@ -7,6 +7,7 @@ build's tools write down whether they can see the Railway token, and `railway` w
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -130,15 +131,20 @@ class DeployScripts(unittest.TestCase):
 
     def test_the_upload_leaves_no_compressed_copy_older_than_its_file(self) -> None:
         # An artifact keeps no file times either, and the server does not send a copy older than its file.
+        # The suffixes are the precompressor's own, so that a coding added to it fails here until the upload dates it too.
+        precompress = (ROOT / "scripts" / "precompress.mjs").read_text(encoding="utf-8")
+        found = re.search(r"/\\\.\(([\w|]+)\)\$/\.test\(path\) && !present", precompress)  # the stale copies' line
+        self.assertIsNotNone(found)
+        suffixes = found.group(1).split("|")
         stage = self.stage()
-        for suffix in ("br", "gz"):
+        for suffix in suffixes:
             copy = stage / "web" / f"index.html.{suffix}"
             self.write(copy, "x")
             os.utime(copy, (1_000_000, 1_000_000))
         done = self.run_script("deploy-upload.sh", "stage")
         self.assertEqual(done.returncode, 0, done.stderr)
         web = self.dir / "uploaded" / "web"
-        for suffix in ("br", "gz"):
+        for suffix in suffixes:
             self.assertGreaterEqual((web / f"index.html.{suffix}").stat().st_mtime, (web / "index.html").stat().st_mtime)
 
     def test_the_upload_refuses_an_incomplete_stage(self) -> None:
