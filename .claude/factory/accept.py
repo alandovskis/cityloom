@@ -8,8 +8,9 @@ the editor's version in the Cargo files. The shared lists a feature must add its
 So does a change that is not to an ordinary file's content: a link, a submodule or a mode.
 
 A verdict passes only in the shape the product owner returns, naming the judged head, and with the screenshot and the
-script of each criterion it reports as files in the judgment's own scratch folder. That says nothing of whether the
-judgment is sound. It fails closed too: what the shape does not have is refused.
+script of each criterion it reports as files in the judgment's own scratch folder: a screenshot a PNG, a script neither
+one of the screenshots nor the verdict file. That says nothing of whether the judgment is sound. It fails closed too:
+what the shape does not have is refused.
 
 Standard library only; scripts/include/tests/test_factory_accept.py tests it.
 """
@@ -19,7 +20,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Callable, List, Mapping, Optional, Tuple
+from typing import Callable, List, Mapping, NamedTuple, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "ci"))
 
@@ -281,6 +282,7 @@ _VERDICT_KEYS = ("verdict", "head", "reason", "criteria", "findings", "ideas")
 _CRITERION_KEYS = ("id", "did", "saw", "screenshot", "script")
 _FINDING_KEYS = ("criterion", "observed", "steps")
 _PROOF_KEYS = ("screenshot", "script")
+_PNG = b"\x89PNG\r\n\x1a\n"  # how every PNG file starts
 
 
 def _blank(value: object) -> bool:
@@ -312,39 +314,70 @@ def _objects(verdict: dict, key: str, required: bool) -> Tuple[List[Tuple[str, d
     return [(where, item) for where, item in named if isinstance(item, dict)], problems
 
 
-def _proof_problem(name: str, folder: Path) -> Optional[str]:
-    """Why `name` is not a file with content in `folder`. Where it is counts once every link is followed, so neither
+class _ProofFile(NamedTuple):
+    """A file a criterion's entry (`where`) names under `key`, found with content in the folder."""
+
+    where: str
+    key: str
+    name: str
+    file: Path
+
+
+def _proof_file(key: str, name: str, folder: Path) -> Tuple[Optional[Path], Optional[str]]:
+    """The file `name` of `folder`, or why it is no proof. Where it is counts once every link is followed, so neither
     `..` nor a link brings in a file from elsewhere, such as an evidence capture."""
     try:
         if Path(name).is_absolute():
-            return "is an absolute path"
+            return None, "is an absolute path"
         inside = folder.resolve()
         found = (inside / name).resolve()
         if inside not in found.parents and found != inside:
-            return "is outside the folder"
+            return None, "is outside the folder"
         if not found.is_file() or found.stat().st_size == 0:
-            return "is not a file with content"
+            return None, "is not a file with content"
+        if key == "screenshot":
+            with found.open("rb") as file:
+                if file.read(len(_PNG)) != _PNG:
+                    return None, "is not a PNG"
     except (OSError, ValueError, RuntimeError) as why:  # a name too long or with a NUL, a link to itself
-        return f"cannot be read ({type(why).__name__})"
-    return None
+        return None, f"cannot be read ({type(why).__name__})"
+    return found, None
 
 
-def _entry_problems(where: str, entry: dict, folder: Path) -> List[str]:
+def _entry_problems(where: str, entry: dict, folder: Path) -> Tuple[List[str], List[_ProofFile]]:
+    """Why a criterion's entry is refused, and the files it names that are there."""
     problems = _unknown_keys(where, entry, _CRITERION_KEYS)
     if _criterion(entry.get("id")) is None:
         problems.append(f"{where}: `id` is not one of the criteria {CRITERIA}")
     problems += _blank_keys(where, entry, ("did", "saw") + _PROOF_KEYS)
+    proofs = []
     for key in _PROOF_KEYS:
         name = entry.get(key)
-        why = None if _blank(name) else _proof_problem(name, folder)
-        if why:
+        if _blank(name):
+            continue
+        file, why = _proof_file(key, name, folder)
+        if file is None:
             problems.append(f"{where}: `{key}` {why}: {name!r}")
-    return problems
+        else:
+            proofs.append(_ProofFile(where, key, name, file))
+    return problems, proofs
 
 
-def verdict_problems(verdict: object, head: str, folder: Path) -> List[str]:
+def _script_problem(script: Path, screenshots: List[Path], verdict_file: Optional[Path]) -> Optional[str]:
+    """Why a script is not one: it is, by whatever name or link, a screenshot or the verdict itself."""
+    try:
+        if any(script.samefile(screenshot) for screenshot in screenshots):
+            return "is also a screenshot"
+        if verdict_file is not None and script.samefile(verdict_file):
+            return "is the verdict file itself"
+    except OSError as why:
+        return f"cannot be compared with the other files ({type(why).__name__})"
+    return None
+
+
+def verdict_problems(verdict: object, head: str, folder: Path, verdict_file: Optional[Path] = None) -> List[str]:
     """Why the product owner's verdict of `head` does not carry its proof, from the scratch folder `folder`. `verdict`
-    is whatever its JSON held: a wrong type is a problem, never an error."""
+    is whatever its JSON held, read from `verdict_file`: a wrong type is a problem, never an error."""
     if not isinstance(verdict, dict):
         return ["the verdict is not an object"]
     problems = _unknown_keys("the verdict", verdict, _VERDICT_KEYS)
@@ -367,8 +400,17 @@ def verdict_problems(verdict: object, head: str, folder: Path) -> List[str]:
     entries, wrong_entries = _objects(verdict, "criteria", judged)
     findings, wrong_findings = _objects(verdict, "findings", judged)
     problems += wrong_entries + wrong_findings
+    proofs: List[_ProofFile] = []
     for where, entry in entries:
-        problems += _entry_problems(where, entry, folder)
+        wrong, found = _entry_problems(where, entry, folder)
+        problems += wrong
+        proofs += found
+    # Once all are known: one criterion's script may not be another's screenshot either.
+    screenshots = [proof.file for proof in proofs if proof.key == "screenshot"]
+    for proof in proofs:
+        why = _script_problem(proof.file, screenshots, verdict_file) if proof.key == "script" else None
+        if why:
+            problems.append(f"{proof.where}: `{proof.key}` {why}: {proof.name!r}")
     ids = [_criterion(entry.get("id")) for _, entry in entries]
     problems += [f"criterion {n} has more than one entry" for n in CRITERIA if ids.count(n) > 1]
     for where, finding in findings:

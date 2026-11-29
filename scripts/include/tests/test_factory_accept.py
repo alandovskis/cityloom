@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -644,6 +645,7 @@ class AcceptScopeGate(Repository):
 
 
 HEAD = "0123456789abcdef0123456789abcdef01234567"
+PNG = b"\x89PNG\r\n\x1a\n" + b"the rest of an image"
 
 
 def entry(number: int) -> dict:
@@ -667,7 +669,7 @@ def proof(folder: Path) -> None:
     """The screenshot and the script of each criterion, in `folder`."""
     (folder / "shots").mkdir(parents=True)
     for number in (1, 2, 3, 4):
-        (folder / f"shots/{number}.png").write_bytes(b"png")
+        (folder / f"shots/{number}.png").write_bytes(PNG)
         (folder / f"{number}.ts").write_text("script\n", encoding="utf-8")
 
 
@@ -821,6 +823,63 @@ class Verdict(unittest.TestCase):
         (self.root / "link").symlink_to(self.folder)
         self.assertEqual(accept.verdict_problems(accepted(), HEAD, self.root / "link"), [])
 
+    def test_a_screenshot_that_is_no_png_refuses(self) -> None:
+        signature = PNG[:8]
+        for name, content in [
+            ("text.png", b"what the page showed\n"),
+            ("jpeg.png", b"\xff\xd8\xff\xe0 a JPEG"),
+            ("short.png", signature[:7]),
+            ("late.png", b" " + PNG),
+            ("lines.png", PNG.replace(b"\r\n", b"\n", 1)),
+        ]:
+            with self.subTest(name):
+                (self.folder / name).write_bytes(content)
+                self.assert_refused(
+                    accepted, lambda v: v["criteria"][0].update(screenshot=name), "`screenshot` is not a PNG"
+                )
+        (self.folder / "bare.png").write_bytes(signature)
+        verdict = accepted()
+        verdict["criteria"][0]["screenshot"] = "bare.png"
+        self.assertEqual(self.found(verdict), [])
+
+    def test_a_script_that_is_a_screenshot_refuses(self) -> None:
+        (self.folder / "soft.ts").symlink_to("shots/1.png")
+        os.link(self.folder / "shots/1.png", self.folder / "hard.ts")
+        for value in ["shots/1.png", "shots/4.png", "shots/../shots/1.png", "soft.ts", "hard.ts"]:
+            with self.subTest(value):
+                self.assert_refused(
+                    accepted, lambda v: v["criteria"][0].update(script=value), "criteria[0]: `script` is also a screenshot"
+                )
+        # The later criterion's script, the earlier one's screenshot.
+        self.assert_refused(
+            accepted, lambda v: v["criteria"][3].update(script="shots/1.png"), "criteria[3]: `script` is also a screenshot"
+        )
+
+    def test_a_script_that_is_the_verdict_file_refuses(self) -> None:
+        file = self.folder / "verdict.json"
+        file.write_text("{}", encoding="utf-8")
+        (self.folder / "soft.ts").symlink_to("verdict.json")
+        os.link(file, self.folder / "hard.ts")
+        for value in ["verdict.json", "soft.ts", "hard.ts"]:
+            with self.subTest(value):
+                verdict = accepted()
+                verdict["criteria"][0]["script"] = value
+                found = accept.verdict_problems(verdict, HEAD, self.folder, file)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("criteria[0]: `script` is the verdict file", found[0])
+        self.assertEqual(accept.verdict_problems(accepted(), HEAD, self.folder, file), [])
+
+    def test_a_verdict_file_that_cannot_be_compared_refuses(self) -> None:
+        found = accept.verdict_problems(accepted(), HEAD, self.folder, self.root / "gone.json")
+        self.assertEqual(len(found), 4, found)
+        self.assertIn("`script` cannot be compared", found[0])
+
+    def test_one_screenshot_and_one_script_may_serve_every_criterion(self) -> None:
+        verdict = accepted()
+        for found in verdict["criteria"]:
+            found.update(screenshot="shots/1.png", script="1.ts")
+        self.assertEqual(self.found(verdict), [])
+
     def test_what_is_not_an_object_refuses(self) -> None:
         for value in [[accepted()], [], "accept", 1, True, None]:
             with self.subTest(repr(value)[:40]):
@@ -878,9 +937,10 @@ class VerdictGate(Repository):
         proof(self.scratch)
         self.file = self.scratch / "verdict.json"
 
-    def command(self, repo: Path | None = None) -> tuple[int, str]:
+    def command(self, repo: Path | None = None, folder: Path | None = None) -> tuple[int, str]:
         out = io.StringIO()
-        args = ["verdict", "--repo", str(repo or self.repo), "--verdict", str(self.file), "--folder", str(self.scratch)]
+        args = ["verdict", "--repo", str(repo or self.repo), "--verdict", str(self.file)]
+        args += ["--folder", str(folder or self.scratch)]
         with redirect_stdout(out):
             code = gate.main(args)
         return code, out.getvalue()
@@ -892,6 +952,85 @@ class VerdictGate(Repository):
         self.write(accepted(self.base))
         self.assertNotIn("DATABASE_URL", os.environ)
         self.assertEqual(self.command(), (0, "PASS verdict gate\n"))
+
+    def assert_dirty_refused(self) -> None:
+        self.write(accepted(self.base))
+        code, out = self.command()
+        self.assertEqual(code, 2, out)
+        self.assertIn("uncommitted", out)
+
+    def test_a_changed_tracked_file_is_refused(self) -> None:
+        (self.repo / "web/app.css").write_text("c {}\n", encoding="utf-8")
+        self.assert_dirty_refused()
+
+    def test_an_untracked_file_is_refused(self) -> None:
+        (self.repo / "web/new.css").write_text("c {}\n", encoding="utf-8")
+        self.assert_dirty_refused()
+
+    def test_an_ignored_file_passes(self) -> None:
+        self.base = commit(self.repo, {".gitignore": "built/\n"}, "ignore")
+        (self.repo / "built").mkdir()
+        (self.repo / "built/app.wasm").write_bytes(b"wasm")
+        self.write(accepted(self.base))
+        self.assertEqual(self.command(), (0, "PASS verdict gate\n"))
+
+    def test_a_folder_in_the_worktree_or_around_it_is_refused(self) -> None:
+        # Ignored, so the worktree is clean: it is the place that is refused.
+        self.base = commit(self.repo, {".gitignore": "scratch/\n"}, "ignore")
+        proof(self.repo / "scratch")
+        links = tempfile.TemporaryDirectory()
+        self.addCleanup(links.cleanup)
+        into = Path(links.name) / "into"
+        into.symlink_to(self.repo / "scratch")
+        self.write(accepted(self.base))
+        for name, repo, folder in [
+            ("in the worktree", self.repo, self.repo / "scratch"),
+            ("the worktree", self.repo, self.repo),
+            ("around the worktree", self.repo, self.repo.parent),
+            ("the root of the file system", self.repo, Path(self.repo.anchor)),
+            ("a link into the worktree", self.repo, into),
+            ("a way out and back in", self.repo, self.repo / "web" / ".." / "scratch"),
+            ("in the worktree, which --repo names a folder of", self.repo / "web", self.repo / "scratch"),
+            ("not there yet, in the worktree", self.repo, self.repo / "scratch" / "none"),
+        ]:
+            with self.subTest(name):
+                code, out = self.command(repo, folder)
+                self.assertEqual(code, 2, out)
+                self.assertIn("--folder", out)
+
+    def test_the_case_of_the_folders_name_does_not_get_it_in(self) -> None:
+        self.base = commit(self.repo, {".gitignore": "scratch/\n"}, "ignore")
+        proof(self.repo / "scratch")
+        other = self.repo.parent / self.repo.name.swapcase() / "scratch"
+        if not other.is_dir():
+            self.skipTest("this file system tells the cases apart")
+        self.write(accepted(self.base))
+        self.assertEqual(self.command(folder=other)[0], 2)
+
+    def test_a_folder_beside_the_worktree_with_a_longer_name_passes(self) -> None:
+        beside = self.repo.parent / (self.repo.name + "-scratch")
+        self.addCleanup(shutil.rmtree, beside, True)
+        proof(beside)
+        self.write(accepted(self.base))
+        self.assertEqual(self.command(folder=beside), (0, "PASS verdict gate\n"))
+
+    def test_a_folder_that_cannot_be_read_is_refused(self) -> None:
+        (self.scratch / "loop").symlink_to("loop")
+        # A verdict that shows no proof, so no missing file would stop it.
+        self.write(dict(unjudged(), head=self.base))
+        for name in ["loop", "none"]:
+            with self.subTest(name):
+                code, out = self.command(folder=self.scratch / name)
+                self.assertEqual(code, 2, out)
+                self.assertIn("--folder", out)
+
+    def test_a_script_that_is_the_verdict_file_fails(self) -> None:
+        verdict = accepted(self.base)
+        verdict["criteria"][0]["script"] = self.file.name
+        self.write(verdict)
+        code, out = self.command()
+        self.assertEqual(code, 1, out)
+        self.assertIn("`script` is the verdict file", out)
 
     def test_a_verdict_of_an_earlier_head_fails(self) -> None:
         self.write(accepted(self.base))

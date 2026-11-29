@@ -28,7 +28,9 @@ a feature's folders, none protected or of a risky kind, and the shared lists onl
 and the rules).
 
 The verdict check passes the product owner's verdict (a JSON file) when it has the required shape, its `head` is HEAD,
-and each criterion's screenshot and script are files of the judgment's scratch folder (accept.py has the shape).
+and each criterion's screenshot and script are files of the judgment's scratch folder (accept.py has the shape and the
+rules). It wants the worktree clean, so that what was judged is HEAD, and the scratch folder apart from it: neither in
+the worktree nor around it.
 
 The tests gate is the tests flow's (CLM-100), for an issue that asks only for tests of code that already works: there is
 no red commit, so each new test is proved by mutation instead. It passes a head when the branch changes only tests (and
@@ -42,7 +44,8 @@ rebase that changed nothing it rests on; `--brief` leaves the faults out of the 
 
 The red, green and tests gates need DATABASE_URL (the server's tests); the docs gate, accept-scope and verdict do not.
 Exit 0 passes, 1 fails with the problems listed, 2 refuses to run (a dirty worktree, a red commit not in the history, no
-database, no pinned cargo-mutants, a fault left by a stopped run, a verdict file that cannot be read as JSON).
+database, no pinned cargo-mutants, a fault left by a stopped run, a verdict file that cannot be read as JSON, a
+scratch folder in or around the worktree).
 Standard library only; scripts/include/tests/test_factory_gate.py tests it, and test_factory_accept.py accept-scope
 and verdict.
 """
@@ -802,15 +805,24 @@ class Gate:
     def verdict(self, verdict_file: Path, folder: Path) -> Report:
         """Whether the product owner's verdict of HEAD carries its proof, from its scratch folder."""
         try:
+            self._ready(database=False)
             head = self.git("rev-parse", "HEAD")
+            root = Path(self.git("rev-parse", "--show-toplevel"))
         except (subprocess.CalledProcessError, OSError) as why:
             detail = getattr(why, "stderr", None) or str(why)
-            raise Refused(f"git cannot read the worktree's HEAD: {detail.strip()}")
+            raise Refused(f"git cannot read the worktree: {detail.strip()}")
+        try:
+            scratch, root = Path(folder).resolve(), root.resolve()
+            overlaps = _holds(root, scratch) or _holds(scratch, root)
+        except (OSError, ValueError, RuntimeError) as why:
+            raise Refused(f"--folder cannot be compared with the worktree: {why}")
+        if overlaps:
+            raise Refused(f"--folder {scratch} is in the worktree {root}, or holds it: a judgment's scratch folder is apart")
         try:
             verdict = accept.read_verdict(Path(verdict_file))
         except (OSError, ValueError, RecursionError) as why:
             raise Refused(f"the verdict cannot be read as JSON: {why}")
-        return Report("verdict", problems=accept.verdict_problems(verdict, head, Path(folder)))
+        return Report("verdict", problems=accept.verdict_problems(verdict, head, scratch, Path(verdict_file)))
 
     # ---- the tests flow -------------------------------------------------------------------------------------------
 
@@ -1254,6 +1266,12 @@ class Gate:
     def _blocks_at(self, rev: str, path: str) -> List[str]:
         shown = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=self.repo, capture_output=True, text=True)
         return cfg_test_blocks(shown.stdout) if shown.returncode == 0 else []
+
+
+def _holds(outer: Path, inner: Path) -> bool:
+    """Whether the resolved path `inner` is the folder `outer` or is in it, whether or not it is there yet. By the files
+    themselves, not their names: a file system that ignores case (macOS's) has more than one name for each."""
+    return any(at.exists() and at.samefile(outer) for at in (inner, *inner.parents))
 
 
 def _squash(text: str) -> str:
