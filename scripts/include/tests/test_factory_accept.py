@@ -1,8 +1,8 @@
 """What the product owner may accept in the user's place (.claude/factory/accept.py): `just test-scripts`.
 
 An accepted pull request merges, and merging deploys, so `gate.py accept-scope` fails closed: these tests pin which
-paths it refuses, which changes to the shared lists it lets through, and that what it cannot read is refused. git is
-real, in a throwaway repository.
+paths it refuses, which changes to the shared lists it lets through, and that what it cannot read is refused. And
+`gate.py verdict`, which passes the product owner's verdict only with its proof. git is real, in a throwaway repository.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Callable
 
@@ -641,6 +641,301 @@ class AcceptScopeGate(Repository):
 
     def test_the_version_files_are_the_other_gates(self) -> None:
         self.assertEqual(accept.VERSION_FILES, gate.VERSION_FILES)
+
+
+HEAD = "0123456789abcdef0123456789abcdef01234567"
+
+
+def entry(number: int) -> dict:
+    return {"id": number, "did": "did", "saw": "saw", "screenshot": f"shots/{number}.png", "script": f"{number}.ts"}
+
+
+def accepted(head: str = HEAD) -> dict:
+    return {"verdict": "accept", "head": head, "criteria": [entry(n) for n in (1, 2, 3, 4)], "findings": [], "ideas": ["x"]}
+
+
+def rejected() -> dict:
+    finding = {"criterion": 2, "observed": "observed", "steps": "steps"}
+    return {"verdict": "reject", "head": HEAD, "criteria": [entry(2)], "findings": [finding]}
+
+
+def unjudged() -> dict:
+    return {"verdict": "cannot-judge", "head": HEAD, "reason": "the app does not start"}
+
+
+def proof(folder: Path) -> None:
+    """The screenshot and the script of each criterion, in `folder`."""
+    (folder / "shots").mkdir(parents=True)
+    for number in (1, 2, 3, 4):
+        (folder / f"shots/{number}.png").write_bytes(b"png")
+        (folder / f"{number}.ts").write_text("script\n", encoding="utf-8")
+
+
+class Verdict(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.folder = self.root / "scratch"
+        proof(self.folder)
+        (self.root / "x").write_bytes(b"a file outside the folder")
+
+    def found(self, verdict: object) -> list:
+        return accept.verdict_problems(verdict, HEAD, self.folder)
+
+    def assert_refused(self, made: Callable[[], dict], change: Callable[[dict], object], says: str) -> None:
+        """`made()` passes, and with `change` has the one problem, which names `says`."""
+        verdict = made()
+        self.assertEqual(self.found(verdict), [])
+        change(verdict)
+        found = self.found(verdict)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn(says, found[0])
+
+    def test_each_kind_of_verdict_passes_with_its_proof(self) -> None:
+        for made in [accepted, rejected, unjudged]:
+            with self.subTest(made.__name__):
+                self.assertEqual(self.found(made()), [])
+
+    def test_an_unknown_verdict_refuses(self) -> None:
+        for value in ["accepted", "Accept", "", None, ["accept"], {"accept": 1}]:
+            with self.subTest(repr(value)):
+                self.assert_refused(accepted, lambda v: v.update(verdict=value), "verdict")
+        self.assert_refused(accepted, lambda v: v.pop("verdict"), "verdict")
+
+    def test_a_head_other_than_the_worktrees_refuses(self) -> None:
+        for made in [accepted, rejected, unjudged]:
+            for value in [HEAD[:7], HEAD.upper(), HEAD + "\n", "f" * 40, "HEAD", "", None]:
+                with self.subTest(f"{made.__name__} {value!r}"):
+                    self.assert_refused(made, lambda v: v.update(head=value), "head")
+            with self.subTest(f"{made.__name__} none"):
+                self.assert_refused(made, lambda v: v.pop("head"), "head")
+
+    def test_an_accept_needs_each_criterion_once(self) -> None:
+        for number in (1, 2, 3, 4):
+            with self.subTest(f"without {number}"):
+                self.assert_refused(accepted, lambda v: v["criteria"].pop(number - 1), f"criterion {number}")
+        self.assert_refused(accepted, lambda v: v["criteria"].append(entry(3)), "criterion 3")
+
+    def test_an_id_that_is_no_criterion_refuses(self) -> None:
+        for value in [0, 5, "1", 1.0, True, None, [1], {}]:
+            with self.subTest(repr(value)):
+                verdict = accepted()
+                verdict["criteria"][0]["id"] = value
+                found = self.found(verdict)
+                self.assertTrue(any("`id`" in p for p in found), found)
+
+    def test_a_criterion_repeated_refuses_a_reject_too(self) -> None:
+        self.assert_refused(rejected, lambda v: v["criteria"].append(entry(2)), "criterion 2")
+
+    def test_an_accept_with_a_finding_refuses(self) -> None:
+        finding = {"criterion": 1, "observed": "observed", "steps": "steps"}
+        self.assert_refused(accepted, lambda v: v["findings"].append(finding), "finding")
+
+    def test_a_reject_needs_a_finding(self) -> None:
+        self.assert_refused(rejected, lambda v: v["findings"].clear(), "finding")
+
+    def test_a_findings_criterion_needs_an_entry(self) -> None:
+        for value in [1, 5, "2", 2.0, True, None, [2]]:
+            with self.subTest(repr(value)):
+                self.assert_refused(rejected, lambda v: v["findings"][0].update(criterion=value), "`criterion`")
+        self.assert_refused(rejected, lambda v: v["findings"][0].pop("criterion"), "`criterion`")
+
+    def test_what_was_done_seen_and_found_may_not_be_blank(self) -> None:
+        for made, where, key in [
+            (accepted, "criteria", "did"),
+            (accepted, "criteria", "saw"),
+            (rejected, "findings", "observed"),
+            (rejected, "findings", "steps"),
+        ]:
+            for value in ["", " \n\t", None, 1, ["x"]]:
+                with self.subTest(f"{key} {value!r}"):
+                    self.assert_refused(made, lambda v: v[where][0].update({key: value}), f"`{key}`")
+            with self.subTest(f"{key} gone"):
+                self.assert_refused(made, lambda v: v[where][0].pop(key), f"`{key}`")
+
+    def test_a_cannot_judge_needs_its_reason(self) -> None:
+        for value in ["", "  ", None, 1]:
+            with self.subTest(repr(value)):
+                self.assert_refused(unjudged, lambda v: v.update(reason=value), "reason")
+        self.assert_refused(unjudged, lambda v: v.pop("reason"), "reason")
+
+    def test_only_a_cannot_judge_gives_a_reason(self) -> None:
+        for made in [accepted, rejected]:
+            with self.subTest(made.__name__):
+                self.assert_refused(made, lambda v: v.update(reason="could not open it"), "reason")
+
+    def test_a_cannot_judge_that_shows_criteria_shows_their_proof(self) -> None:
+        verdict = dict(unjudged(), criteria=[dict(entry(1), screenshot="none.png")])
+        found = self.found(verdict)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("screenshot", found[0])
+
+    def assert_the_proof_refused(self, value: object, says: str) -> None:
+        for key in ["screenshot", "script"]:
+            with self.subTest(f"{key} {value!r}"):
+                self.assert_refused(accepted, lambda v: v["criteria"][0].update({key: value}), f"`{key}` {says}")
+
+    def test_a_proof_not_named_refuses(self) -> None:
+        for value in ["", "  ", None, 1, ["1.ts"]]:
+            self.assert_the_proof_refused(value, "is missing, blank or not text")
+        for key in ["screenshot", "script"]:
+            self.assert_refused(accepted, lambda v: v["criteria"][0].pop(key), f"`{key}`")
+
+    def test_a_proof_that_is_no_file_with_content_refuses(self) -> None:
+        (self.folder / "empty").write_bytes(b"")
+        for value in ["none.png", "shots", ".", "empty", "1.ts/none"]:
+            self.assert_the_proof_refused(value, "is not a file with content")
+
+    def test_a_proof_whose_name_no_file_can_have_refuses(self) -> None:
+        (self.folder / "loop").symlink_to("loop")
+        for value in ["a\0b", "a\ud800", "a" * 5000, "loop"]:
+            for key in ["screenshot", "script"]:
+                with self.subTest(f"{key} {value[:8]!r}"):
+                    verdict = accepted()
+                    verdict["criteria"][0][key] = value
+                    found = self.found(verdict)
+                    self.assertEqual(len(found), 1, found)
+                    self.assertIn(f"`{key}`", found[0])
+                    found[0].encode("utf-8")  # the gate prints it
+
+    def test_a_proof_outside_the_folder_refuses(self) -> None:
+        (self.folder / "out.png").symlink_to(self.root / "x")
+        (self.folder / "up").symlink_to(self.root)
+        (self.root / "scratch-old").mkdir()
+        (self.root / "scratch-old" / "1.png").write_bytes(b"another judgment's")
+        for value in ["../x", "shots/../../x", "out.png", "up/x", "../scratch-old/1.png"]:
+            self.assert_the_proof_refused(value, "is outside the folder")
+
+    def test_an_absolute_path_refuses_even_into_the_folder(self) -> None:
+        for value in [str(self.root / "x"), str(self.folder / "1.ts")]:
+            self.assert_the_proof_refused(value, "is an absolute path")
+
+    def test_a_link_that_stays_in_the_folder_passes(self) -> None:
+        (self.folder / "same.png").symlink_to("shots/1.png")
+        verdict = accepted()
+        verdict["criteria"][0]["screenshot"] = "same.png"
+        self.assertEqual(self.found(verdict), [])
+
+    def test_a_folder_reached_through_a_link_holds_its_files(self) -> None:
+        (self.root / "link").symlink_to(self.folder)
+        self.assertEqual(accept.verdict_problems(accepted(), HEAD, self.root / "link"), [])
+
+    def test_what_is_not_an_object_refuses(self) -> None:
+        for value in [[accepted()], [], "accept", 1, True, None]:
+            with self.subTest(repr(value)[:40]):
+                found = self.found(value)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("not an object", found[0])
+
+    def test_a_list_that_is_not_one_refuses(self) -> None:
+        for key in ["criteria", "findings"]:
+            for value in [{}, {"1": entry(1)}, "all", 4, None]:
+                for made in [accepted, rejected, unjudged]:
+                    with self.subTest(f"{made.__name__} {key} {value!r}"[:80]):
+                        verdict = dict(made(), **{key: value})
+                        found = self.found(verdict)
+                        self.assertTrue(any(p.startswith(f"`{key}` is not a list") for p in found), found)
+
+    def test_an_accept_and_a_reject_state_both_lists(self) -> None:
+        for made in [accepted, rejected]:
+            for key in ["criteria", "findings"]:
+                with self.subTest(f"{made.__name__} {key}"):
+                    verdict = made()
+                    del verdict[key]
+                    found = self.found(verdict)
+                    self.assertTrue(any(p.startswith(f"`{key}` is not a list") for p in found), found)
+
+    def test_an_item_that_is_not_an_object_refuses(self) -> None:
+        for key in ["criteria", "findings"]:
+            for value in ["1", 1, None, []]:
+                with self.subTest(f"{key} {value!r}"):
+                    self.assert_refused(rejected, lambda v: v[key].append(value), "not an object")
+
+    def test_ideas_are_text_and_may_be_left_out(self) -> None:
+        verdict = accepted()
+        del verdict["ideas"]
+        self.assertEqual(self.found(verdict), [])
+        for value in ["an idea", None, [1], [{}]]:
+            with self.subTest(repr(value)):
+                self.assert_refused(accepted, lambda v: v.update(ideas=value), "`ideas`")
+
+    def test_a_key_the_shape_does_not_have_refuses(self) -> None:
+        for made, change in [
+            (accepted, lambda v: v.update(finding=[{"observed": "it fails"}])),
+            (accepted, lambda v: v["criteria"][0].update(problem="it fails")),
+            (rejected, lambda v: v["findings"][0].update(severity="low")),
+        ]:
+            self.assert_refused(made, change, "unknown key")
+
+
+class VerdictGate(Repository):
+    def setUp(self) -> None:
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.scratch = Path(tmp.name)
+        proof(self.scratch)
+        self.file = self.scratch / "verdict.json"
+
+    def command(self, repo: Path | None = None) -> tuple[int, str]:
+        out = io.StringIO()
+        args = ["verdict", "--repo", str(repo or self.repo), "--verdict", str(self.file), "--folder", str(self.scratch)]
+        with redirect_stdout(out):
+            code = gate.main(args)
+        return code, out.getvalue()
+
+    def write(self, verdict: object) -> None:
+        self.file.write_text(json.dumps(verdict), encoding="utf-8")
+
+    def test_a_verdict_of_head_passes_with_no_database(self) -> None:
+        self.write(accepted(self.base))
+        self.assertNotIn("DATABASE_URL", os.environ)
+        self.assertEqual(self.command(), (0, "PASS verdict gate\n"))
+
+    def test_a_verdict_of_an_earlier_head_fails(self) -> None:
+        self.write(accepted(self.base))
+        commit(self.repo, {"web/app.css": "b {}\n"}, "moved on")
+        code, out = self.command()
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL verdict gate\n  problem: `head`", out)
+
+    def test_a_file_that_cannot_be_read_as_json_is_refused(self) -> None:
+        good = json.dumps(accepted(self.base))
+        for name, content in [
+            ("no file", None),
+            ("empty", b""),
+            ("not JSON", b"accept"),
+            ("text around it", f"The verdict:\n{good}".encode()),
+            ("not UTF-8", b"\xff\xfe"),
+            ("a key twice", good.replace("{", '{"verdict": "reject", ', 1).encode()),
+            ("not a number JSON knows", good.replace("{", '{"x": NaN, ', 1).encode()),
+            ("nested too deep to read", b"[" * 100_000),
+        ]:
+            with self.subTest(name):
+                self.file.unlink(missing_ok=True)
+                if content is not None:
+                    self.file.write_bytes(content)
+                code, out = self.command()
+                self.assertEqual(code, 2, out)
+                self.assertTrue(out.startswith("REFUSED verdict gate: "), out)
+
+    def test_a_folder_that_is_no_repository_is_refused(self) -> None:
+        self.write(accepted(self.base))
+        for repo in [self.scratch, self.scratch / "none"]:
+            with self.subTest(repo.name):
+                code, out = self.command(repo)
+                self.assertEqual(code, 2, out)
+
+    def test_each_argument_is_needed(self) -> None:
+        args = ["--repo", str(self.repo), "--verdict", str(self.file), "--folder", str(self.scratch)]
+        for at in (2, 4):
+            with self.subTest(args[at]):
+                err = io.StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
+                    gate.main(["verdict", *args[:at], *args[at + 2 :]])
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn("verdict needs", err.getvalue())
 
 
 if __name__ == "__main__":

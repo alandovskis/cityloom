@@ -5,6 +5,8 @@
     gate.py green --repo <worktree> --base <rev> --red <sha>     the implementer's green head is HEAD
     gate.py docs  --repo <worktree> --base <rev>                 the writer's documentation head is HEAD
     gate.py accept-scope --repo <worktree> --base <rev>          may the product owner accept HEAD
+    gate.py verdict --repo <worktree> --verdict <file> --folder <scratch>
+                                                                 the product owner's verdict of HEAD carries its proof
 
 The red gate passes a red commit when its new tests compile and every one of them fails, and every test that was there
 before still passes. A new test that already passes proves nothing and is refused, as is a red commit with no new test.
@@ -25,6 +27,9 @@ The accept-scope check passes a head the product owner may accept in the user's 
 a feature's folders, none protected or of a risky kind, and the shared lists only gain entries (accept.py has the paths
 and the rules).
 
+The verdict check passes the product owner's verdict (a JSON file) when it has the required shape, its `head` is HEAD,
+and each criterion's screenshot and script are files of the judgment's scratch folder (accept.py has the shape).
+
 The tests gate is the tests flow's (CLM-100), for an issue that asks only for tests of code that already works: there is
 no red commit, so each new test is proved by mutation instead. It passes a head when the branch changes only tests (and
 the version line), keeps every existing test as it was, adds at least one test, every test passes as the green gate
@@ -35,10 +40,11 @@ rebase that changed nothing it rests on; `--brief` leaves the faults out of the 
     gate.py tests  --repo <worktree> --base <rev> --faults <file> [--proved <sha>] [--brief]
     gate.py faults --repo <main checkout> --faults <file> [--browser]   the plan's faults, before it is posted
 
-The red, green and tests gates need DATABASE_URL (the server's tests); the docs gate and accept-scope do not. Exit 0
-passes, 1 fails with the problems listed, 2 refuses to run (a dirty worktree, a red commit not in the history, no
-database, no pinned cargo-mutants, a fault left by a stopped run). Standard library only;
-scripts/include/tests/test_factory_gate.py tests it, and test_factory_accept.py accept-scope.
+The red, green and tests gates need DATABASE_URL (the server's tests); the docs gate, accept-scope and verdict do not.
+Exit 0 passes, 1 fails with the problems listed, 2 refuses to run (a dirty worktree, a red commit not in the history, no
+database, no pinned cargo-mutants, a fault left by a stopped run, a verdict file that cannot be read as JSON).
+Standard library only; scripts/include/tests/test_factory_gate.py tests it, and test_factory_accept.py accept-scope
+and verdict.
 """
 
 from __future__ import annotations
@@ -793,6 +799,19 @@ class Gate:
             raise Refused(f"git cannot read the change: {detail.strip()}")
         return Report("accept-scope", problems=accept.scope_problems(list(modes), read, version_only, modes))
 
+    def verdict(self, verdict_file: Path, folder: Path) -> Report:
+        """Whether the product owner's verdict of HEAD carries its proof, from its scratch folder."""
+        try:
+            head = self.git("rev-parse", "HEAD")
+        except (subprocess.CalledProcessError, OSError) as why:
+            detail = getattr(why, "stderr", None) or str(why)
+            raise Refused(f"git cannot read the worktree's HEAD: {detail.strip()}")
+        try:
+            verdict = accept.read_verdict(Path(verdict_file))
+        except (OSError, ValueError, RecursionError) as why:
+            raise Refused(f"the verdict cannot be read as JSON: {why}")
+        return Report("verdict", problems=accept.verdict_problems(verdict, head, Path(folder)))
+
     # ---- the tests flow -------------------------------------------------------------------------------------------
 
     def note_path(self) -> Path:
@@ -1303,20 +1322,24 @@ def build_error(output: str, limit: int = 12) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("gate", choices=["red", "green", "docs", "accept-scope", "tests", "faults"])
+    parser.add_argument("gate", choices=["red", "green", "docs", "accept-scope", "verdict", "tests", "faults"])
     parser.add_argument("--repo", required=True, help="the issue's worktree (faults: the main checkout)")
-    parser.add_argument("--base", help="where the branch started (origin/main); all but faults")
+    parser.add_argument("--base", help="where the branch started (origin/main); all but faults and verdict")
     parser.add_argument("--red", help="the red commit (green only)")
     parser.add_argument("--faults", help="the plan's faults: its ## Faults JSON, or the plan (tests and faults)")
     parser.add_argument("--proved", help="tests: the head the faults were last run at, kept over a rebase that changed nothing they rest on")
     parser.add_argument("--brief", action="store_true", help="tests: name no fault in the report (for the test-writer)")
     parser.add_argument("--report", help="tests: also write the full report to this file (with --brief, from the same run)")
     parser.add_argument("--browser", action="store_true", help="faults: the plan has browser tests (a lower limit)")
+    parser.add_argument("--verdict", help="verdict: the product owner's verdict, a JSON file")
+    parser.add_argument("--folder", help="verdict: the judgment's scratch folder, which its screenshots and scripts are in")
     args = parser.parse_args(argv)
-    if args.gate != "faults" and not args.base:
+    if args.gate not in ("faults", "verdict") and not args.base:
         parser.error(f"{args.gate} needs --base")
     if args.gate in ("tests", "faults") and not args.faults:
         parser.error(f"{args.gate} needs --faults")
+    if args.gate == "verdict" and not (args.verdict and args.folder):
+        parser.error("verdict needs --verdict and --folder")
     try:
         gate = Gate(Path(args.repo))
         if args.gate == "tests":
@@ -1333,6 +1356,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             report = gate.docs(args.base)
         elif args.gate == "accept-scope":
             report = gate.accept_scope(args.base)
+        elif args.gate == "verdict":
+            report = gate.verdict(Path(args.verdict), Path(args.folder))
         else:
             if not args.red:
                 parser.error("green needs --red")

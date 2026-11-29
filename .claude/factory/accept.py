@@ -1,10 +1,15 @@
-"""What the product owner may accept in the user's place (`gate.py accept-scope`).
+"""The product owner's two checks: what it may accept in the user's place (`gate.py accept-scope`), and whether its
+verdict carries its proof (`gate.py verdict`).
 
 An accepted pull request merges with no action from the user, and merging deploys, so this fails closed: what cannot be
 read or parsed is refused. A change waits for the user when it touches a path outside those a feature is made of, or a
 type of file its folder does not admit (`ALLOWED`), or what the product owner is judged by (`PROTECTED`), or is of a risky kind (`RISKY`), or changes more than
 the editor's version in the Cargo files. The shared lists a feature must add itself to (`LISTS`) may only gain entries.
 So does a change that is not to an ordinary file's content: a link, a submodule or a mode.
+
+A verdict passes only in the shape the product owner returns, naming the judged head, and with the screenshot and the
+script of each criterion it reports as files in the judgment's own scratch folder. That says nothing of whether the
+judgment is sound. It fails closed too: what the shape does not have is refused.
 
 Standard library only; scripts/include/tests/test_factory_accept.py tests it.
 """
@@ -266,3 +271,122 @@ def scope_problems(
             shown = path if path.isprintable() else repr(path)
             problems.append(f"{shown}: {why}")
     return problems
+
+
+# The product owner's verdict: what it says, the four criteria it judges by, and the keys of its three objects. A key
+# that is not here is refused, so nothing it says (a finding under a misspelt key) is passed over.
+VERDICTS = ("accept", "reject", "cannot-judge")
+CRITERIA = (1, 2, 3, 4)
+_VERDICT_KEYS = ("verdict", "head", "reason", "criteria", "findings", "ideas")
+_CRITERION_KEYS = ("id", "did", "saw", "screenshot", "script")
+_FINDING_KEYS = ("criterion", "observed", "steps")
+_PROOF_KEYS = ("screenshot", "script")
+
+
+def _blank(value: object) -> bool:
+    return not isinstance(value, str) or not value.strip()
+
+
+def _unknown_keys(where: str, found: dict, known: Tuple[str, ...]) -> List[str]:
+    return [f"{where}: unknown key {key!r}" for key in found if key not in known]
+
+
+def _blank_keys(where: str, found: dict, keys: Tuple[str, ...]) -> List[str]:
+    return [f"{where}: `{key}` is missing, blank or not text" for key in keys if _blank(found.get(key))]
+
+
+def _criterion(value: object) -> Optional[int]:
+    """`value` when it is a criterion's number: an integer, which in JSON neither true nor 1.0 is."""
+    return value if type(value) is int and value in CRITERIA else None
+
+
+def _objects(verdict: dict, key: str, required: bool) -> Tuple[List[Tuple[str, dict]], List[str]]:
+    """The objects of the list `verdict[key]`, each with the name a problem calls it by, and why the rest is refused."""
+    if key not in verdict and not required:
+        return [], []
+    items = verdict.get(key)
+    if not isinstance(items, list):
+        return [], [f"`{key}` is not a list"]
+    named = [(f"{key}[{at}]", item) for at, item in enumerate(items)]
+    problems = [f"{where} is not an object" for where, item in named if not isinstance(item, dict)]
+    return [(where, item) for where, item in named if isinstance(item, dict)], problems
+
+
+def _proof_problem(name: str, folder: Path) -> Optional[str]:
+    """Why `name` is not a file with content in `folder`. Where it is counts once every link is followed, so neither
+    `..` nor a link brings in a file from elsewhere, such as an evidence capture."""
+    try:
+        if Path(name).is_absolute():
+            return "is an absolute path"
+        inside = folder.resolve()
+        found = (inside / name).resolve()
+        if inside not in found.parents and found != inside:
+            return "is outside the folder"
+        if not found.is_file() or found.stat().st_size == 0:
+            return "is not a file with content"
+    except (OSError, ValueError, RuntimeError) as why:  # a name too long or with a NUL, a link to itself
+        return f"cannot be read ({type(why).__name__})"
+    return None
+
+
+def _entry_problems(where: str, entry: dict, folder: Path) -> List[str]:
+    problems = _unknown_keys(where, entry, _CRITERION_KEYS)
+    if _criterion(entry.get("id")) is None:
+        problems.append(f"{where}: `id` is not one of the criteria {CRITERIA}")
+    problems += _blank_keys(where, entry, ("did", "saw") + _PROOF_KEYS)
+    for key in _PROOF_KEYS:
+        name = entry.get(key)
+        why = None if _blank(name) else _proof_problem(name, folder)
+        if why:
+            problems.append(f"{where}: `{key}` {why}: {name!r}")
+    return problems
+
+
+def verdict_problems(verdict: object, head: str, folder: Path) -> List[str]:
+    """Why the product owner's verdict of `head` does not carry its proof, from the scratch folder `folder`. `verdict`
+    is whatever its JSON held: a wrong type is a problem, never an error."""
+    if not isinstance(verdict, dict):
+        return ["the verdict is not an object"]
+    problems = _unknown_keys("the verdict", verdict, _VERDICT_KEYS)
+    kind = verdict.get("verdict")
+    if kind not in VERDICTS:
+        problems.append(f"`verdict` is {kind!r}, not one of {', '.join(VERDICTS)}")
+    if verdict.get("head") != head:
+        problems.append(f"`head` is {verdict.get('head')!r}, not the full sha of the worktree's HEAD, {head}")
+    if kind == "cannot-judge":
+        if _blank(verdict.get("reason")):
+            problems.append("a cannot-judge needs its `reason`")
+    elif "reason" in verdict:
+        problems.append("only a cannot-judge gives a `reason`")
+    ideas = verdict.get("ideas", [])
+    if not (isinstance(ideas, list) and all(isinstance(idea, str) for idea in ideas)):
+        problems.append("`ideas` is not a list of text")
+
+    # A verdict that judged states both lists; one that could not may leave them out, but what it shows needs its proof.
+    judged = kind in ("accept", "reject")
+    entries, wrong_entries = _objects(verdict, "criteria", judged)
+    findings, wrong_findings = _objects(verdict, "findings", judged)
+    problems += wrong_entries + wrong_findings
+    for where, entry in entries:
+        problems += _entry_problems(where, entry, folder)
+    ids = [_criterion(entry.get("id")) for _, entry in entries]
+    problems += [f"criterion {n} has more than one entry" for n in CRITERIA if ids.count(n) > 1]
+    for where, finding in findings:
+        problems += _unknown_keys(where, finding, _FINDING_KEYS)
+        problems += _blank_keys(where, finding, ("observed", "steps"))
+        number = _criterion(finding.get("criterion"))
+        if number is None or number not in ids:
+            problems.append(f"{where}: `criterion` names no criterion that has an entry")
+    if kind == "accept":
+        problems += [f"an accept needs an entry for criterion {n}" for n in CRITERIA if n not in ids]
+        if verdict.get("findings"):
+            problems.append("an accept may have no finding")
+    if kind == "reject" and verdict.get("findings") == []:
+        problems.append("a reject needs a finding")
+    return problems
+
+
+def read_verdict(path: Path) -> object:
+    """The verdict file's JSON, read as strictly as the shared lists are; OSError, ValueError or RecursionError when it
+    cannot be."""
+    return _parse(path.read_text(encoding="utf-8"))
