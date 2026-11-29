@@ -550,6 +550,9 @@ class Pipelines(unittest.TestCase):
             "SCCACHE_CACHE_SIZE=10G",
             "CARGO_INCREMENTAL=0",
             "CARGO_PROFILE_DEV_DEBUG=line-tables-only",
+            # A socket in the container's own /tmp: over TCP, containers on the host's network would share one server,
+            # which compiles in its own container's files.
+            "SCCACHE_SERVER_UDS=/tmp/sccache.sock",
         ):
             self.assertIn(setting, image)
 

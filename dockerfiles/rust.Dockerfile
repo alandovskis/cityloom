@@ -46,8 +46,10 @@ ENV CARGO_HOME=/cargo CARGO_TARGET_DIR=/target
 # Fewer repeat compiles and smaller target volumes: rustc runs through sccache, whose cache in /sccache one volume
 # shares between all checkouts. sccache cannot cache incremental builds, which also take much of a target volume, so
 # they are off. Debug info keeps files and line numbers, for backtraces, and no variables. CI turns sccache off
-# (RUSTC_WRAPPER in presubmit.yml and postsubmit.yml) and sets the other two itself.
-ENV RUSTC_WRAPPER=sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=10G \
+# (RUSTC_WRAPPER in presubmit.yml and postsubmit.yml) and sets incremental builds and debug info itself. Each
+# container's sccache server listens on a socket in its own /tmp: over TCP, containers on the host's network
+# (`--network host`) would share one server, which compiles in its own container's files.
+ENV RUSTC_WRAPPER=sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=10G SCCACHE_SERVER_UDS=/tmp/sccache.sock \
     CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only
 RUN mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR" "$SCCACHE_DIR" /src/target /src/node_modules /src/.tools \
     && chmod 1777 "$CARGO_HOME" "$CARGO_TARGET_DIR" "$SCCACHE_DIR" /src/target /src/node_modules /src/.tools
