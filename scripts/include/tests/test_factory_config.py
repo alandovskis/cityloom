@@ -25,6 +25,23 @@ def b64url_decode(part: str) -> bytes:
     return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
 
 
+def problems_after(change) -> list:
+    """The problems of the repository's configuration once `change` has edited its config.json; [] when it is valid."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / ".claude" / "factory").mkdir(parents=True)
+        (root / ".github").mkdir()
+        shutil.copy(ROOT / ".github" / "issue-flow.json", root / ".github" / "issue-flow.json")
+        own = json.loads((ROOT / ".claude" / "factory" / "config.json").read_text(encoding="utf-8"))
+        change(own)
+        (root / ".claude" / "factory" / "config.json").write_text(json.dumps(own), encoding="utf-8")
+        try:
+            factory.load_config(root)
+        except factory.ConfigError as error:
+            return error.problems
+    return []
+
+
 class Config(unittest.TestCase):
     def test_the_repositorys_configuration_is_valid(self):
         config = factory.load_config(ROOT)
@@ -34,6 +51,37 @@ class Config(unittest.TestCase):
         self.assertTrue(config["run"].strip() and config["evidence"].strip())
         # Todo empty, the queue takes from these states, in this order; the intake is never one of them.
         self.assertEqual(config["linear"]["fallback"], ["Triage", "Backlog"])
+        # The product owner's proposals wait here for a person; its acceptance of a PR has this many rounds.
+        self.assertEqual(config["linear"]["proposed"], "Proposed")
+        self.assertEqual(config["rounds"]["accept"], 3)
+
+    def test_the_product_owners_keys_are_asked_for(self):
+        for section, key in (("linear", "proposed"), ("rounds", "accept")):
+            with self.subTest(f"{section}.{key}"):
+                self.assertEqual(problems_after(lambda own: own[section].pop(key, None)), [f"{section}.{key} is missing"])
+
+    def test_the_product_owners_keys_hold_a_state_and_a_count(self):
+        self.assertEqual(
+            problems_after(lambda own: own["linear"].update(proposed=" ")),
+            ["linear.proposed must be a text that is not blank"],
+        )
+        self.assertEqual(
+            problems_after(lambda own: own["rounds"].update(accept=0)),
+            ["rounds.accept must be a whole number above 0"],
+        )
+
+    def test_the_proposed_state_is_one_no_factory_loop_reads(self):
+        # A proposal waits for a person: in a state a loop reads, the line would take it by itself.
+        linear = factory.load_config(ROOT)["linear"]
+        read = {"linear.intake": linear["intake"]}
+        read.update({f"linear.fallback[{i}]": state for i, state in enumerate(linear["fallback"])})
+        read.update({f"linear.states.{name}": state for name, state in linear["states"].items()})
+        for key, state in read.items():
+            with self.subTest(key):
+                self.assertEqual(
+                    problems_after(lambda own: own["linear"].update(proposed=state)),
+                    ["linear.proposed must be a state no factory loop reads"],
+                )
 
     def test_every_label_the_factory_applies_is_one_github_knows(self):
         # Linear's S- labels mirror .github/labels.yml: the factory's words must be the same in both trackers.
