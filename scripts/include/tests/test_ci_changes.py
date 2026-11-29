@@ -536,6 +536,34 @@ class Pipelines(unittest.TestCase):
                 found[job].append(line)
         return {k: "\n".join(v) for k, v in found.items()}
 
+    def test_ci_turns_the_images_sccache_off(self):
+        # The Rust image wraps rustc in sccache for local builds; CI keeps its own cache (rust-cache).
+        for name in ("presubmit.yml", "postsubmit.yml"):
+            top = self.text(name).split("\njobs:", 1)[0]
+            self.assertIn('\n  RUSTC_WRAPPER: ""\n', top, name)
+
+    def test_the_rust_image_builds_through_sccache_with_small_debug_info(self):
+        image = (ROOT / "dockerfiles" / "rust.Dockerfile").read_text(encoding="utf-8")
+        for setting in (
+            "RUSTC_WRAPPER=sccache",
+            "SCCACHE_DIR=/sccache",
+            "SCCACHE_CACHE_SIZE=10G",
+            "CARGO_INCREMENTAL=0",
+            "CARGO_PROFILE_DEV_DEBUG=line-tables-only",
+        ):
+            self.assertIn(setting, image)
+
+    def test_every_documented_rust_build_mounts_the_compile_cache(self):
+        readme = (ROOT / "dockerfiles" / "README.md").read_text(encoding="utf-8")
+        runs = [
+            line
+            for line in readme.splitlines()
+            if line.startswith("docker run") and re.search(r" cityloom-(rust|e2e) ", line)
+        ]
+        self.assertTrue(runs)
+        for line in runs:
+            self.assertIn("-v cityloom-sccache:/sccache", line)
+
     def test_ci_yml_is_gone(self):
         self.assertFalse((self.WORKFLOWS / "ci.yml").exists())
 

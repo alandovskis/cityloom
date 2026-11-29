@@ -4,12 +4,12 @@ Four toolchain images, so that CityLoom can be built and tested without installi
 holds tools only. The checkout is mounted at `/src` and the usual commands run inside the container. `deploy/Dockerfile`
 is something else: it is the runtime image that `just deploy` uploads.
 
-| Image           | Dockerfile        | What it holds                                                                                                                                                                                      | For                                                        |
-| --------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `cityloom-rust` | `rust.Dockerfile` | Rust stable, the `wasm32-unknown-unknown` target, rustfmt, clippy, `wasm-bindgen-cli` (the version pinned in `crates/cityloom_editor/Cargo.toml`), `just`, procps (`kill`, for two tests); no Node | `scripts/build.sh`, `just test`, `cargo fmt`               |
-| `cityloom-js`   | `js.Dockerfile`   | Node LTS                                                                                                                                                                                           | `npm ci` at the root (MapLibre), `scripts/precompress.mjs` |
-| `cityloom-docs` | `docs.Dockerfile` | Node LTS, Python 3                                                                                                                                                                                 | the documentation site in `website/`                       |
-| `cityloom-e2e`  | `e2e.Dockerfile`  | everything in `cityloom-rust`, plus Node LTS with npm, and Chromium at the build that the locked Playwright expects                                                                                | `just build`, `just e2e` and its tiers                     |
+| Image           | Dockerfile        | What it holds                                                                                                                                                                                                 | For                                                        |
+| --------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `cityloom-rust` | `rust.Dockerfile` | Rust stable, the `wasm32-unknown-unknown` target, rustfmt, clippy, `wasm-bindgen-cli` (the version pinned in `crates/cityloom_editor/Cargo.toml`), `just`, `sccache`, procps (`kill`, for two tests); no Node | `scripts/build.sh`, `just test`, `cargo fmt`               |
+| `cityloom-js`   | `js.Dockerfile`   | Node LTS                                                                                                                                                                                                      | `npm ci` at the root (MapLibre), `scripts/precompress.mjs` |
+| `cityloom-docs` | `docs.Dockerfile` | Node LTS, Python 3                                                                                                                                                                                            | the documentation site in `website/`                       |
+| `cityloom-e2e`  | `e2e.Dockerfile`  | everything in `cityloom-rust`, plus Node LTS with npm, and Chromium at the build that the locked Playwright expects                                                                                           | `just build`, `just e2e` and its tiers                     |
 
 Rust is pinned: `RUST_VERSION` in `rust.Dockerfile` (1.100.0, the newest stable when it was set). CI's jobs, the
 deploy and Sonar all build with it, so raise the pin when a new stable comes out. To try another release without editing the file, run
@@ -67,6 +67,18 @@ this from the worktree's root, with `v` set as above:
 docker volume ls -q --filter "name=^$v-" | xargs docker volume rm
 ```
 
+The other shared volume is `cityloom-sccache`, the compile cache. In these images rustc runs through
+[sccache](https://github.com/mozilla/sccache), so a crate compiled once is reused by other checkouts and by new target
+volumes. Mount it in any other command that compiles Rust too: without it the build works, but its cache is lost with the
+container. The cache is capped at 10 GB, only approximately while containers run at once. sccache does not cache what
+needs linking, such as binaries and tests. `sccache --show-stats` counts one container's compiles, so run it in the same
+container, after the build.
+
+To keep target volumes small and let sccache work, incremental builds are off, and debug info keeps only files and line
+numbers. Backtraces name lines, but a debugger shows no variables. To get them back, add
+`-e CARGO_PROFILE_DEV_DEBUG=full` to the command. A target volume made before these settings keeps its old files until it
+is removed.
+
 `--user` makes the files the container writes into the checkout belong to you. You need it on Linux. On macOS it does
 no harm.
 
@@ -79,7 +91,7 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/src -v "$v-node-modules":/
 ```
 
 ```bash
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/src -v "$v-node-modules":/src/node_modules -v "$v-tools":/src/.tools -v "$v-target":/target -v cityloom-cargo:/cargo cityloom-rust ./scripts/build.sh
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/src -v "$v-node-modules":/src/node_modules -v "$v-tools":/src/.tools -v "$v-target":/target -v cityloom-cargo:/cargo -v cityloom-sccache:/sccache cityloom-rust ./scripts/build.sh
 ```
 
 ```bash
@@ -110,7 +122,7 @@ from the root's `node_modules`. `just e2e*` also writes into the checkout's `tar
 tests would otherwise reach in place of their fixtures. CI has none, so the tests see what they see in CI:
 
 ```bash
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/src -v "$v-node-modules":/src/node_modules -v "$v-e2e-node-modules":/src/tests/e2e/node_modules -v "$v-tools":/src/.tools -v "$v-target":/target -v "$v-checkout-target":/src/target --mount type=tmpfs,dst=/src/web/data -v cityloom-cargo:/cargo cityloom-e2e sh -c 'cd tests/e2e && npm ci && cd ../.. && just e2e-ui'
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/src -v "$v-node-modules":/src/node_modules -v "$v-e2e-node-modules":/src/tests/e2e/node_modules -v "$v-tools":/src/.tools -v "$v-target":/target -v "$v-checkout-target":/src/target --mount type=tmpfs,dst=/src/web/data -v cityloom-cargo:/cargo -v cityloom-sccache:/sccache cityloom-e2e sh -c 'cd tests/e2e && npm ci && cd ../.. && just e2e-ui'
 ```
 
 The integration tier, and `just test` for the server's tests, need a Postgres. Start one on the host with `just db`. It

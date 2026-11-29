@@ -27,10 +27,12 @@ RUN apt-get update \
 RUN rustup target add wasm32-unknown-unknown \
     && rustup component add rustfmt clippy
 # wasm-bindgen-cli must match the wasm-bindgen crate exactly, so its version is the editor's pin, as the
-# justfile's `setup` reads it. Both tools go in /usr/local/bin, outside CARGO_HOME (below).
+# justfile's `setup` reads it. sccache (below) keeps only its local disk cache, so it is built without the cloud
+# backends. All three tools go in /usr/local/bin, outside CARGO_HOME (below).
 COPY --from=pin /wasm-bindgen-version /tmp/wasm-bindgen-version
 RUN cargo install wasm-bindgen-cli --version "$(cat /tmp/wasm-bindgen-version)" --locked --root /usr/local \
     && cargo install just --locked --root /usr/local \
+    && cargo install sccache --locked --no-default-features --root /usr/local \
     && rm -rf /tmp/wasm-bindgen-version /usr/local/.crates.toml /usr/local/.crates2.json \
         "$CARGO_HOME/registry" "$CARGO_HOME/git" "$CARGO_HOME"/.package-cache* "$CARGO_HOME"/.global-cache
 # Cargo's downloads (the registry, the git dependencies) and the locks that guard them, in one directory, so that
@@ -41,6 +43,12 @@ RUN cargo install wasm-bindgen-cli --version "$(cat /tmp/wasm-bindgen-version)" 
 # mounts volumes over them all; a volume takes its owner from the image's directory, so these are writable by any
 # user (`--user`).
 ENV CARGO_HOME=/cargo CARGO_TARGET_DIR=/target
-RUN mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR" /src/target /src/node_modules /src/.tools \
-    && chmod 1777 "$CARGO_HOME" "$CARGO_TARGET_DIR" /src/target /src/node_modules /src/.tools
+# Fewer repeat compiles and smaller target volumes: rustc runs through sccache, whose cache in /sccache one volume
+# shares between all checkouts. sccache cannot cache incremental builds, which also take much of a target volume, so
+# they are off. Debug info keeps files and line numbers, for backtraces, and no variables. CI turns sccache off
+# (RUSTC_WRAPPER in presubmit.yml and postsubmit.yml) and sets the other two itself.
+ENV RUSTC_WRAPPER=sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=10G \
+    CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only
+RUN mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR" "$SCCACHE_DIR" /src/target /src/node_modules /src/.tools \
+    && chmod 1777 "$CARGO_HOME" "$CARGO_TARGET_DIR" "$SCCACHE_DIR" /src/target /src/node_modules /src/.tools
 WORKDIR /src
