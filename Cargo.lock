@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "cityloom_editor"
-version = "0.116.19"
+version = "0.116.20"
 dependencies = [
  "any_spawner",
  "cityloom_model",
