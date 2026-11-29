@@ -14,7 +14,7 @@ Rust compiled to WebAssembly for the web MVP (user's choice), drawn with Leptos 
 
 Residents and citizens of a city. Their job is to compose and explore whole-city scenarios: how the city could be laid out or governed differently, and what that would do.
 
-The planned work in Linear (Cityloom 2.0 to 4.0) is described around an advocate who proposes a change to a town council: choosing a few plain claims (CLM-121), presenting them during two or three minutes of public comment (CLM-123), and making the case for bus priority or bike share (CLM-133, CLM-141, CLM-161). Councillors and the town engineer are who the advocate has to convince or satisfy (CLM-114, CLM-106). Undecided: whether the advocate is the resident described above, a second kind of user, or the main one from here on.
+The planned work in Linear (Cityloom 2.0 to 4.0) is described around an advocate who proposes a change to a town council: choosing a few plain claims (CLM-121), presenting them during two or three minutes of public comment (CLM-123), and making the case for bus priority or bike share (CLM-141, CLM-144, CLM-161). Councillors and the town engineer are who the advocate has to convince or satisfy (CLM-114, CLM-106). Undecided: whether the advocate is the resident described above, a second kind of user, or the main one from here on.
 
 ## Product Purpose
 
@@ -42,8 +42,8 @@ Planned, for presentation mode, not built: a council meeting, with the project o
 - Map: the place's streets and junctions, search by name, six network checks (cycling links, pedestrian streets, crossings, lane steps, transit lanes, walking), rules for drawn areas, one change (a street template or Make pedestrian) tried on several selected streets, and a guided goal (through traffic, a school route or buses).
 - Street editor: pieces and zones, speed limits, curbside uses, transit stops, trees and planting, traffic calming, templates, and local standards profiles that only this page's checks read.
 - Junction editor: arms, corners, crossings and controls, including roundabouts and signals with phases, time-of-day plans and responsive policies (pedestrian calls, vehicle and bicycle detection, transit priority, emergency pre-emption).
-- Outcomes shown: the checks a place passes or fails, the network checks, and what a change does to the width given to each use. A design review report downloads from the map as a PDF. These are checks against rules, not predictions: nothing simulates traffic.
-- Scenarios: a street or a junction has up to eight named scenarios beside its baseline, and two designs of one place can be compared side by side. Each project keeps its own edits and area rules. There is no named city-wide scenario and no comparison of two projects.
+- Outcomes shown: the checks a place passes or fails, the network checks, what a change does to the width given to each use, and the people a street moves per hour, today against the design, from placeholder rates. On a signal with pedestrian calls, actuation, bicycle detection, transit priority or pre-emption, a deterministic model runs the plan over seeded arrivals spread over one hour, at placeholder or edited rates, and reports served and delayed counts, waits and delay moved to other approaches. It compares signal strategies and does not predict real-world delay or safety. A design review report downloads from the map as a PDF. There is no moving-traffic or area-wide simulation (Simulation Mode is planned, CLM-20).
+- Scenarios: a street or a junction has up to eight named scenarios beside its baseline, and two designs of one place can be compared side by side. The map and the report read only the baseline. Each project keeps its own edits and area rules. There is no named city-wide scenario and no comparison of two projects.
 - Saving and sharing: work is kept in browser storage. A person can keep milestones of a project, and export and import a project's design as a file. Sign-in is optional (the server supports OpenStreetMap, Google, Microsoft and Apple, each offered only when configured), and a signed-in person can store work on the server and sync it across devices. A signed-in person can make a read-only share link that lasts 90 days; opening it needs no account, and neither does editing a copy.
 - English and Canadian French on the app's pages, except the Credits page (OpenStreetMap data and the map library's own text also stay as they are). Metres or feet, a choice of region (it sets the side of the road traffic drives on), and light or dark theme.
 
@@ -61,12 +61,13 @@ All of these are in Linear's Backlog (as of 2026-11-29), and several still wait 
 - Cityloom 4.0: destinations from OpenStreetMap, population from Statistics Canada and bike share stations from GBFS feeds (CLM-150), cycling stress ratings (CLM-155), low-stress reach (CLM-158), bike share location suggestions (CLM-161) and cycling claims (CLM-165).
 - Simulation Mode: a rough simulation of a design, growing from one junction to the whole area, that says it does not model real traffic (CLM-20).
 - Decided limits on claims: transit and cycling claims state only what the design, the method and the data support, with no estimate of minutes saved and no claim about riders (CLM-133, CLM-144, CLM-165).
+- Decided limit on headline claims: a claim will say "meets MTQ", or that it meets another standard, only when every figure it rests on is Verified; otherwise it will state the measurement alone (CLM-119).
 
 ### Undecided
 
 - Licensing: the repository has no licence file for its own code.
 - Data: where a new area's data comes from and how long it is kept (CLM-130), which transit feeds and on what terms (CLM-134), and the cycling data sources and their licences (CLM-151).
-- Which areas are supported beyond Quebec (CLM-129 leaves them out "for now").
+- Which areas elsewhere in Canada are supported after Quebec (CLM-106; CLM-129 leaves areas outside Quebec out "for now").
 - The whole-city scenario model: which levers and outcomes make a city-wide scenario, and how such scenarios are compared.
 - Whether sign-in, server storage and share links are turned on at the live site; the repository allows for either.
 
@@ -79,8 +80,8 @@ Visual direction (a standing preference, chosen by the product owner, 2026-10-03
 ## Evidence on Hand
 
 - The app in this repository, with the pipeline that deploys it, and its automated unit and browser tests, which include automated accessibility checks.
-- Real street data from OpenStreetMap for the Montréal area. The rules, rates and thresholds it is checked against are placeholders or unverified, so a check's result is not evidence about a real street's compliance or performance.
-- No evidence about users: no user research, usage data, testimonials, outcome measurements or user benchmarks were found in the repository's documentation or in a search of Linear.
+- Real street data from OpenStreetMap for the Montréal area, produced by `just prepare montreal` and not kept in the repository. The rules, rates and thresholds it is checked against are placeholders or unverified, so a check's result is not evidence about a real street's compliance or performance. The same holds for the people-per-hour and signal-model figures.
+- No evidence about users: no user research, usage data, testimonials, outcome measurements or user benchmarks were found in the repository's documentation or in a search of Linear. That search covered issue titles and the descriptions read, not comments.
 
 Do not fabricate data, outcomes, users, testimonials, or benchmarks.
 
