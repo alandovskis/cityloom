@@ -45,6 +45,8 @@ All must hold. If one does not, stop: post nothing, move nothing, dispatch nothi
 - A comment on the issue begins with `**Factory · deferred**`: the PR is the person's, on this head and every later one. Judge nothing, run nothing, post nothing. Move to review and report.
 - A `judging` record is unresolved, on this head or any other: never dispatch again. **Deferred** (step 9), with the reason `a judgment was started and never recorded`, naming its head.
 
+**A person already has the say.** Next, read the PR's reviews (`gh api --paginate repos/<github.repo>/pulls/<pr>/reviews`), as `factory-merge` section 3 reads them. When any reviewer's latest review is `CHANGES_REQUESTED`, or a **person's approval**, by that section's rule, names `HEAD`: judge nothing, run no review, post no record, move to review, and report which. The merge loop then merges on the person's approval, which is their own decision to merge, or leaves the PR to the person who asked for changes. This accepts nothing and removes no record: an earlier `rejected` record still bars an acceptance, and if the PR goes back to `linear.states.working` unapproved, README **Where an issue is**, step 3, still sends an unbuilt rejection to the build first. If the reviews cannot be read, judge nothing and hand back.
+
 ## 2. Eligible
 
 All must hold, each read now:
