@@ -54,7 +54,7 @@ All must hold, each read now:
 1. No comment that begins with an `accepted`, `rejected`, `judging void`, `plan` or green record's header fails to count (**Reading them**).
 2. The issue's `From:` is `linear.intake`, read by `factory-triage`, **Reading `From:`** and **Whose records count**.
 3. The flow is `code`: the second non-blank line of the same triage record is exactly `Flow: code`. A record without that line is not eligible, though other stations read it as `code`.
-4. `get_issue`: its labels include `C-enhancement · amélioration` and do not include `Bug`.
+4. `get_issue`: its labels include `C-enhancement · amélioration`, and include neither any other label whose name starts with `C-` (the categories of `.github/labels.yml`, such as `C-bug · bogue`, `C-drawn-wrong · mal dessiné` or `C-unsafe-check · vérification erronée`) nor `Bug`.
 5. The change may be accepted:
 
    ```sh
