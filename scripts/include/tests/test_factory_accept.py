@@ -204,7 +204,7 @@ class Scope(unittest.TestCase):
                     self.assertEqual(problems(edited(f"{folder}a.{kind}")), [])
 
     def test_each_area_refuses_any_other_type(self) -> None:
-        configuration = ["a.toml", "a.yaml", "a.yml", "a.cjs", "a.mjs", "a.mts", "a.cts", "Makefile", ".env", ".a.md"]
+        configuration = ["a.toml", "a.yaml", "a.yml", "a.cjs", "a.mjs", "a.mts", "a.cts", "Makefile"]
         for folder, others in [
             (f"{SRC}/street/", ["a.js", "a.ts", "a.json", "a.sh", "a.RS"]),
             ("crates/cityloom_ui/tests/", ["a.js", "a.ts", "a.py"]),
@@ -219,6 +219,36 @@ class Scope(unittest.TestCase):
                 path = folder + name
                 with self.subTest(path):
                     self.assertEqual(problems(edited(path)), [f"{path}: not a type of file a feature has in that folder"])
+
+    def test_a_path_with_a_dot_segment_refuses(self) -> None:
+        reason = "a file or folder whose name starts with a dot"
+        for path in [
+            "web/.well-known/x.txt",
+            "web/.well-known/apple/x.txt",
+            "docs/.x/a.md",
+            "docs/a/.x/b/c.md",
+            f"{SRC}/.hidden/a.rs",
+            "crates/.hidden/src/a.rs",
+            "tests/e2e/tests/.x/a.spec.ts",
+            "website/i18n/.x/a.json",
+            "docs/.a.md",
+            "web/.env",
+        ]:
+            with self.subTest(path):
+                self.assertEqual(problems(edited(path)), [f"{path}: {reason}"])
+
+    def test_a_dot_inside_a_name_is_not_a_dot_segment(self) -> None:
+        for path in ["web/v1.2/a.txt", "docs/a.b/c.d.md"]:
+            with self.subTest(path):
+                self.assertEqual(problems(edited(path)), [])
+
+    def test_a_protected_dot_path_keeps_its_own_refusal(self) -> None:
+        self.assert_refused_by_its_own_rule([
+            "web/.claude/settings.json",
+            ".github/labels.yml",
+            "docs/.prettierrc.json",
+            "crates/cityloom_ui/src/.cargo/config.toml",
+        ])
 
     def test_a_name_that_is_only_a_type_has_no_extension(self) -> None:
         for path in ["docs/md", f"{SRC}/street/rs", "tests/e2e/tests/ts", "web/js"]:
