@@ -306,31 +306,40 @@ def select(
     )
 
 
+# Where each version file says the editor's version: the first group is what is before it, the second the version.
+TOML_VERSION = re.compile(r'(?m)^(version = ")([^"\n]*)(?=")')
+LOCK_VERSION = re.compile(r'(name = "cityloom_editor"\nversion = ")([^"]*)')
+
+
 def normalize_toml(text: str) -> str:
-    return re.sub(r'(?m)^version = ".*"$', 'version = "-"', text, count=1)
+    return TOML_VERSION.sub(r"\1-", text, count=1)
 
 
 def normalize_lock(text: str) -> str:
-    return re.sub(r'(name = "cityloom_editor"\nversion = ")[^"]*', r"\1-", text)
+    return LOCK_VERSION.sub(r"\1-", text)
 
 
 REVISION = re.compile(r"[0-9a-fA-F]{7,64}|HEAD")
 
 
-def git(*args: str) -> str:
-    return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+def git(*args: str, repo: Path | None = None) -> str:
+    return subprocess.run(["git", *args], cwd=repo or ROOT, check=True, capture_output=True, text=True).stdout
 
 
-def changed_files(base: str, head: str) -> list[str] | None:
-    """The files that differ, a bare version bump left out; None when the base is not known."""
+def changed_files(base: str, head: str, repo: Path | None = None) -> list[str] | None:
+    """The files that differ in `repo` (this one by default), a bare version bump left out; None when the base is not
+    known."""
     if not base or set(base) == {"0"}:
         return None
     if not (REVISION.fullmatch(base) and REVISION.fullmatch(head)):
         return None  # only a commit id or HEAD goes to git
     try:
-        files = [f for f in git("diff", "--name-only", "--no-renames", base, head, "--").splitlines() if f]
+        diff = git("diff", "--name-only", "--no-renames", base, head, "--", repo=repo)
+        files = [f for f in diff.splitlines() if f]
         for name, norm in ((EDITOR_TOML, normalize_toml), ("Cargo.lock", normalize_lock)):
-            if name in files and norm(git("show", f"{base}:{name}")) == norm(git("show", f"{head}:{name}")):
+            if name in files and norm(git("show", f"{base}:{name}", repo=repo)) == norm(
+                git("show", f"{head}:{name}", repo=repo)
+            ):
                 files.remove(name)
         return files
     except subprocess.CalledProcessError:
