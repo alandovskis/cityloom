@@ -381,6 +381,8 @@ class ChangedPaths(Repository):
         made = tree_commit(self.repo, [("100644", self.blob(), b"scripts/\xff.py")])
         with self.assertRaisesRegex(gate.Refused, "not UTF-8"):
             self.changed(made)
+        with self.assertRaisesRegex(gate.Refused, "not UTF-8"):
+            gate.Gate(self.repo)._modes(self.base, made)
 
     def test_a_submodule_set_to_be_ignored_is_listed(self) -> None:
         ignored = '[submodule "s"]\n\tpath = web/s\n\turl = ./s\n\tignore = all\n'
@@ -392,6 +394,7 @@ class ChangedPaths(Repository):
         git(self.repo, "config", "diff.relative", "true")
         made = commit(self.repo, {"scripts/a.py": "changed\n"}, "a script")
         self.assertEqual(self.changed(made, self.repo / "web"), ["scripts/a.py"])
+        self.assertEqual(list(gate.Gate(self.repo / "web")._modes(self.base, made)), ["scripts/a.py"])
 
 
 class AcceptScopeGate(Repository):
@@ -518,6 +521,43 @@ class AcceptScopeGate(Repository):
         self.base = self.commit_all()
         commit(self.repo, {"web/app.css": "b {}\n", "web/new.css": "c {}\n"}, "a feature")
         self.assertEqual(self.command()[0], 0)
+
+    def test_a_file_taken_away_passes(self) -> None:
+        for mode in [0o644, 0o755]:
+            with self.subTest(oct(mode)):
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                (self.repo / "web/gone.css").write_text("c {}\n", encoding="utf-8")
+                (self.repo / "web/gone.css").chmod(mode)
+                before = self.commit_all()
+                (self.repo / "web/gone.css").unlink()
+                self.commit_all()
+                self.assertEqual(self.command(before)[0], 0)
+
+    def test_each_pair_of_modes(self) -> None:
+        absent, file, executable, link, submodule = "000000", "100644", "100755", "120000", "160000"
+        for before, after, passes in [
+            (absent, file, True),
+            (file, file, True),
+            (executable, executable, True),
+            (file, absent, True),
+            (absent, "100664", False),
+            (link, file, False),
+            (submodule, file, False),
+            (submodule, absent, False),
+            (submodule, submodule, False),
+            (link, link, False),
+        ]:
+            # A protected path and a shared list too: the mode is said first, and once.
+            for path in ["web/a.css", "justfile", "tests/e2e/tiers.json"]:
+                if passes and path != "web/a.css":
+                    continue
+                with self.subTest(f"{before} {after} {path}"):
+                    found = accept.scope_problems(
+                        [path], lambda _: ("a", "b"), gate.version_only, {path: (before, after)}
+                    )
+                    self.assertEqual(len(found), 0 if passes else 1, found)
+                    if not passes:
+                        self.assertRegex(found[0], "mode|symbolic link or a submodule")
 
     def test_the_version_files_are_the_other_gates(self) -> None:
         self.assertEqual(accept.VERSION_FILES, gate.VERSION_FILES)
