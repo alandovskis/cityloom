@@ -20,8 +20,9 @@ if [ "$mode" = pull-request ]; then
   case "$HEAD_REF" in
     integration/*) ;;
     *)
-      # GitHub may end the description's lines with CR LF: [[:space:]] takes the CR.
-      levels=$(printf '%s\n' "$PR_BODY" | sed -n 's/^Release: \([a-z]*\)[[:space:]]*$/\1/p' |
+      # GitHub may end the description's lines with CR LF: [[:space:]] takes the CR. In the C locale it takes ASCII's
+      # spaces alone, whatever the machine's locale, as the factory's batch.py does.
+      levels=$(printf '%s\n' "$PR_BODY" | LC_ALL=C sed -n 's/^Release: \([a-z]*\)[[:space:]]*$/\1/p' |
         { grep -Ex 'patch|minor|major|none' || :; } | sort -u)
       case "$levels" in
         "") ;;

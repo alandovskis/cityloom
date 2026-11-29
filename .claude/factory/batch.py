@@ -6,14 +6,17 @@
     batch.py level     --repo <repo> --base <rev> --head <sha> --body-file <file>   the pull request's release level
     batch.py bump      --repo <worktree> --base <rev> --level <level> [--level <level> ...]   the version written
 
-A conflict is real unless it is the editor's version line alone, in the version files (gate.VERSION_FILES). `conflicts`
-changes nothing. `merge` merges the head into the checked-out branch with a merge commit, keeping the branch's version
-where the two sides conflict on it; on a real conflict it changes nothing. What it commits is `git merge-tree`'s tree
-with only that line settled, so no hook and no resolution git remembers (rerere) adds to it. `level` is the level the
-pull request's `Release:` line names, read as scripts/check-version.sh reads it, else the one its own version bump
-since its merge base shows; it fails when two lines disagree and when product code is at `none`. `bump` raises the
-version at `<base>`, whatever the checked-out one, by the highest of the levels (never major) and writes the editor's
-version line alone: `cargo update -q -p cityloom_editor` is the caller's.
+A conflict is real unless it is the editor's version line alone, in the version files (gate.VERSION_FILES): the one in
+Cargo.toml's [package] table, and the cityloom_editor entry's in Cargo.lock. Every conflict `git merge-tree` reports
+counts, one it only has a message for too; a kind of message the script does not know is refused. `conflicts` changes
+nothing. `merge` takes the head's full commit id alone (a name may have moved since the approval) and merges it into the
+checked-out branch with a merge commit, keeping the branch's version where the two sides conflict on it; on a real
+conflict it changes nothing. What it commits is `git merge-tree`'s tree with only that line settled, so no hook and no
+resolution git remembers (rerere) adds to it. `level` is the level the pull request's `Release:` line names, read as
+scripts/check-version.sh reads it, else the one its own version bump since its merge base shows; it fails when two lines
+disagree and when product code is at `none`. `bump` raises the version at `<base>`, whatever the checked-out one, by the
+highest of the levels (never major) and writes the editor's version line alone: `cargo update -q -p cityloom_editor` is
+the caller's.
 
 Exit 0 yes or done; 1 the answer is no (a real conflict, a level that fails, a major bump), printed; 2 refused (an
 unknown revision, a dirty worktree, git failing), printed as `REFUSED <why>`. Standard library and git only;
@@ -42,7 +45,11 @@ LEVELS = ("none", "patch", "minor", "major")  # lowest first
 # scripts/check-version.sh's line. Its [[:space:]] is spelled out: Python's \s also takes Unicode's other spaces.
 RELEASE_LINE = re.compile(rf"Release: ({'|'.join(LEVELS)})[ \t\r\f\v]*")
 VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)", re.ASCII)
-VERSION_PATTERNS = dict(zip(VERSION_FILES, (ci_changes.TOML_VERSION, ci_changes.LOCK_VERSION)))
+# Where each version file says the editor's version, and nowhere else: the first group is what is before it, the second
+# the version. In Cargo.toml it is the [package] table's: no other table's header is crossed to reach a `version`.
+TOML_VERSION = re.compile(r'(?m)^(\[package\][ \t]*(?:#.*)?\r?\n(?:(?![ \t]*\[).*\n)*?version = ")([^"\n]*)(?=")')
+LOCK_VERSION = re.compile(r'(?m)^(name = "cityloom_editor"\nversion = ")([^"\n]*)(?=")')
+VERSION_PATTERNS = dict(zip(VERSION_FILES, (TOML_VERSION, LOCK_VERSION)))
 PLACEHOLDER = "-"  # stands for the editor's version on every side of a normalized merge
 
 
@@ -90,31 +97,64 @@ def _clean(repo: Path) -> None:
 # ---- the trial merge ------------------------------------------------------------------------------------------------
 
 
-def _merge_tree(repo: Path, ours: str, theirs: str) -> tuple[str, dict[str, dict[int, tuple[str, str]]]]:
-    """`git merge-tree`'s merge of two commits: its tree, and each conflicting path's stages (1 the base, 2 ours,
-    3 theirs) as mode and blob."""
+def _editors_version(pattern: re.Pattern[str], text: str) -> re.Match[str] | None:
+    """The one place a version file says the editor's version; None when there is none, or more than one."""
+    found = list(pattern.finditer(text))
+    return found[0] if len(found) == 1 else None
+
+
+def _with_version(found: re.Match[str], version: str) -> str:
+    """The text a version was found in, with this one in its place."""
+    return found.string[: found.start(2)] + version + found.string[found.end(2) :]
+
+
+def _messages(fields: list[str]) -> list[tuple[str, list[str]]]:
+    """The message records of `git merge-tree -z` as each one's kind and paths. A record is the number of its paths, the
+    paths, the kind and the text; an empty field ends them."""
+    records: list[tuple[str, list[str]]] = []
+    i = 0
+    while i < len(fields) and fields[i]:
+        count = int(fields[i]) if fields[i].isdigit() else -1
+        end = i + count + 3
+        if count < 0 or end > len(fields):
+            raise Refused("git merge-tree's messages cannot be read")
+        records.append((fields[end - 2], fields[i + 1 : end - 2]))
+        i = end
+    return records
+
+
+def _merge_tree(
+    repo: Path, ours: str, theirs: str
+) -> tuple[str, dict[str, dict[int, tuple[str, str]]], list[tuple[str, list[str]]]]:
+    """`git merge-tree`'s merge of two commits: its tree and, when it has conflicts, each unmerged path's stages (1 the
+    base, 2 ours, 3 theirs) as mode and blob, and its message records. A conflict may have a record and no stage."""
     args = ("merge-tree", "--write-tree", "-z", ours, theirs)
     done = _run(repo, *args)
     if done.returncode not in (0, 1):  # 1 is a merge with conflicts
         raise _failed(args, done)
     tree, *fields = done.stdout.decode("utf-8", "surrogateescape").split("\0")
     stages: dict[str, dict[int, tuple[str, str]]] = {}
-    if done.returncode == 1:
-        for entry in fields:
-            if not entry:  # the messages follow
-                break
-            info, path = entry.split("\t", 1)
-            mode, blob, stage = info.split(" ")
-            stages.setdefault(path, {})[int(stage)] = (mode, blob)
-        if not stages:
-            raise Refused("git merge-tree reports a conflict and names no file")
-    return tree, stages
+    if done.returncode == 0:
+        return tree, stages, []
+    if "" not in fields:
+        raise Refused("git merge-tree's conflicts cannot be read")
+    end = fields.index("")  # the unmerged paths end here, and the messages follow
+    for entry in fields[:end]:
+        info, path = entry.split("\t", 1)
+        mode, blob, stage = info.split(" ")
+        stages.setdefault(path, {})[int(stage)] = (mode, blob)
+    records = _messages(fields[end + 1 :])
+    # git writes some kinds `CONFLICT (…)` and some `CONFLICT(…)`.
+    named = [paths for kind, paths in records if kind.startswith("CONFLICT")]
+    if not named or not all(named):
+        raise Refused("git merge-tree reports a conflict and does not say which files it is about")
+    return tree, stages, records
 
 
 def _resolve_version(repo: Path, path: str, stages: dict[int, tuple[str, str]]) -> bytes | None:
     """A conflicting file merged with the editor's version set aside, then given ours back. None when that is not
-    enough: the file is no version file, a side does not have it as a file with that version, or something else
-    conflicts."""
+    enough: the file is no version file, a side does not have it as a file with that version in one place, or something
+    else conflicts."""
     pattern = VERSION_PATTERNS.get(path)
     if pattern is None or sorted(stages) != [1, 2, 3] or not all(m.startswith("100") for m, _ in stages.values()):
         return None
@@ -123,36 +163,49 @@ def _resolve_version(repo: Path, path: str, stages: dict[int, tuple[str, str]]) 
         sides: dict[int, str] = {}
         for stage, (_, blob) in stages.items():
             text = _git(repo, "cat-file", "blob", blob).decode("utf-8", "surrogateescape")
-            found = pattern.search(text)
+            found = _editors_version(pattern, text)
             if found is None:
                 return None
             versions[stage] = found.group(2)
             side = Path(folder) / str(stage)
-            side.write_bytes(pattern.sub(rf"\g<1>{PLACEHOLDER}", text, count=1).encode("utf-8", "surrogateescape"))
+            side.write_bytes(_with_version(found, PLACEHOLDER).encode("utf-8", "surrogateescape"))
             sides[stage] = str(side)
-        args = ("merge-file", "-p", sides[2], sides[1], sides[3])
+        files = (sides[2], sides[1], sides[3])
+        args = ("merge-file", "-p", "--diff-algorithm=histogram", *files)  # compared as git's own merge does
         done = _run(repo, *args)
+        if done.returncode == 129:  # a git before 2.44 does not know the option
+            args = ("merge-file", "-p", *files)
+            done = _run(repo, *args)
     if 0 < done.returncode <= 127:  # the number of conflicts
         return None
     if done.returncode != 0:
         raise _failed(args, done)
-    merged = done.stdout.decode("utf-8", "surrogateescape")
-    restored = pattern.sub(lambda found: found.group(1) + versions[2], merged, count=1)
-    return restored.encode("utf-8", "surrogateescape")
+    found = _editors_version(pattern, done.stdout.decode("utf-8", "surrogateescape"))
+    if found is None or found.group(2) != PLACEHOLDER:
+        return None
+    return _with_version(found, versions[2]).encode("utf-8", "surrogateescape")
 
 
 def _trial(repo: Path, ours: str, theirs: str) -> tuple[str, dict[str, bytes], list[str]]:
-    """The merge of two commits: git's tree, the version files settled beside it, and the paths in real conflict."""
-    tree, stages = _merge_tree(repo, ours, theirs)
+    """The merge of two commits: git's tree, the version files settled beside it, and the paths in real conflict.
+    A conflict record is real unless it is about the contents of settled version files alone."""
+    tree, stages, records = _merge_tree(repo, ours, theirs)
     settled: dict[str, bytes] = {}
-    real: list[str] = []
-    for path, sides in sorted(stages.items()):
+    real: set[str] = set()
+    for path, sides in stages.items():
         text = _resolve_version(repo, path, sides)
         if text is None:
-            real.append(path)
+            real.add(path)
         else:
             settled[path] = text
-    return tree, settled, real
+    for kind, paths in records:
+        if kind == "Auto-merging":
+            continue
+        if not kind.startswith("CONFLICT"):
+            raise Refused(f"git merge-tree has a kind of message the script does not know: {kind}")
+        if kind != "CONFLICT (contents)" or not all(path in settled for path in paths):
+            real.update(paths)
+    return tree, settled, sorted(real)
 
 
 def conflicts(repo: Path, ours: str, theirs: str) -> list[str]:
@@ -175,10 +228,15 @@ def _with_files(repo: Path, tree: str, files: dict[str, bytes]) -> str:
 
 
 def merge(repo: Path, head: str, message: str) -> list[str]:
-    """Merges `head` into the checked-out branch with a merge commit whose second parent is `head`. Returns the paths in
-    real conflict, having changed nothing; none once merged (a head the branch already has adds no commit)."""
+    """Merges `head`, a full commit id, into the checked-out branch with a merge commit whose second parent is `head`.
+    Returns the paths in real conflict, having changed nothing; none once merged (a head the branch already has adds no
+    commit)."""
     _clean(repo)
     ours, theirs = _commit(repo, "HEAD"), _commit(repo, head)
+    # Only the commit's own full id reads back as itself: a name (a branch, FETCH_HEAD) may point at commits pushed
+    # since the approval, a short id is not what was approved, and a tag object's id is not a commit's.
+    if theirs != head.lower():
+        raise Refused(f"the head to merge must be the approved full commit id, not {head}")
     ancestry = ("merge-base", "--is-ancestor", theirs, ours)
     done = _run(repo, *ancestry)
     if done.returncode == 0:
@@ -208,12 +266,17 @@ def _parts(version: str) -> tuple[int, int, int]:
     return major, minor, patch
 
 
+def _package_version(text: str, where: str) -> re.Match[str]:
+    """The editor's version line in its Cargo.toml; refused when the [package] table has none."""
+    found = _editors_version(TOML_VERSION, text)
+    if found is None:
+        raise Refused(f"{where} has no single version in its [package] table")
+    return found
+
+
 def _version_at(repo: Path, commit: str) -> str:
     toml = _git(repo, "show", f"{commit}:{ci_changes.EDITOR_TOML}").decode("utf-8")
-    found = ci_changes.TOML_VERSION.search(toml)
-    if found is None:
-        raise Refused(f"{ci_changes.EDITOR_TOML} at {commit[:12]} has no version")
-    return found.group(2)
+    return _package_version(toml, f"{ci_changes.EDITOR_TOML} at {commit[:12]}").group(2)
 
 
 def _stated_level(body: str) -> str | None:
@@ -279,10 +342,8 @@ def bump(repo: Path, base: str, levels: list[str]) -> str:
     version = next_version(_version_at(repo, _commit(repo, base)), levels)
     path = Path(repo) / ci_changes.EDITOR_TOML
     text = path.read_bytes().decode("utf-8")
-    written, count = ci_changes.TOML_VERSION.subn(lambda found: found.group(1) + version, text, count=1)
-    if count == 0:
-        raise Refused(f"{ci_changes.EDITOR_TOML} has no version")
-    path.write_bytes(written.encode("utf-8"))
+    found = _package_version(text, ci_changes.EDITOR_TOML)
+    path.write_bytes(_with_version(found, version).encode("utf-8"))
     return version
 
 

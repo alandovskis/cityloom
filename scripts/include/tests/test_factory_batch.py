@@ -172,6 +172,170 @@ class Conflicts(Repository):
         self.assertTrue(out.startswith("REFUSED "), out)
 
 
+def page(number: int) -> str:
+    """A file long and distinct enough that git follows it through a rename."""
+    return f"line of file {number}\n" * 20
+
+
+class ConflictsWithoutStages(Repository):
+    """Conflicts that git reports only in its messages, beside a version conflict that does have stages."""
+
+    def sides(
+        self, base: dict[str, str | None], theirs: dict[str, str | None], ours: dict[str, str | None]
+    ) -> tuple[str, str]:
+        """`main` and a pull request from a common commit, each also raising the version."""
+        start = self.commit(base, "common")
+        head = self.branch("pr", {**versions("0.116.15"), **theirs}, start=start)
+        return self.commit({**versions("0.117.0"), **ours}, "main moved"), head
+
+    def assert_real(self, ours: str, head: str, paths: list[str]) -> None:
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git("merge", "--no-commit", head)
+        self.git("merge", "--abort")
+        before = self.state()
+        self.assertEqual(batch.conflicts(self.repo, ours, head), paths)
+        self.assertEqual(self.cli("conflicts", "--ours", ours, "--theirs", head), (1, "\n".join(paths)))
+        self.assertEqual(batch.merge(self.repo, head, "m"), paths)
+        self.assertEqual(self.cli("merge", "--head", head, "--message", "m"), (1, "\n".join(paths)))
+        self.assertEqual(self.state(), before)
+        self.assertEqual(before, (ours, ""))
+
+    def test_a_directory_split_in_two_is_a_real_conflict(self) -> None:
+        ours, head = self.sides(
+            {"d/a": page(1), "d/b": page(2)},
+            {"d/new": "new\n"},
+            {"d/a": None, "d/b": None, "x/a": page(1), "y/b": page(2)},
+        )
+        self.assert_real(ours, head, ["d"])
+
+    def test_two_files_renamed_with_their_folders_onto_one_path_are_a_real_conflict(self) -> None:
+        ours, head = self.sides(
+            {"d/a": page(1), "e/b": page(2)},
+            {"d/new": "from d\n", "e/new": "from e\n"},
+            {"d/a": None, "e/b": None, "z/a": page(1), "z/b": page(2)},
+        )
+        self.assert_real(ours, head, ["d/new", "e/new", "z/new"])
+
+    def test_a_kind_of_message_the_script_does_not_know_is_refused(self) -> None:
+        """Set so, git moves a new file along with its renamed folder, and says so in a kind that is no conflict's."""
+        ours, head = self.sides({"d/a": page(1)}, {"d/new": "new\n"}, {"d/a": None, "z/a": page(1)})
+        self.git("config", "merge.directoryRenames", "true")
+        before = self.state()
+        status, out = self.cli("merge", "--head", head, "--message", "m")
+        self.assertEqual(status, 2)
+        self.assertRegex(out, "^REFUSED .*Path updated due to directory rename")
+        with self.assertRaises(gate.Refused):
+            batch.conflicts(self.repo, ours, head)
+        self.assertEqual(self.state(), before)
+
+
+    def test_output_that_does_not_say_what_conflicts_is_refused(self) -> None:
+        """No git here writes these; should one, nothing is merged, though the version conflict beside it could be
+        settled. The unmerged paths are git's own, and the messages are made up."""
+        head = self.branch("pr", versions("0.116.15"))
+        ours = self.commit(versions("0.117.0"), "main moved")
+        run = batch._run
+        output = run(self.repo, "merge-tree", "--write-tree", "-z", ours, head).stdout
+        unmerged = output[: output.index(b"\0\0") + 2]
+        settled = b"1\0Cargo.lock\0CONFLICT (contents)\0text\0"
+        for what, made_up in (
+            ("no message", unmerged),
+            ("only a note", unmerged + b"1\0Cargo.lock\0Auto-merging\0text\0"),
+            ("a conflict of no path", unmerged + settled + b"0\0CONFLICT (new)\0text\0"),
+            ("contents of no path", unmerged + settled + b"0\0CONFLICT (contents)\0text\0"),
+            ("a record cut short", unmerged + settled + b"3\0a\0CONFLICT (new)\0"),
+            ("no count", unmerged + settled + b"a\0CONFLICT (new)\0text\0"),
+            ("no end of the unmerged paths", unmerged[:-1]),
+            ("no unmerged path and no message", unmerged[: unmerged.index(b"\0") + 1] + b"\0"),
+        ):
+            with self.subTest(what=what):
+                self.git("reset", "-q", "--hard", ours)  # a case wrongly merged does not hide the next one
+                done = subprocess.CompletedProcess([], 1, made_up, b"")
+
+                def fake(repo: Path, *args: str, **kwargs: object) -> subprocess.CompletedProcess:
+                    return done if args[0] == "merge-tree" else run(repo, *args, **kwargs)
+
+                with mock.patch.object(batch, "_run", fake):
+                    with self.assertRaises(gate.Refused):
+                        batch.merge(self.repo, head, "m")
+                self.assertEqual(self.state(), (ours, ""))
+
+
+class EditorsVersionLine(Repository):
+    """Only the version line of the [package] table is the editor's; another table's is never touched."""
+
+    TABLE = '\n[dependencies.foo]\nversion = "1.0"\n'
+
+    def assert_real(self, theirs: str, ours: str) -> None:
+        start = self.commit({TOML: toml(extra=self.TABLE)}, "common")
+        head = self.branch("pr", {TOML: theirs}, start=start)
+        tip = self.commit({TOML: ours}, "main moved")
+        self.assertEqual(batch.conflicts(self.repo, tip, head), [TOML])
+        self.assertEqual(batch.merge(self.repo, head, "m"), [TOML])
+        self.assertEqual(self.state(), (tip, ""))
+        self.assertEqual(self.read(TOML), ours)
+
+    def test_a_side_without_the_packages_version_is_a_real_conflict(self) -> None:
+        theirs = toml(extra=self.TABLE).replace(f'version = "{BASE_VERSION}"', "version.workspace = true")
+        self.assert_real(theirs, toml("0.117.0", extra=self.TABLE))
+
+    def test_a_second_package_table_is_a_real_conflict(self) -> None:
+        second = '\n[package]\nversion = "0.0.1"\n'
+        self.assert_real(toml("0.116.15", extra=self.TABLE + second), toml("0.117.0", extra=self.TABLE))
+
+    def test_a_second_editor_entry_in_the_lock_is_a_real_conflict(self) -> None:
+        second = '\n[[package]]\nname = "cityloom_editor"\nversion = "0.0.1"\n'
+        head = self.branch("pr", {LOCK: lock("0.116.15") + second})
+        tip = self.commit({LOCK: lock("0.117.0")}, "main moved")
+        self.assertEqual(batch.conflicts(self.repo, tip, head), [LOCK])
+
+    def test_a_git_without_the_diff_option_still_settles_the_version(self) -> None:
+        """merge-file knows --diff-algorithm from git 2.44; an older one answers 129."""
+        head = self.branch("pr", versions("0.116.15"))
+        tip = self.commit(versions("0.117.0"), "main moved")
+        run = batch._run
+
+        def older(repo: Path, *args: str, **kwargs: object) -> subprocess.CompletedProcess:
+            if "--diff-algorithm=histogram" in args:
+                return subprocess.CompletedProcess(args, 129, b"", b"error: unknown option")
+            return run(repo, *args, **kwargs)
+
+        with mock.patch.object(batch, "_run", older):
+            self.assertEqual(batch.conflicts(self.repo, tip, head), [])
+
+    def test_a_table_above_the_package_keeps_its_version(self) -> None:
+        def above(version: str) -> str:
+            return '[workspace.metadata.tool]\nversion = "9.9.9"\n\n' + toml(version)
+
+        start = self.commit({TOML: above(BASE_VERSION)}, "common")
+        head = self.branch("pr", {TOML: above("0.116.15")}, start=start)
+        tip = self.commit({TOML: above("0.117.0")}, "main moved")
+        self.assertEqual(batch.merge(self.repo, head, "m"), [])
+        self.assertEqual(self.read(TOML), above("0.117.0"))
+        self.assertEqual(batch.bump(self.repo, tip, ["patch"]), "0.117.1")
+        self.assertEqual(self.read(TOML), above("0.117.1"))
+
+    def test_bump_refuses_a_file_whose_package_has_no_version(self) -> None:
+        text = '[package]\nname = "cityloom_editor"\nversion.workspace = true\n' + self.TABLE
+        self.commit({TOML: text}, "no version of its own")
+        for base in ("HEAD", self.base):
+            with self.subTest(base=base):
+                with self.assertRaises(gate.Refused):
+                    batch.bump(self.repo, base, ["patch"])
+                self.assertEqual(self.read(TOML), text)
+
+    def test_lines_that_only_gits_own_diff_calls_a_conflict_are_one(self) -> None:
+        """git's merge compares with the histogram algorithm; Myers, merge-file's own, merges these cleanly."""
+
+        def text(version: str, letters: str) -> str:
+            return toml(version) + "\n[package.metadata.letters]\n" + "".join(f"{letter}\n" for letter in letters)
+
+        start = self.commit({TOML: text(BASE_VERSION, "abaa")}, "common")
+        head = self.branch("pr", {TOML: text("0.116.15", "aa")}, start=start)
+        tip = self.commit({TOML: text("0.117.0", "aab")}, "main moved")
+        self.assertEqual(batch.conflicts(self.repo, tip, head), [TOML])
+
+
 class Merge(Repository):
     def test_merge_keeps_our_version_and_theirs_otherwise(self) -> None:
         head = self.branch("pr", {**versions("0.116.15", serde="1.0.2"), CODE: "// theirs\n"})
@@ -225,6 +389,27 @@ class Merge(Repository):
         self.git("reset", "-q", "--hard", ours)
         self.assertEqual(batch.merge(self.repo, head, "m"), [CODE])
         self.assertEqual(self.state(), (ours, ""))
+
+    def test_only_a_full_commit_id_is_merged(self) -> None:
+        """A name may point at commits pushed since the approval."""
+        first = self.branch("pr", {CODE: "// theirs\n"})
+        self.git("checkout", "-q", "pr")
+        head = self.commit({CODE: "// pushed since\n"}, "more")
+        self.git("checkout", "-q", "main")
+        (self.repo / ".git" / "FETCH_HEAD").write_text(f"{head}\t\tbranch 'pr' of .\n", encoding="utf-8")
+        self.git("tag", "-a", "-m", "a tag", "tagged", head)
+        self.assertNotEqual(first, head)
+        before = self.state()
+        for name in ("pr", "FETCH_HEAD", "pr~1", "HEAD~0", head[:12], self.git("rev-parse", "tagged")):
+            with self.subTest(name=name):
+                status, out = self.cli("merge", "--head", name, "--message", "m")
+                self.assertEqual(status, 2)
+                self.assertRegex(out, "^REFUSED .*full commit id")
+                with self.assertRaises(gate.Refused):
+                    batch.merge(self.repo, name, "m")
+                self.assertEqual(self.state(), before)
+        self.assertEqual(batch.merge(self.repo, head.upper(), "m"), [])
+        self.assertEqual(self.git("rev-parse", "HEAD^2"), head)
 
     def test_a_dirty_worktree_is_refused(self) -> None:
         head = self.branch("pr", {CODE: "// theirs\n"})
@@ -286,6 +471,7 @@ class Level(Repository):
             "Release: minor\f\v",
             "Release: minor\x1f",  # a space to Python's \s, not to [[:space:]]
             "Release: minor\u00a0.",
+            "Release: minor\u2003",
             "Release:\tminor",
             "Release: minor # why",
             "\ufeffRelease: minor",
@@ -294,7 +480,8 @@ class Level(Repository):
         ):
             with self.subTest(body=body):
                 # At the base's version the script passes only a description whose line it reads.
-                environment = {**os.environ, "HEAD_REF": "alex/topic", "PR_BODY": body}
+                # A UTF-8 locale, where [[:space:]] would take Unicode's spaces.
+                environment = {**os.environ, "LC_ALL": "C.UTF-8", "HEAD_REF": "alex/topic", "PR_BODY": body}
                 done = subprocess.run([str(script), "--pull-request", "main"], env=environment, capture_output=True)
                 self.assertEqual(self.level(head, body), "minor" if done.returncode == 0 else "patch")
 

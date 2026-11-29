@@ -73,6 +73,12 @@ class CheckVersion(unittest.TestCase):
     def test_no_release_line_is_as_before(self) -> None:
         self.assert_statuses(1, 0, "--pull-request", HEAD_REF="alex/topic", PR_BODY="Releases: patch")
 
+    def test_only_ascii_space_may_follow_the_level_in_any_locale(self) -> None:
+        # In a UTF-8 locale [[:space:]] would take the em space: the factory's batch script does not.
+        self.assert_statuses(
+            1, 0, "--pull-request", HEAD_REF="alex/topic", PR_BODY="Release: patch\u2003", LC_ALL="C.UTF-8"
+        )
+
     def test_two_different_release_lines_fail(self) -> None:
         # Both heads: at the base's version alone, falling back to the "higher" rule would fail too.
         self.assert_statuses(1, 1, "--pull-request", HEAD_REF="alex/topic", PR_BODY="Release: patch\r\nRelease: minor")

@@ -306,17 +306,12 @@ def select(
     )
 
 
-# Where each version file says the editor's version: the first group is what is before it, the second the version.
-TOML_VERSION = re.compile(r'(?m)^(version = ")([^"\n]*)(?=")')
-LOCK_VERSION = re.compile(r'(name = "cityloom_editor"\nversion = ")([^"]*)')
-
-
 def normalize_toml(text: str) -> str:
-    return TOML_VERSION.sub(r"\1-", text, count=1)
+    return re.sub(r'(?m)^version = ".*"$', 'version = "-"', text, count=1)
 
 
 def normalize_lock(text: str) -> str:
-    return LOCK_VERSION.sub(r"\1-", text)
+    return re.sub(r'(name = "cityloom_editor"\nversion = ")[^"]*', r"\1-", text)
 
 
 REVISION = re.compile(r"[0-9a-fA-F]{7,64}|HEAD")
