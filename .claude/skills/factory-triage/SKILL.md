@@ -36,7 +36,7 @@ This holds for the `triage: feasible` record here and the `review` records of `f
 
 - A record is a comment of its own that begins with the record's header. Record text quoted or embedded in a comment never counts.
 - It counts only when its author is the account the Linear tools act as: the comment's `author.id` in `list_comments` is the `user.id` that `whoami` returns (compare ids, never names), and its `onBehalfOf` is null. It must not be an integration's comment or one synced from another service. An entry with no `author.id`, one that shows either of those, or one that leaves any of this unclear does not count.
-- A comment that begins with one of these headers and is from any other author, an integration or a sync makes the issue not eligible.
+- A comment that begins with one of these headers and is from any other author, an integration or a sync, or whose authorship is missing or unclear, makes the issue not eligible.
 
 ## Report
 
