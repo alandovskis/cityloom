@@ -1,6 +1,6 @@
 [package]
 name = "cityloom_editor"
-version = "0.116.21"
+version = "0.116.22"
 edition = "2024"
 
 [dependencies]
