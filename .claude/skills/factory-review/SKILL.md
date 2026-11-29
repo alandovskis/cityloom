@@ -13,15 +13,25 @@ Reviews one green CityLoom branch with the `reviewer` agent, which reads the dif
 2. The head must be the one the latest green record names (`git -C <wt> rev-parse HEAD`); otherwise the branch is not green yet: go back to `factory-build` step 4 (docs flow: step D2; tests flow: step T2).
 3. Dispatch the `reviewer` agent with `<wt>`, `BASE=$(git -C <wt> merge-base HEAD origin/main)`, the head, the flow, the issue's key, title, description and comments, and the plan; in the tests flow, also the tests record's full report (which faults each test caught). Do not pass anything the implementer, the test-writer or the writer said, and do not review the change yourself.
 4. Record and act:
-   - `pass`: post `**Factory · review <k>: pass** \`<head>\``, then on its own second line `Changes stored data: <true|false>`, the reply's `changesStoredData` as given (never your own judgment, an earlier round's value or a line of `testNotes`), then the `testNotes` if there are any. The issue goes on to `factory-evidence`.
-   - `findings`: post `**Factory · review <k>: findings** \`<head>\`` with the findings as a list (file and line, defect, why, fix) and the `testNotes`. Then run `factory-build` from step 3 (docs flow: step D1; tests flow: step T1) with the findings as the round's input: the implementer (or the writer, or the test-writer) fixes them, the gate runs again and pushes, and this skill runs again on the new head.
-   - A reply that is not the JSON, or has no `changesStoredData` that is `true` or `false`: it is a bad reply, whatever its verdict. Dispatch once more; a second bad reply is handed back.
+   - `pass`: post `**Factory · review <k>: pass** \`<head>\``, then the stored-data line (below), then the `testNotes` if there are any. The issue goes on to `factory-evidence`.
+   - `findings`: post `**Factory · review <k>: findings** \`<head>\``, then the stored-data line (below), then the findings as a list (file and line, defect, why, fix) and the `testNotes`. Then run `factory-build` from step 3 (docs flow: step D1; tests flow: step T1) with the findings as the round's input: the implementer (or the writer, or the test-writer) fixes them, the gate runs again and pushes, and this skill runs again on the new head.
+   - A reply that is not the JSON, or does not give `changesStoredData` exactly once, as a JSON boolean (`true` or `false`, not a string): it is a bad reply, whatever its verdict. Dispatch once more; a second bad reply is handed back.
+
+**The stored-data line**, in both records: on its own second line, `Changes stored data: <true|false>`, nothing else on the line. The value is the reply's `changesStoredData` as given, never your own judgment, an earlier round's value or a line of `testNotes`. `<head>` in the record's first line is the full sha.
 
 **Hand-back**: `labels.needsReview`, `**Factory · handed back** (review)` with the last round's findings. A person decides whether the findings stand.
 
-`Changes stored data:` decides, with other facts, whether the product owner agent may accept the pull request in place of the user, which needs `false`. A pass record without the line, or with an unclear one, counts as not eligible: never add or change it afterwards.
-
 `testNotes` never go to the implementer, who may not change a test: they are for the person who approves the PR, and the evidence station copies them into the PR's Unknowns. In the tests flow the tests are the change: a weak test is a finding, sent to the test-writer, not a `testNotes` line.
+
+## Reading `Changes stored data:`
+
+The line decides, with other facts, whether the product owner agent may accept the pull request in place of the user. Whatever reads it follows these rules, and anything missing or unclear is not eligible:
+
+- Only records that count by `factory-triage`, **Whose records count**, are read, from every page of `list_comments`.
+- Of the `review` records whose first line names the full head, only the newest of any verdict (by `createdAt`) counts. The issue is eligible by it only if it is a `pass` and its second non-blank line is exactly `Changes stored data: false`.
+- If the second non-blank line of any `review` record of that head is `Changes stored data: true`, the issue is not eligible.
+- The same text anywhere else is ignored: another line, `testNotes`, a finding, a quote, another comment, the description. Never search further.
+- Never fall back to an older record or to another head's, never add or edit the line afterwards, and never run the review again to get a different value.
 
 ## Report
 

@@ -30,7 +30,7 @@ When either is reached, say which, with the count, and return none. Otherwise th
 
 The issues are not judged yet: the caller sends each to `factory-triage` next, side by side, with the state it was in.
 
-No factory agent or skill moves an issue to `linear.intake`: that state is where the user puts their picks, and an issue the line took from there may count on that.
+No factory agent or skill moves an issue to `linear.intake`, or creates one there, for any reason. That state is where the user puts their picks, and an issue the line took from there may count on that.
 
 ## Report
 
