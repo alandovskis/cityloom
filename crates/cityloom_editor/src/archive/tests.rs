@@ -281,6 +281,133 @@ fn the_errors_say_what_is_wrong_in_both_languages() {
     assert!(said(Locale::En, ArchiveError::TooLarge).contains("10 MB"));
 }
 
+// ---- what the panel says when this device's work or storage refuses an import ----
+
+const LOCAL_EDITS_DAMAGED: [(Locale, &str); 2] = [
+    (Locale::En, "The street and junction edits on this device cannot be read, so nothing was imported, to protect them. Nothing on this device was changed."),
+    (
+        Locale::FrCa,
+        "Les modifications des rues et des intersections de cet appareil sont illisibles; rien n’a donc été importé, afin de les protéger. Rien n’a été modifié sur cet appareil.",
+    ),
+];
+
+/// A fresh device whose `key` holds `bad`, an `ArchiveVm` over it in `locale`, and the import of an archive of
+/// `design`. Checks that the panel shows `expected` as a refusal, asks nothing, said it once, and wrote nothing.
+fn refused_by_local_work(key: &str, bad: &str, locale: Locale, expected: &str) {
+    let a = device();
+    design(&a.ports.storage);
+    let text = archive_of(&a);
+    let b = device();
+    b.storage.remember(key, bad);
+    let before = snapshot(&b.storage);
+    let vm = ArchiveVm::new(b.ports.clone(), crate::i18n_for(locale));
+    b.announcer.take();
+    vm.import_text(&text);
+    assert_eq!(vm.result_text().as_deref(), Some(expected), "{locale:?}");
+    assert!(vm.result_is_error(), "{locale:?}: a refusal is shown as an error");
+    assert!(!vm.confirming(), "{locale:?}: nothing is asked");
+    assert_eq!(b.announcer.take(), vec![expected.to_string()], "{locale:?}: the refusal is announced once");
+    assert_eq!(snapshot(&b.storage), before, "{locale:?}: nothing on this device was changed");
+}
+
+#[test]
+fn the_panel_says_this_device_s_edits_cannot_be_read_in_both_languages() {
+    for (locale, expected) in LOCAL_EDITS_DAMAGED {
+        refused_by_local_work(EDITS_KEY, "{ not json", locale, expected);
+    }
+}
+
+#[test]
+fn the_panel_says_this_device_s_edits_are_from_a_newer_cityloom_in_both_languages() {
+    for (locale, expected) in [
+        (
+            Locale::En,
+            "The street and junction edits on this device were saved by a newer CityLoom, so this one does not change them. Nothing was imported and nothing on this device was changed.",
+        ),
+        (
+            Locale::FrCa,
+            "Les modifications des rues et des intersections de cet appareil ont été enregistrées par une version de CityLoom plus récente, et celle-ci ne les modifie donc pas. Rien n’a été importé et rien n’a été modifié sur cet appareil.",
+        ),
+    ] {
+        refused_by_local_work(EDITS_KEY, r#"{"version":99,"streets":{}}"#, locale, expected);
+    }
+}
+
+#[test]
+fn the_panel_says_this_device_s_area_rules_cannot_be_read_in_both_languages() {
+    for (locale, expected) in [
+        (Locale::En, "The area rules on this device cannot be read, so nothing was imported, to protect them. Nothing on this device was changed."),
+        (
+            Locale::FrCa,
+            "Les règles de zone de cet appareil sont illisibles; rien n’a donc été importé, afin de les protéger. Rien n’a été modifié sur cet appareil.",
+        ),
+    ] {
+        refused_by_local_work(RESTRICTIONS_KEY, "garbage", locale, expected);
+    }
+}
+
+#[test]
+fn the_panel_says_this_device_s_area_rules_are_from_a_newer_cityloom_in_both_languages() {
+    for (locale, expected) in [
+        (
+            Locale::En,
+            "The area rules on this device were saved by a newer CityLoom, so this one does not change them. Nothing was imported and nothing on this device was changed.",
+        ),
+        (
+            Locale::FrCa,
+            "Les règles de zone de cet appareil ont été enregistrées par une version de CityLoom plus récente, et celle-ci ne les modifie donc pas. Rien n’a été importé et rien n’a été modifié sur cet appareil.",
+        ),
+    ] {
+        refused_by_local_work(RESTRICTIONS_KEY, r#"{"version":2,"restrictions":{}}"#, locale, expected);
+    }
+}
+
+#[test]
+fn the_panel_says_the_browser_would_not_keep_the_import_in_both_languages() {
+    let a = device();
+    design(&a.ports.storage);
+    let text = archive_of(&a);
+    for (locale, expected) in [
+        (
+            Locale::En,
+            "This browser would not keep the imported work; its storage may be full or blocked. What had been written was put back, so nothing on this device was changed.",
+        ),
+        (
+            Locale::FrCa,
+            "Ce navigateur n’a pas conservé le travail importé; son espace de stockage est peut-être plein ou bloqué. Ce qui avait été écrit a été remis en place\u{a0}: rien n’a été modifié sur cet appareil.",
+        ),
+    ] {
+        let b = device();
+        b.storage.refuse(EDITS_KEY);
+        let vm = ArchiveVm::new(b.ports.clone(), crate::i18n_for(locale));
+        b.announcer.take();
+        vm.import_text(&text);
+        assert_eq!(vm.result_text().as_deref(), Some(expected), "{locale:?}");
+        assert!(vm.result_is_error(), "{locale:?}: a refusal is shown as an error");
+        assert!(!vm.confirming(), "{locale:?}: nothing is asked");
+        assert_eq!(b.announcer.take(), vec![expected.to_string()], "{locale:?}: the refusal is announced once");
+        assert_eq!(b.storage.recall(EDITS_KEY), None, "{locale:?}: no edits were kept");
+        // the rules, written first, are put back: this device had none, so its document is back to holding none
+        assert!(RestrictionStore::new(b.ports.storage.clone()).all().is_empty(), "{locale:?}: the rules were put back");
+    }
+}
+
+#[test]
+fn a_refusal_after_the_person_chooses_is_said_in_both_languages() {
+    for (locale, expected) in LOCAL_EDITS_DAMAGED {
+        let (b, text, _) = conflict();
+        let vm = ArchiveVm::new(b.ports.clone(), crate::i18n_for(locale));
+        vm.import_text(&text);
+        assert!(vm.confirming(), "{locale:?}: the import waits on the person's choice");
+        b.storage.remember(EDITS_KEY, "{ not json");
+        vm.choose(Choice::UseArchive);
+        assert_eq!(vm.result_text().as_deref(), Some(expected), "{locale:?}");
+        assert!(vm.result_is_error(), "{locale:?}: a refusal is shown as an error");
+        assert!(!vm.confirming(), "{locale:?}: the question is gone");
+        assert_eq!(b.announcer.take().last().map(String::as_str), Some(expected), "{locale:?}: the refusal is announced");
+    }
+}
+
 #[test]
 fn local_work_that_cannot_take_records_stops_the_import_and_is_left_byte_identical() {
     let text = archive_of(&{
