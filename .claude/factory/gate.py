@@ -11,7 +11,7 @@
                                                                  a conflict's resolution at HEAD kept both sides
 
 The red gate passes a red commit when its new tests compile and every one of them fails, and every test that was there
-before still passes. A new test that already passes proves nothing and is refused, as is a red commit
+before still passes, none newly ignored. A new test that already passes proves nothing and is refused, as is a red commit
 with no new test. It lists the tests at the base by checking the base out in the same worktree (one target directory,
 built incrementally) and comes back to where it started; what cargo rewrote on either side of that (a stale Cargo.lock)
 is thrown away, and a worktree it cannot leave as it was is refused (green and tests list another commit the same way).
@@ -404,19 +404,20 @@ def _same_test(name: str) -> str:
     return _DOC_PLACE.sub("", name) if name.startswith("doc ") else name
 
 
+def newly_ignored(listed: set, ignored: set, results: Dict[str, str]) -> List[str]:
+    """The tests an earlier commit listed that a run ignores more of than were ignored there (`ignored`)."""
+    there_before, skipped_before = set(map(_same_test, listed)), Counter(map(_same_test, ignored))
+    skipped = Counter(_same_test(name) for name, outcome in results.items() if outcome == "ignored")
+    return sorted(name for name, count in skipped.items() if name in there_before and count > skipped_before[name])
+
+
 def judge_kept(listed: set, ignored: set, results: Dict[str, str]) -> List[str]:
     """The problems of a run against the tests an earlier commit listed (`ignored` of them ignored there): each of them
     still runs, as often, and none is newly ignored."""
-    before, skipped_before = Counter(map(_same_test, listed)), Counter(map(_same_test, ignored))
-    there = Counter(map(_same_test, results))
-    skipped = Counter(_same_test(name) for name, outcome in results.items() if outcome == "ignored")
-    problems = []
-    for name, count in sorted(before.items()):
-        if there[name] < count:
-            problems.append(f"Rust: the test {name} is gone")
-        elif skipped[name] > skipped_before[name]:
-            problems.append(f"Rust: the test {name} is ignored")
-    return problems
+    before, there = Counter(map(_same_test, listed)), Counter(map(_same_test, results))
+    gone = {name for name, count in before.items() if there[name] < count}
+    skipped = set(newly_ignored(listed, ignored, results)) - gone
+    return [f"Rust: the test {name} is {'gone' if name in gone else 'ignored'}" for name in sorted(gone | skipped)]
 
 
 @contextmanager
@@ -871,10 +872,11 @@ class Gate:
 
         # What the base has, listed in the same worktree.
         rust_before: set = set()
+        ignored_before: set = set()
         browser_before: set = set()
         with self._checked_out(base):
             if rust:
-                rust_before = cargo_listing(self._list_rust()[1])
+                rust_before, ignored_before = self._rust_tests(base)
             if browser:
                 browser_before = set(self._playwright([], listing=True))
 
@@ -886,6 +888,8 @@ class Gate:
                 )
             else:
                 found, new = judge_red(rust_before, results, "Rust")
+                # judge_red takes an old test that is now ignored for one that does not fail.
+                found += [f"Rust: the test {name} is ignored" for name in newly_ignored(rust_before, ignored_before, results)]
                 report.problems += found + problems
                 report.new_tests += new
         if browser:

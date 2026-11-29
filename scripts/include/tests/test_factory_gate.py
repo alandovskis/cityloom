@@ -713,6 +713,53 @@ class Gates(unittest.TestCase):
             with g._checked_out("no-such-rev"):
                 pass
 
+    # ---- red: no test of the base is newly ignored ----------------------------------------------------------------
+
+    def red_report(self, listing: str, results: str, ignored: str = ""):
+        red = self.red_commit()
+        runner = FakeRunner(
+            self.repo,
+            {self.base: RUNNING + listing},
+            {red: (101, RUNNING + results)},
+            ignored={self.base: RUNNING + ignored},
+        )
+        return gate.Gate(self.repo, runner).red(self.base)
+
+    def test_the_red_gate_refuses_a_test_of_the_base_it_finds_ignored(self):
+        # As a top-level #[test] given an #[ignore] that its text does not show.
+        report = self.red_report("keeps: test\n", "test keeps ... ignored\ntest tests::splits ... FAILED\n")
+        self.assertEqual(report.problems, ["Rust: the test m unittests src/lib.rs::keeps is ignored"])
+
+    def test_the_red_gate_refuses_a_doctest_newly_ignored(self):
+        doc = "   Doc-tests m\n"
+        report = self.red_report(
+            "tests::keeps: test\n" + doc + "src/lib.rs - S (line 3): test\n",
+            "test tests::keeps ... ok\ntest tests::splits ... FAILED\n" + doc + "test src/lib.rs - S (line 3) ... ignored\n",
+        )
+        self.assertEqual(report.problems, ["Rust: the test doc m::src/lib.rs - S is ignored"])
+
+    def test_a_test_ignored_at_the_base_may_stay_so_in_the_red_commit(self):
+        report = self.red_report(
+            "tests::keeps: test\n",
+            "test tests::keeps ... ignored, slow\ntest tests::splits ... FAILED\n",
+            ignored="tests::keeps: test\n",
+        )
+        self.assertEqual(report.problems, [])
+
+    def test_the_red_gate_refuses_to_judge_without_the_bases_listings(self):
+        red = self.red_commit()
+        for failing in ("--list", "--ignored"):
+            with self.subTest(failing):
+                plain = FakeRunner(self.repo, {self.base: RED_LISTING}, {red: (101, RUNNING)})
+
+                def listing_that_fails(cmd, cwd, env=None):
+                    code, out = plain(cmd, cwd, env)
+                    return (101, "error: could not compile `m`\n") if cmd[-1] == failing else (code, out)
+
+                with self.assertRaisesRegex(gate.Refused, "list the tests"):
+                    gate.Gate(self.repo, listing_that_fails).red(self.base)
+                self.assert_back_and_clean(red)
+
     # ---- green: every test of the red commit is still there, whatever the text says ---------------------------------
 
     def green_report(self, results: str, listing: str | None = None, ignored: str | None = None):
