@@ -536,6 +536,46 @@ class Pipelines(unittest.TestCase):
                 found[job].append(line)
         return {k: "\n".join(v) for k, v in found.items()}
 
+    def test_ci_turns_the_images_sccache_off(self):
+        # The Rust image wraps rustc in sccache for local builds; CI keeps its own cache (rust-cache).
+        for name in ("presubmit.yml", "postsubmit.yml"):
+            top = self.text(name).split("\njobs:", 1)[0]
+            self.assertIn('\n  RUSTC_WRAPPER: ""\n', top, name)
+
+    def test_the_rust_image_builds_through_sccache_with_small_debug_info(self):
+        image = (ROOT / "dockerfiles" / "rust.Dockerfile").read_text(encoding="utf-8")
+        for setting in (
+            "RUSTC_WRAPPER=sccache",
+            "SCCACHE_DIR=/sccache",
+            "SCCACHE_CACHE_SIZE=10G",
+            "CARGO_INCREMENTAL=0",
+            "CARGO_PROFILE_DEV_DEBUG=line-tables-only",
+            # A socket in the container's own /tmp: over TCP, containers on the host's network would share one server,
+            # which compiles in its own container's files.
+            "SCCACHE_SERVER_UDS=/tmp/sccache.sock",
+            # The server, which counts what `sccache --show-stats` reports, lasts as long as its container.
+            "SCCACHE_IDLE_TIMEOUT=0",
+        ):
+            self.assertIn(setting, image)
+
+    def test_the_rust_image_installs_sccache_with_a_cache_any_user_can_write(self):
+        # CI turns the wrapper off, so no CI build would notice a missing sccache or an unwritable cache.
+        image = (ROOT / "dockerfiles" / "rust.Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("cargo install sccache --locked", image)
+        self.assertRegex(image, r'mkdir -p [^\n]*"\$SCCACHE_DIR"')
+        self.assertRegex(image, r'chmod 1777 [^\n]*"\$SCCACHE_DIR"')
+
+    def test_every_documented_rust_build_mounts_the_compile_cache(self):
+        readme = (ROOT / "dockerfiles" / "README.md").read_text(encoding="utf-8")
+        runs = [
+            line
+            for line in readme.splitlines()
+            if line.startswith("docker run") and re.search(r" cityloom-(rust|e2e) ", line)
+        ]
+        self.assertTrue(runs)
+        for line in runs:
+            self.assertIn("-v cityloom-sccache:/sccache", line)
+
     def test_ci_yml_is_gone(self):
         self.assertFalse((self.WORKFLOWS / "ci.yml").exists())
 
@@ -674,11 +714,22 @@ class Pipelines(unittest.TestCase):
         self.assertNotIn("version", self.jobs("postsubmit.yml"))
 
     def test_the_ui_tier_runs_the_specs_the_change_selects(self):
-        # The tier is narrowed by what the change touches (`ui_specs`), not split over runners.
+        # The tier is narrowed by what the change touches (`ui_specs`).
         ui = self.jobs("presubmit.yml")["ui"]
         self.assertIn("npx playwright test --project=ui $SPECS", ui)
         self.assertIn("needs.changes.outputs.ui_specs", ui)
-        self.assertNotIn("shard", ui)
+
+    def test_presubmit_splits_the_selected_ui_specs_over_runners(self):
+        # A change that falls back to every spec would otherwise hold the pull request on one runner.
+        ui = self.jobs("presubmit.yml")["ui"]
+        self.assertIn("npx playwright test --project=ui $SPECS --shard=${{ matrix.shard }}/6", ui)
+        # Playwright already passes a shard with no test; the flag would also pass a selection with no test at all.
+        self.assertNotIn("--pass-with-no-tests", ui)
+        # A skipped matrix job shows its name unexpanded, so the name holds no matrix value (GitHub adds the shard).
+        self.assertIn("    name: UI tests\n", ui)
+        self.assertIn("shard: [1, 2, 3, 4, 5, 6]", ui)
+        self.assertIn("fail-fast: false", ui)
+        self.assertIn("playwright-report-ui-${{ matrix.shard }}", ui)
 
     def test_the_wasm_check_runs_beside_the_host_tests(self):
         # `just test` (the local recipe) is both; in CI they are two jobs, so neither waits for the other.

@@ -47,6 +47,48 @@ fn two_carriageways_with_a_median_between_them_are_one_street_of_both_directions
     assert!(driving(Direction::Forward) >= 2 && driving(Direction::Backward) >= 2, "{:?}", b.base_lanes());
 }
 
+const DIFFERENT_TYPES: &[u8] = include_bytes!("different_types.osm");
+
+#[test]
+fn carriageways_of_one_name_but_different_types_stay_two_one_way_streets() {
+    use importer::{Direction, LaneKind};
+    let net = import(DIFFERENT_TYPES).expect("the boulevard reads");
+    let roads = || net.roads.iter().map(|r| (&r.name, r.road_type, &r.provenance)).collect::<Vec<_>>();
+    let of = |way| {
+        let found: Vec<_> = net.roads.iter().filter(|r| r.has_way(way)).collect();
+        assert_eq!(found.len(), 1, "way {way}: {:#?}", roads());
+        found[0]
+    };
+    let (a, b) = (of(100), of(101));
+    assert!(!std::ptr::eq(a, b), "one road of both ways: {:#?}", roads());
+    assert!(!net.roads.iter().any(|r| r.has_way(100) && r.has_way(101)), "{:#?}", roads());
+    assert_eq!((a.road_type, b.road_type), (RoadType::Arterial, RoadType::Collector));
+    for road in [a, b] {
+        let lanes = road.base_lanes();
+        let driving: Vec<_> = lanes.iter().filter(|l| l.kind == LaneKind::Driving).map(|l| l.direction).collect();
+        assert!(!driving.is_empty(), "{lanes:?}");
+        assert!(driving.iter().all(|&d| d == driving[0] && d != Direction::Both), "one way only: {lanes:?}");
+        let first = lanes.iter().position(|l| l.kind == LaneKind::Driving).unwrap();
+        let last = lanes.iter().rposition(|l| l.kind == LaneKind::Driving).unwrap();
+        assert!(lanes[first..=last].iter().all(|l| l.kind != LaneKind::Other), "a median: {lanes:?}");
+    }
+}
+
+const TURNED_TRACK: &[u8] = include_bytes!("turned_track.osm");
+
+#[test]
+fn a_carriageway_turned_round_in_the_merge_keeps_its_two_way_track_two_way() {
+    use importer::{Direction, LaneKind};
+    let net = import(TURNED_TRACK).expect("the boulevard reads");
+    let merged: Vec<_> = net.roads.iter().filter(|r| r.has_way(100) && r.has_way(101)).collect();
+    assert_eq!(merged.len(), 1, "{:#?}", net.roads.iter().map(|r| (&r.name, &r.provenance)).collect::<Vec<_>>());
+    let lanes = merged[0].base_lanes();
+    let driving = |way| lanes.iter().filter(|l| l.kind == LaneKind::Driving && l.direction == way).count();
+    assert!(driving(Direction::Forward) >= 1 && driving(Direction::Backward) >= 1, "{lanes:?}");
+    let bike: Vec<_> = lanes.iter().filter(|l| l.kind == LaneKind::Bike).map(|l| l.direction).collect();
+    assert_eq!(bike, [Direction::Both, Direction::Both], "{lanes:?}");
+}
+
 const PLATEAU: &[u8] = include_bytes!("data/plateau.osm");
 
 #[test]

@@ -1401,8 +1401,8 @@ mod page {
     use crate::city::edits::EDITS_KEY;
     use crate::project::text::changed_text;
     use crate::project::view::ProjectsView;
-    use crate::project::vm::{ProjectsVm, Row};
-    use crate::project::{LAST_KEY, ProjectStore, RESOURCES};
+    use crate::project::vm::{Focus, ProjectsVm, Row};
+    use crate::project::{LAST_KEY, PROJECTS_KEY, ProjectStore, RESOURCES};
     use crate::shared::i18n::tests::parity_problems;
     use crate::shared::i18n::{Args, Locale};
     use crate::shared::ports::{Storage, TestPorts, test_ports_full};
@@ -1577,6 +1577,26 @@ mod page {
         assert!(t.storage.recall(&format!("cityloom-edits@{id}")).is_none_or(|v| v.is_empty()), "the project's own keys go with it");
         assert_eq!(t.announcer.take().last().map(String::as_str), Some("Project Plateau deleted."));
         assert!(!vm.confirm_delete(), "nothing is asked any more");
+    }
+
+    #[test]
+    fn deleting_says_so_and_goes_to_the_heading_when_the_list_cannot_be_changed() {
+        let (vm, t) = page();
+        vm.create("Plateau");
+        vm.create("Verdun");
+        let id = id_of(&vm, "Plateau");
+        vm.ask_delete(&id);
+        let (before, _) = vm.focus_request();
+        t.storage.refuse(PROJECTS_KEY);
+        t.announcer.take();
+
+        assert!(!vm.confirm_delete(), "the list could not be changed, so nothing is deleted");
+        let left = names(&vm);
+        assert_eq!(left.len(), 2);
+        assert!(left.iter().any(|n| n == "Plateau") && left.iter().any(|n| n == "Verdun"), "both are still listed: {left:?}");
+        assert_eq!(vm.deleting(), None, "the question is closed");
+        assert_eq!(t.announcer.take().last().map(String::as_str), Some("The list of projects could not be changed on this device."));
+        assert_eq!(vm.focus_request(), (before.wrapping_add(1), Focus::Heading));
     }
 
     /// A project's share links made on this device, as the share slice would end them (#221): `live` of them, each
