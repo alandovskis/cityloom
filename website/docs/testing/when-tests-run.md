@@ -89,8 +89,9 @@ itself.
 - **The Documentation check**, for a change to `website/`. `CI` does not cover it.
 - **The merge itself.** The integrate agent (`.claude/agents/integrate.md`) merges only when every check passed or was
   skipped, GitHub says `CLEAN` and `main`'s last Postsubmit run succeeded. The deploy agent (`.claude/agents/deploy.md`)
-  then watches the deploy and checks the live site. In the software factory, a person approves the pull request's head
-  first.
+  then watches the deploy and checks the live site. In the software factory, the pull request's head is approved first:
+  by a person or, for a feature that the factory's product owner agent may accept (the conditions are in
+  `.claude/skills/factory-accept/SKILL.md`), by that agent's acceptance of it.
 - **The factory's gates** (`.claude/factory/gate.py`, described in `.claude/factory/README.md`), for an issue the
   factory builds:
   - `red`: the new tests compile, every new test fails, and every old test passes;

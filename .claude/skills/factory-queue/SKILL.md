@@ -18,7 +18,7 @@ When either is reached, say which, with the count, and return none. Otherwise th
 
 ## Pick
 
-1. List the candidates: `list_issues` with `team: linear.team`, `state: linear.intake`, every page (follow `cursor` while `hasNextPage`), with the fields `title, priority, labels, createdAt, gitBranchName`.
+1. List the candidates: `list_issues` with `team: linear.team`, `state: linear.intake`, every page (follow `cursor` while `hasNextPage`), with the fields `title, priority, labels, createdAt, gitBranchName, status`. Linear's `state` also matches a state's type, and `Backlog` names both a state and the type of others, `linear.proposed` among them. So keep only the issues whose returned `status` is exactly the name of the state asked for, spelled the same; drop one with another status or none. Never return an issue whose status is `linear.proposed`: those are proposals the user has not picked (`factory-propose`).
 2. An issue's priority is its Linear priority; when that is none (0), it is its `P-` label instead, which issues migrated from GitHub carry (`P-critical` Urgent, `P-high` High, `P-medium` Medium, `P-low` Low). Skip an issue when:
    - it carries `labels.needsReview`, `labels.needsSetup`, `labels.deployFailed`, `labels.blocked` or `labels.feasible` (waiting for a person, or already taken);
    - it has sub-issues (`list_issues` with `parentId`): it is a tracking issue, and its sub-issues are the work;

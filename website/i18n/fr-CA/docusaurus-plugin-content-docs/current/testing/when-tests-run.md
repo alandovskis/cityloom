@@ -103,7 +103,9 @@ avec `--cap-lints warn`. Il n’a pas de `-D warnings`.
 - **La fusion elle-même.** L’agent d’intégration (`.claude/agents/integrate.md`) ne fusionne que lorsque chaque
   vérification a réussi ou a été sautée, que GitHub indique `CLEAN` et que la dernière exécution de Postsubmit sur
   `main` a réussi. L’agent de déploiement (`.claude/agents/deploy.md`) suit ensuite le déploiement et vérifie le site en
-  ligne. Dans l’usine logicielle, une personne approuve d’abord la tête de la demande de fusion.
+  ligne. Dans l’usine logicielle, la tête de la demande de fusion est d’abord approuvée, par une personne ou, pour une
+  fonctionnalité que l’agent responsable de produit de l’usine peut accepter (les conditions sont dans
+  `.claude/skills/factory-accept/SKILL.md`), par l’acceptation de cet agent.
 - **Les barrières de l’usine** (`.claude/factory/gate.py`, décrites dans `.claude/factory/README.md`), pour un billet
   que l’usine construit :
   - `red` : les nouveaux tests compilent, chaque nouveau test échoue, et chaque ancien test réussit;

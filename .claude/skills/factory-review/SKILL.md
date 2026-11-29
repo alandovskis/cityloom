@@ -9,7 +9,7 @@ Reviews one green CityLoom branch with the `reviewer` agent, which reads the dif
 
 ## Steps
 
-1. Find the round: `k` is one more than the number of `**Factory · review <k>: …**` records on the issue (the first review is round 1). If `k` is above `rounds.review`, hand back: the review did not converge.
+1. Find the round: `k` is one more than the number of `**Factory · review <k>: …**` records posted on the issue since the latest `rejected` record (`**Factory · rejected <k>**`) that counts by `factory-triage`, **Whose records count** (by `createdAt`, every page of `list_comments`); all the review records when there is none (the first review is round 1). So each rejection round has its own rounds, and numbers may repeat across them. If `k` is above `rounds.review`, hand back: the review did not converge.
 2. The head must be the one the latest green record names (`git -C <wt> rev-parse HEAD`); otherwise the branch is not green yet: go back to `factory-build` step 4 (docs flow: step D2; tests flow: step T2).
 3. Dispatch the `reviewer` agent with `<wt>`, `BASE=$(git -C <wt> merge-base HEAD origin/main)`, the head, the flow, the issue's key, title, description and comments, and the plan; in the tests flow, also the tests record's full report (which faults each test caught). Do not pass anything the implementer, the test-writer or the writer said, and do not review the change yourself.
 4. Record and act:
@@ -21,7 +21,7 @@ Reviews one green CityLoom branch with the `reviewer` agent, which reads the dif
 
 **Hand-back**: `labels.needsReview`, `**Factory · handed back** (review)` with the last round's findings. A person decides whether the findings stand.
 
-`testNotes` never go to the implementer, who may not change a test: they are for the person who approves the PR, and the evidence station copies them into the PR's Unknowns. In the tests flow the tests are the change: a weak test is a finding, sent to the test-writer, not a `testNotes` line.
+`testNotes` never go to the implementer, who may not change a test: they are for whoever reads the PR before approving it, and the evidence station copies them into the PR's Unknowns. In the tests flow the tests are the change: a weak test is a finding, sent to the test-writer, not a `testNotes` line.
 
 ## Reading `Changes stored data:`
 
