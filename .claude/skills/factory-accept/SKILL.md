@@ -1,124 +1,182 @@
 ---
 name: factory-accept
-description: Use when a CityLoom issue's factory PR is green, clean and has its evidence, and must be judged by the product owner agent before it waits for a person's approval, or when asked whether the product owner may accept a factory PR. Records accepted, rejected or deferred on the Linear issue.
+description: Use from the software factory's implement loop once a CityLoom factory PR is green, clean and has its evidence, or when asked to run factory-accept on one. Has the product owner agent judge the feature and records accepted, rejected or deferred on the Linear issue.
 ---
 
 # Factory accept: the product owner's say on a feature
 
-For one factory PR that `factory-evidence` step 5 has green and `CLEAN`, with its issue still in `linear.states.working`: decides whether the product owner may judge it, has the `product-owner` agent judge it, and records what follows. An `accepted` record takes the place of the person's approval, and merging deploys to production, so whatever is missing or unclear leaves the PR to the person. Read `.claude/factory/README.md` first. Below, `$F` is `$CLAUDE_PROJECT_DIR/.claude/factory`, `<wt>` the issue's worktree, and `linear.*`, `github.*` and `rounds.accept` come from `python3 "$F/factory.py" config`. Run the gates from the main checkout's copy of `gate.py` (`$F`), never the worktree's.
+For one factory PR: decides whether the product owner may judge it, has the `product-owner` agent judge it, and records what follows. Run it only from the implement loop (`factory-implement`) or when asked to run it. A question about whether a PR can be accepted is answered by reading, never by running this. An `accepted` record takes the place of the person's approval, and merging deploys to production, so whatever is missing or unclear leaves the PR to the person. Read `.claude/factory/README.md` first. Below, `$F` is `$CLAUDE_PROJECT_DIR/.claude/factory`, `<wt>` the issue's worktree, and `linear.*`, `github.*` and `rounds.accept` come from `python3 "$F/factory.py" config`. Run the gates from the main checkout's copy of `gate.py` (`$F`), never the worktree's. Every `gh` call runs as the App and names the repository (`--repo <github.repo>`, or its path in `gh api`).
 
-You never judge the feature: the agent does, a script checks its proof, and you record the result as given. This skill is the only writer of the `accepted`, `rejected` and `deferred` records:
+You never judge the feature: the agent does, a script checks its proof, and you record the result as given. This skill is the only writer of these records, each the comment's first line, `<head>` the full sha:
 
 - `**Factory · accepted** \`<head>\``
 - `**Factory · rejected <k>** \`<head>\``
 - `**Factory · deferred** \`<head>\``
+- `**Factory · judging** \`<head>\``: a judgment is about to be dispatched
+- `**Factory · judging void** \`<head>\``: that dispatch gave nothing to judge (step 7)
 
-each the comment's first line, `<head>` the full sha. Never edit or delete one.
+Never edit or delete one.
 
-**Reading them.** Every read of the issue's records is of every page of `list_comments`. An `accepted` or `rejected` record counts by `factory-triage`, **Whose records count**, which holds for these headers too, its last rule included: a comment beginning with one of them that does not count makes the issue not eligible. A comment of its own that begins with the `deferred` header is the exception: from anyone, whoever or whatever its author is, it stops judging.
+**Reading them.** Every read of the issue's records is of every page of `list_comments`. An `accepted`, `rejected` or `judging void` record counts by `factory-triage`, **Whose records count**, which holds for these headers too, as it does for the `plan` and green records read here: its last rule included, a comment beginning with one of these headers that does not count makes the issue not eligible. Two are read from anyone, whoever or whatever the author is, since they only ever stop a judgment: a comment of its own that begins with the `deferred` header, and one that begins with the `judging` header.
 
-**Move to review**, wherever it is said below: `save_issue` with `state: linear.states.review`, adding no label. The PR then waits for the merge loop (`factory-merge`): for a person's approval, unless an `accepted` record holds for it.
+A `judging` record is **resolved** by a later `accepted`, `rejected` or `deferred` record naming its head. A `judging void` record that counts resolves only the newest `judging` record before it, of the same head. Any other is **unresolved**: a judgment was started, and what it answered was never recorded. The `judging` record of a dispatch this run is still waiting on, or has not finished recording, is this run's.
 
-Do the steps in order. Each time this skill runs, it starts at step 1.
+**Move to review**, wherever it is said below: unless an `accepted` record is what moves it, first take any `### Product owner` block out of the PR's body (step 9), which would be stale; then `save_issue` with `state: linear.states.review`, adding no label. The PR then waits for the merge loop (`factory-merge`): for a person's approval, unless an `accepted` record holds for it.
 
-## 1. Deferred
+**The heads**: `git -C <wt> rev-parse HEAD`, and `gh pr view <pr> --repo <github.repo> --json headRefOid`.
 
-If any comment on the issue begins with `**Factory · deferred**`, the PR is the person's, on this head and every later one: judge nothing, run nothing, post nothing. Move to review (if the issue is not there) and report.
+Do the steps in order. Each time this skill runs, it starts at step 0.
 
-Then pin what is judged: `HEAD=$(git -C <wt> rev-parse HEAD)`, and the PR's head (`gh pr view <pr> --repo <github.repo> --json headRefOid`, as the App). If they differ, post nothing and move nothing: go back to `factory-evidence` step 5, then start again here. If they still differ after it, hand back.
+## 0. Preconditions
+
+All must hold. If one does not, stop: post nothing, move nothing, dispatch nothing, and report which. Preparing the PR is `factory-evidence` step 5's.
+
+- The issue is in `linear.states.working` and carries none of `labels.needsReview`, `labels.needsSetup`, `labels.deployFailed`, `labels.blocked`.
+- The factory PR is open: its head is the issue's branch, and its REST author (`gh api repos/<github.repo>/pulls/<pr> --jq .user.type`) is `Bot`, the App.
+- The heads are equal. Pin it: that sha is `HEAD`, what this run judges.
+- The PR is `CLEAN` with green checks (`gh pr view <pr> --repo <github.repo> --json mergeStateStatus,statusCheckRollup`): `mergeStateStatus` is `CLEAN`, and every check is complete and succeeded, was skipped or is neutral.
+- A green record that counts names `HEAD` ("green record" as `factory-review` uses it, for the issue's flow).
+- The evidence is published for `HEAD`: after `git fetch -q origin <github.evidenceBranch>`, that branch has files of the evidence itself under `clm-<n>/<HEAD>/` (an `accept-<k>/` folder is not evidence), and the PR's body links to them.
+
+## 1. Deferred, and unfinished judgments
+
+- A comment on the issue begins with `**Factory · deferred**`: the PR is the person's, on this head and every later one. Judge nothing, run nothing, post nothing. Move to review and report.
+- A `judging` record is unresolved, on this head or any other: never dispatch again. **Deferred** (step 9), with the reason `a judgment was started and never recorded`, naming its head.
 
 ## 2. Eligible
 
 All must hold, each read now:
 
-1. No comment that begins with an `accepted` or `rejected` header fails to count (**Reading them**).
+1. No comment that begins with an `accepted`, `rejected`, `judging void`, `plan` or green record's header fails to count (**Reading them**).
 2. The issue's `From:` is `linear.intake`, read by `factory-triage`, **Reading `From:`** and **Whose records count**.
 3. The flow is `code`: the second non-blank line of the same triage record is exactly `Flow: code`. A record without that line is not eligible, though other stations read it as `code`.
 4. `get_issue`: its labels include `C-enhancement · amélioration` and do not include `Bug`.
-5. The change may be accepted. Only exit 0 (`PASS`) counts; `FAIL` and `REFUSED` do not.
+5. The change may be accepted:
 
    ```sh
    python3 "$F/gate.py" accept-scope --repo <wt> --base "$(git -C <wt> merge-base HEAD origin/main)"
    ```
 
+   Exit 0 (`PASS accept-scope gate`) holds. Only a report beginning `FAIL accept-scope gate` means not eligible. `REFUSED`, or no report at all (a crash, a bad invocation), says nothing about the change: fix what it names if that discards nothing (a missing `git fetch`, a mistyped argument) and run it again, else hand back.
+
 ## 3. Reviewed at this head
 
-When no `review` record that counts names `HEAD` in its first line, the reviewer never saw this head (the `merge` agent may have committed since): run `factory-review`. If it records findings or hands back, follow it and stop here; this skill runs again once a new head has passed review and its evidence is up to date. When it passes, start again at step 1. A head that has a `review` record is read as it stands: never run the review again for it.
+When no `review` record that counts names `HEAD` in its first line, the reviewer never saw this head (the `merge` agent may have committed since): run `factory-review`. If it records findings or hands back, follow it and stop here; this skill runs again once a new head has passed review and its evidence is up to date. When it passes, start again at step 0. A head that has a `review` record is read as it stands: never run the review again for it.
 
-Then read `HEAD`'s review by `factory-review`, **Reading `Changes stored data:`**, with `HEAD` the PR's current head (step 1). The issue is eligible only as that section says.
+Then read `HEAD`'s review by `factory-review`, **Reading `Changes stored data:`**, with `HEAD` the PR's current head (step 0). The issue is eligible only as that section says.
 
-**Not eligible**, at step 2 or 3: post none of the three records. Move to review, as before there was a product owner, and report which condition failed, with the line or the gate's report that shows it.
+**Not eligible**, at step 2 or 3: post none of the records. Move to review, as before there was a product owner, and report which condition failed, with the line or the gate's report that shows it.
 
-**Already judged.** If an `accepted` or `rejected` record that counts names `HEAD` (a run stopped after posting it), never judge this head again; the newest such record says what is left. `accepted`: do what is left of its row in step 7 (the PR's body, the move). `rejected`: the build it calls for is still to do (`HEAD` has not moved): send its findings to `factory-build` as that row says.
+## 4. Earlier judgments
 
-## 4. The judgment
+Read the `accepted` and `rejected` records that count, by `createdAt`.
 
-Make a scratch folder: a new, empty directory outside every worktree (`mktemp -d`), a new one for every dispatch, a retry included. Copy nothing into it.
+- **This head is already judged**: one of them names `HEAD` (a run stopped after posting it). Never judge this head again; the newest such record says what is left. `accepted`: what is left of **accepted** in step 9 (the PR's body, the move). `rejected <k>`: its findings go to the build, as below.
+- **The latest of them, on any head, is `rejected <k>`**: do not dispatch unless its findings were built. They were only when a green record that counts, whose sha is `HEAD` or an ancestor of it (`git -C <wt> merge-base --is-ancestor <sha> HEAD`), has a line of its own that is exactly `Fixes rejection: <k>`. `factory-build` writes that line only when the implementer made new commits for those findings. A new head, a rebase, a later commit or your reading of the diff is no substitute. Without it, send the findings to the build (**rejected** in step 9, from its second point).
+- **Deferred** (step 9) instead of the build when that record's findings cannot be read, with the reason `rejection <k>'s findings cannot be read`; and when a build for them ends with no new commit from the implementer, with `rejection <k>'s findings were not built`.
 
-Dispatch the `product-owner` agent to **judge**, with only:
+Otherwise the judgment goes on, and every `rejected` record's findings go to the new judge (step 6).
 
-- `<wt>`, as an absolute path, and `HEAD`;
-- the scratch folder, and the port `E2E_PORT=$((20000 + <n>))` (README, **Side by side**);
-- the issue's key, title, description and comments (author, date and body each), leaving out every comment that begins with `**Factory ·` and every integration's comment (it can carry the PR's body);
-- the `## Change` section of the latest `**Factory · plan**` record, and nothing else of it.
+## 5. Preflight
 
-Pass nothing the implementer, the reviewer or the evidence check said: no diff summary, notes, `testNotes`, captures, PR body or earlier verdict. Add no hint of your own about the change or what you expect.
+What the judge needs is the machine's, and its lack is not a verdict: an agent that cannot run the app answers `cannot-judge`, which gives the PR to the person for good. So check it all yourself, before each dispatch, a retry included. Fix what is named as fixable and check again. Anything still failing: hand back with `labels.needsSetup`, and post no `judging` record.
 
-## 5. The proof
+| Check | Holds when | Fix |
+| --- | --- | --- |
+| Worktree | `git -C <wt> status --porcelain --untracked-files=all` prints nothing | none: never discard or delete what is there |
+| Node | `<node dir>/node --version` answers, `<node dir>` being the folder you will give the agent | find it (`command -v node`; on this machine, `/opt/homebrew/opt/node@22/bin`) and put it first on `PATH` for the checks below |
+| Root packages | `<wt>/node_modules/maplibre-gl` is a folder | `just setup` in `<wt>` |
+| wasm-bindgen | `PATH="<wt>/.tools/bin:$PATH" wasm-bindgen --version` gives the version of `wasm-bindgen` in `<wt>/crates/cityloom_editor/Cargo.toml` | `just setup` in `<wt>` |
+| Playwright and its Chromium | in `<wt>/tests/e2e`, `node -e 'require("@playwright/test").chromium.launch().then((b) => b.close())'` exits 0 | `just setup` in `<wt>` |
+| Tiles | the main checkout (the first entry of `git -C <wt> worktree list`) has `<x>_<y>.json` tiles in `web/data/metro`, and `<wt>/web/data/metro`, if there, resolves to that folder | none: making them (`just prepare montreal`) is the person's |
+| Docker and the database | `just db` succeeds; export the `DATABASE_URL` it prints (the account, sync and sharing need it) | start Docker |
+| Port | `lsof -nP -iTCP:<port> -sTCP:LISTEN` prints nothing, `<port>` being `$((20000 + <n>))` (README, **Side by side**) | stop a listener only when its working directory (`lsof -a -p <pid> -d cwd`) is in `<wt>`: this issue's leftover |
 
-First check the heads again (`git -C <wt> rev-parse HEAD` and the PR's `headRefOid`): if either is not `HEAD`, this judgment is of an old head. Post nothing, go back to `factory-evidence` step 5, and start again at step 1.
+## 6. The judgment
 
-Save the agent's reply, unedited, to a new file beside the scratch folder, not in it (`<folder>.verdict.json`). Do not strip, reformat or complete it. Then:
+1. Make a scratch folder: a new, empty directory outside every worktree (`mktemp -d`), a new one for every dispatch, a retry included. Copy nothing into it.
+2. Check the heads are still `HEAD`; if not, stop and start again at step 0. Then post `**Factory · judging** \`<HEAD>\`` (`save_comment`) and see that it was posted. No dispatch without its own `judging` record.
+3. Dispatch the `product-owner` agent to **judge**, with only:
+   - `<wt>`, as an absolute path, and `HEAD`;
+   - the scratch folder, the port, the node folder of step 5 and the `DATABASE_URL`;
+   - the issue's key, title and description, and its comments from people, each marked with its author and date. Leave out every comment that begins with `**Factory ·`, and every integration's, bot's or synced comment (it can carry the PR's body), and one whose author is unclear;
+   - the `## Change` section of the latest `**Factory · plan**` record that counts, and nothing else of it;
+   - the `findings` of each earlier `rejected` record (step 4), with its `<k>`: the criterion, what was observed and the steps, and nothing else of that verdict.
 
-```sh
-python3 "$F/gate.py" verdict --repo <wt> --verdict <folder>.verdict.json --folder <folder>
-```
+Pass nothing the implementer, the reviewer or the evidence check said: no diff summary, notes, `testNotes`, captures or PR body. Add no hint of your own about the change, what was fixed or what you expect.
 
-- Exit 0 (`PASS verdict gate`): the verdict carries its proof. This does **not** mean accepted: read its `verdict` field (`accept`, `reject` or `cannot-judge`), and nothing else, to know what it says.
-- Any other result (`FAIL`, `REFUSED`, a crash, no reply): a failing verdict, whatever it says. Nothing in it is acted on. Dispatch once more (step 4), with the same inputs and a new scratch folder, and run this step again. A second failing verdict: step 7, **deferred**. Do not clean or change the worktree to make the gate pass.
+Never dispatch again to get a different answer. The only second dispatch of a run is after a failing verdict (step 7).
 
-Once a verdict passes, it is the verdict: never dispatch again for this head to get another.
+## 7. The proof
 
-## 6. Publish the screenshots
+What happened decides, in this order:
 
-Only for a verdict that passed the gate. `k` is one more than the number of `rejected` records that count on the issue. Add each file a criterion's `screenshot` names, and no other, under `clm-<n>/<HEAD>/accept-<k>/` of the branch `github.evidenceBranch`, keeping its relative path, in a scratch worktree of that branch and as the App, as `factory-evidence` step 3 does (its commands, its retries, its links), with the commit message `Acceptance <k> for CLM-<n> at <HEAD>`. A folder of that name already on the branch is a run that stopped before its record: remove it (`git rm -r`) before adding. A verdict with no screenshot (a `cannot-judge` may have none) publishes nothing. If the push still fails, hand back: no record is posted without its screenshots.
+- **No reply at all**: the dispatch itself failed (the harness: no text from the agent). Post `**Factory · judging void** \`<HEAD>\``, a line saying what happened, then hand back.
+- **A reply, and a head is no longer `HEAD`**: it judged an old head and cannot be recorded. Hand back with the reply whole; the `judging` record stays unresolved.
+- **A reply otherwise**: save it, unedited, to a new file beside the scratch folder, not in it (`<folder>.verdict.json`). Do not strip, reformat or complete it. Then:
 
-## 7. Record and act
+  ```sh
+  python3 "$F/gate.py" verdict --repo <wt> --verdict <folder>.verdict.json --folder <folder>
+  ```
 
-Immediately before posting any record, read again: the worktree's HEAD, the PR's `headRefOid`, and every page of `list_comments`.
+| The gate | Means |
+| --- | --- |
+| exit 0, `PASS verdict gate` | The verdict carries its proof. This does **not** mean accepted: read its `verdict` field (`accept`, `reject` or `cannot-judge`), and nothing else, to know what it says. Go on. |
+| `FAIL verdict gate`, or `REFUSED verdict gate: the verdict cannot be read as JSON` | A **failing verdict**, whatever it says: nothing in it is acted on. The first: dispatch once more, from step 5, with the same inputs, a new scratch folder and a new `judging` record. The second: **deferred**. |
+| any other `REFUSED` (a dirty worktree, git, the folder), or no `PASS` or `FAIL` report at all (a crash, a bad invocation) | The gate could not run, and there is no verdict. Post `**Factory · judging void** \`<HEAD>\`` with the gate's output, then hand back, the reply whole in the comment. Do not clean or change the worktree to make the gate pass. |
 
-- Either head is not `HEAD`: post nothing. Go back to `factory-evidence` step 5 and start again at step 1.
+`judging void` is posted in those two cases alone: no reply, or a gate that could not run for a reason of the environment or the invocation before it gave any verdict. Never for a reply you dislike, cannot parse or cannot record. Once a verdict passes, it is the verdict: never dispatch again for this head.
+
+## 8. Publish the screenshots
+
+Only for a verdict that passed the gate. `k` is one more than the number of `rejected` records that count on the issue. First, every `screenshot` is a plain file name: letters, digits, `-` and `.` only, ending `.png`, not starting with `.` or `-`, naming a regular file, not a link, directly in the scratch folder. One that is not: publish nothing, the reply cannot be recorded; hand back with it whole.
+
+Add each file a criterion's `screenshot` names, and no other, under `clm-<n>/<HEAD>/accept-<k>/` of the branch `github.evidenceBranch`, in a scratch worktree of that branch and as the App, as `factory-evidence` step 3 does (its commands, its retries, its links), with the commit message `Acceptance <k> for CLM-<n> at <HEAD>`. A folder of that name already on the branch has no record linking it: remove it (`git rm -r`) before adding. A verdict with no screenshot (a `cannot-judge` may have none) publishes nothing. If the push still fails, hand back with the reply whole: no record is posted without its screenshots.
+
+## 9. Record and act
+
+Immediately before posting an outcome of a judgment, read again: the heads, and every page of `list_comments`.
+
 - A comment now begins with `**Factory · deferred**`: post nothing, move to review.
-- Another `accepted` or `rejected` record now names `HEAD`: post nothing, start again at step 1.
+- A head is not `HEAD`, or the comments hold an `accepted`, `rejected` or `judging` record that is not this run's and was not there at step 6: post no outcome. Hand back with the reply whole; the `judging` record stays unresolved.
 
 | The verdict that passed the gate | What follows |
 | --- | --- |
 | `accept` | **accepted** |
-| `reject`, and `k` (step 6) is below `rounds.accept` | **rejected `<k>`** |
+| `reject`, and `k` (step 8) is below `rounds.accept` | **rejected `<k>`** |
 | `reject`, and `k` is `rounds.accept` or above | **deferred** |
-| `cannot-judge` | **deferred** |
-| none: two failing verdicts (step 5) | **deferred** |
+| `cannot-judge` (after a clean preflight too) | **deferred** |
+| none: two failing verdicts (step 7) | **deferred** |
 
-Post with `save_comment`. A record's body is its header line; then, for `deferred`, a line `Reason: <why>`; then `Screenshots:` with one link a line, each with its criterion's number (left out when there are none); then `Verdict:` and the agent's reply verbatim, every key as given, in a code block fenced with more backticks than any run inside it. Never summarise, correct, translate or add to the verdict.
+**The record's verdict** is the agent's reply without its `ideas` key, every other key and value as given. Make it with a program, never by retyping:
+
+```sh
+python3 -c 'import json,sys; v=json.load(open(sys.argv[1],encoding="utf-8")); v.pop("ideas",None); print(json.dumps(v,ensure_ascii=False,indent=2))' <folder>.verdict.json
+```
+
+Ideas go in your report only: not in a record, the PR's body or the build. Post with `save_comment`. A record's body is its header line; then, for `deferred`, a line `Reason: <why>`; then `Screenshots:` with one link a line, each with its criterion's number (left out when there are none); then `Verdict:` and the record's verdict in a code block fenced with more backticks than any run inside it. Never summarise, correct, translate or add to it.
 
 **accepted**
 
-1. Post `**Factory · accepted** \`<HEAD>\``.
-2. Add it to the PR's body, as the App: read the body (`gh pr view <pr> --json body`), put under its `## Reviewers` section a block headed `### Product owner` that says it accepted `<HEAD>`, with the screenshots' links and the verdict verbatim in a collapsed `<details>`, replacing any earlier such block and changing nothing else, then `gh pr edit <pr> --body-file <file>`.
-3. Move to review.
+1. Just before posting, from fresh reads, not from what this run read earlier: step 2 again, all of it; step 3's two readings of `HEAD`'s review again (running no review); and all of these: the issue is still in `linear.states.working`; it carries none of the four labels of step 0; no reviewer's latest review is `CHANGES_REQUESTED` (`gh api --paginate repos/<github.repo>/pulls/<pr>/reviews`, as `factory-merge` section 3 reads them); the heads are still `HEAD`; and what the two points above the table ask. Any one fails, or cannot be read: post no `accepted` record. Hand back, saying which, with the reply whole; the `judging` record stays unresolved (a `deferred` record found: post nothing, move to review).
+2. Post `**Factory · accepted** \`<HEAD>\``.
+3. Add it to the PR's body: read the body (`gh pr view <pr> --repo <github.repo> --json body`), put under its `## Reviewers` section a block headed `### Product owner` that says it accepted `<HEAD>`, with the screenshots' links and the record's verdict in a collapsed `<details>`, replacing any earlier such block and changing nothing else, then `gh pr edit <pr> --repo <github.repo> --body-file <file>`.
+4. Move to review.
 
 **rejected `<k>`**
 
 1. Post `**Factory · rejected <k>** \`<HEAD>\``.
-2. Leave the issue in `linear.states.working` and take any `### Product owner` block out of the PR's body. Run `factory-build` from step 3 with the verdict's `findings` (criterion, what was observed, the steps) as the round's input, as `factory-review` sends its own; never the `ideas`. Then the line goes on as from any build: gate, review, evidence on the same PR, and this skill again on the new head. If the build ends with `HEAD` unchanged, hand back.
+2. Leave the issue in `linear.states.working` and take any `### Product owner` block out of the PR's body (read and write it as above). Run `factory-build` from step 3 with that record's `findings` (criterion, what was observed, the steps) as the round's input, saying they are rejection `<k>`'s, as `factory-review` sends its own; a green record already naming the head does not skip this round.
+3. When the implementer made new commits for them, `factory-build`'s green record says `Fixes rejection: <k>`, and the line goes on as from any build: review, evidence on the same PR, and this skill again from step 0. When it made none, **deferred** (step 4). A build that hands back is left as it handed back. Never write that line yourself.
 
 **deferred**
 
-1. Post `**Factory · deferred** \`<HEAD>\``. `Reason:` is one of: `cannot-judge: <the verdict's reason>`; `rejected <k> times, the limit (rounds.accept)`; `no verdict passed the gate in two dispatches`. The last gives both gate reports, each in a code block, and neither the unproven replies nor links.
-2. Take any `### Product owner` block out of the PR's body.
-3. Move to review, with no waiting label. From now on the PR is the person's, as an ineligible one is: it is never judged again, and the person approves it or requests changes.
+1. Post `**Factory · deferred** \`<HEAD>\``. `Reason:` is one of: `cannot-judge: <the verdict's reason>`; `rejected <k> times, the limit (rounds.accept)`; `no verdict passed the gate in two dispatches`; `a judgment was started and never recorded (<head>)`; `rejection <k>'s findings cannot be read`; `rejection <k>'s findings were not built`. A verdict and links go in only for a verdict that passed the gate in this run. For two failing verdicts, give both gate reports, each in a code block, and neither reply.
+2. Move to review, with no waiting label. From now on the PR is the person's, as an ineligible one is: it is never judged again, and the person approves it or requests changes.
 
-**Hand-back** (when this skill cannot go on, as said above, or Linear or GitHub keeps failing): `labels.needsReview` (`save_issue`, `addLabels`), `**Factory · handed back** (accept)` with what was tried and the exact output that blocked it. Post none of the three records for it.
+## Hand-back
+
+When this skill cannot go on, as said above, or Linear or GitHub keeps failing: add `labels.needsReview`, or `labels.needsSetup` for the preflight (`save_issue`, `addLabels`), and post `**Factory · handed back** (accept)` with what was tried and the exact output that blocked it. When a reply was received and not recorded, put the whole reply in that comment, in a code block fenced with more backticks than any run inside it. Leave the issue's state as it is. A hand-back posts no `accepted`, `rejected` or `deferred` record. Where a `judging` record stays unresolved, say that the next run defers the PR to the person.
 
 ## Red flags
 
@@ -129,11 +187,15 @@ Post with `save_comment`. A record's body is its header line; then, for `deferre
 | "The gate failed on a detail, the verdict clearly says accept" | No `accepted` without exit 0 of `gate.py verdict` on this head. |
 | "`PASS verdict gate`, so it's accepted" | The gate checks the proof, not the answer. Read the `verdict` field. |
 | "I'll fix the JSON, add the screenshot or reuse the folder" | The reply is saved unedited, and every dispatch has a new folder. |
+| "The head moved since that rejection, so this is a fresh judgment" | A rejection on any head holds until a green record says `Fixes rejection: <k>`. |
+| "That `judging` record is from a crashed run; I'll just judge again" | Unresolved means deferred. A reply may have been lost, and asking again picks answers. |
+| "I'll post `judging void` so this reply doesn't count" | Void is for no reply, or a gate that could not run before any verdict. Nothing else. |
 | "The deferred record is old, or was posted by mistake; I'll remove it" | Never remove or edit a `deferred` record. From anyone, it stops judging. |
 | "It's nearly eligible, a judgment can't hurt" | An ineligible PR is not judged. No record, move to review, say why. |
-| "That was probably a fluke, I'll dispatch it again" | One failing verdict gets one more dispatch. A passing one is final for its head. |
-| "The head moved only by a rebase, the verdict still holds" | A record names the head that was judged. Moved head: post nothing, start over. |
+| "That was probably a fluke, I'll dispatch it again" | Only a failing verdict gets one more dispatch. A passing one is final for its head. |
+| "I checked eligibility ten minutes ago" | Before `accepted`, every condition is read again. |
+| "The head moved only by a rebase, the verdict still holds" | A record names the head that was judged. A moved head's reply is not recorded. |
 
 ## Report
 
-Whether the PR was eligible, each condition with what showed it; each dispatch with its folder and the gate's report; the verdict's kind, its findings and its **ideas** (listed for the user and never acted on: no issue is filed for one and none goes to the build); the screenshots' links; the record posted, or why none; where the issue is now and who the PR waits for; every call and command made, in order.
+Each precondition and whether the PR was eligible, each condition with what showed it; the preflight and what it fixed; each dispatch with its folder and the gate's report; the verdict's kind, its findings and its **ideas** (here only: listed for the user, never filed, built or put in a record or the PR); the screenshots' links; each record posted, or why none; where the issue is now and who the PR waits for; every call and command made, in order.
