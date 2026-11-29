@@ -857,6 +857,81 @@ fn signing_out_stops_syncing_but_keeps_the_marks_and_disabling_clears_them() {
 }
 
 #[test]
+fn signed_out_from_the_server_on_a_pull_stops_syncing_and_keeps_the_work_waiting() {
+    hub::reset();
+    let (mut ports, _, storage, scheduler) = test_ports_with_time();
+    let work = Rc::new(FakeWorkSync::default());
+    ports.work = work.clone();
+    storage.set_now(T0);
+    let store = CityStore::sample(first(&ports.storage));
+    let widen = |by: i32| {
+        let mut s = store.open().street_editor(1, 0).unwrap().snapshot();
+        s.segments[0].width_mm -= by;
+        s.segments[1].width_mm += by;
+        assert!(store.write_street(1, s));
+        store.open().street_record(1).unwrap().0
+    };
+    let key = widen(100);
+    let vm = SyncVm::new(ports.clone(), crate::i18n_for(Locale::En));
+    vm.known(&ada());
+    // the session ended meanwhile: the server says nobody is signed in
+    assert!(work.answer(WorkReply::Page(Err(WorkError::SignedOut))));
+    assert_eq!(vm.status(), Status::Off);
+    assert_eq!(vm.status_text(), None);
+    assert!(work.calls().is_empty(), "no push followed the refusal: {:?}", work.calls());
+    // signed out: a later edit is marked, not scheduled
+    widen(50);
+    assert_eq!(scheduler.pending(), 0, "nothing is scheduled once signed out");
+    assert!(model::open(&*storage).unwrap().has_pending(&|_| true), "the work still waits to be sent");
+    assert!(local::read(&ports.storage, &street_id(&key)).is_some(), "the browser's work stays");
+}
+
+#[test]
+fn signed_out_from_the_server_on_a_push_stops_syncing_and_keeps_both_places_waiting() {
+    let (work, _, storage, scheduler, vm, ports) = two_waiting_places();
+    assert!(work.answer(WorkReply::Pushed(Err(WorkError::SignedOut))));
+    assert_eq!(vm.status(), Status::Off);
+    assert_eq!(vm.status_text(), None);
+    assert!(work.calls().is_empty(), "no retry, one at a time or otherwise: {:?}", work.calls());
+    let doc = model::open(&*storage).unwrap();
+    assert_eq!(doc.records.len(), 2);
+    assert!(doc.records.values().all(|e| e.pending && !e.blocked), "both places still wait, neither is blocked");
+    let store = CityStore::sample(first(&ports.storage));
+    let mut s = store.open().street_editor(1, 0).unwrap().snapshot();
+    s.segments[0].width_mm -= 50;
+    s.segments[1].width_mm += 50;
+    assert!(store.write_street(1, s));
+    assert_eq!(scheduler.pending(), 0, "nothing is scheduled once signed out");
+    scheduler.advance(10_000);
+    assert!(work.calls().is_empty(), "nothing more is asked of the server: {:?}", work.calls());
+}
+
+#[test]
+fn a_sync_document_from_a_newer_cityloom_pauses_the_sync_leaves_it_alone_and_is_said_once() {
+    hub::reset();
+    let server = ServerSim::new();
+    let d = device(&server, T0);
+    let newer = r#"{"version":99,"user":"ada","records":{"street/w1":{"from":"the future"}}}"#;
+    d.storage.remember(model::SYNC_KEY, newer);
+    edit_street(&d, 1, 100);
+    d.vm.known(&ada());
+    assert_eq!(d.vm.status(), Status::Paused);
+    assert_eq!(d.vm.status_text().as_deref(), Some("Syncing is paused"));
+    assert_eq!(
+        d.announcer.take(),
+        [
+            "Syncing is paused: some of the work saved in this browser was written by a newer version of CityLoom or cannot be read, so it is neither sent nor changed."
+        ]
+    );
+    d.vm.refresh();
+    assert!(d.announcer.take().is_empty(), "said once");
+    assert_eq!(d.vm.status(), Status::Paused);
+    assert_eq!(d.storage.recall(model::SYNC_KEY).as_deref(), Some(newer), "the newer document is neither read nor replaced");
+    assert!(server.calls.borrow().is_empty(), "the server is never called: {:?}", server.calls.borrow());
+    assert!(server.live().is_empty());
+}
+
+#[test]
 fn stopping_releases_a_request_queued_behind_a_run_that_is_going() {
     use crate::shared::ports::test_ports_full;
     hub::reset();
