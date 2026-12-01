@@ -530,7 +530,6 @@ fn tray_html(locale: Locale) -> String {
     })
 }
 
-
 /// The opening tag of the element with `id` in `html`.
 fn tag_of(html: &str, id: &str) -> String {
     let at = html.find(&format!("id=\"{id}\"")).unwrap_or_else(|| panic!("no #{id}: {html}"));
