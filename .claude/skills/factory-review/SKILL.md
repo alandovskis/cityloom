@@ -11,7 +11,7 @@ Reviews one green CityLoom branch with the `reviewer` agent, which reads the dif
 
 1. Find the round: `k` is one more than the number of `**Factory · review <k>: findings**` records posted on the issue since the later of two records: the latest `rejected` record (`**Factory · rejected <k>**`) and the latest `review` record that is a `pass`, each among those that count by `factory-triage`, **Whose records count**; all the `findings` records when there is neither (later and since by `createdAt`, every page of `list_comments`). A `pass` record takes up no round, and both a pass and a rejection start the count again, so a head that needs a new review after a pass (a rebase, the `merge` agent's commit) gets round 1. The same `k` can therefore be on several records: the latest record is the newest by `createdAt`, never the one with the highest `k`. If `k` is above `rounds.review`, hand back: the review did not converge.
 2. The head must be the one the latest green record names (`git -C <wt> rev-parse HEAD`); otherwise the branch is not green yet: go back to `factory-build` step 4 (docs flow: step D2; tests flow: step T2).
-3. Dispatch the `reviewer` agent with `<wt>`, `BASE=$(git -C <wt> merge-base HEAD origin/main)`, the head, the flow, the issue's key, title, description and comments, and the plan; in the tests flow, also the tests record's full report (which faults each test caught). When the green record of the head holds a line `Conflict resolution: \`<old>\` onto \`<new>\`` (`factory-build`, **Resolving a conflict**), also say that this is a conflict resolution, and give `<old>`, `<new>` and the output of `git -C <wt> range-diff <old base>..<old> <new>..<head>`, `<old base>` being `git -C <wt> merge-base <old> <new>`. Do not pass anything the implementer, the test-writer, the writer or the resolve agent said (that record's `conflicts` and `notes` included), and do not review the change yourself.
+3. Dispatch the `reviewer` agent with `<wt>`, `BASE=$(git -C <wt> merge-base HEAD origin/main)`, the head, the flow, the issue's key, title, description and comments, and the plan; in the tests flow, also the tests record's full report (which faults each test caught). Find out whether a resolution review is owed for the head (**When a resolution review is owed**). When it is, also say that this is a conflict resolution, and give `<old>`, `<new>` and the output of `git -C <wt> range-diff <old base>..<old> <new>..<head>`, `<old base>` being `git -C <wt> merge-base <old> <new>`. Do not pass anything the implementer, the test-writer, the writer or the resolve agent said (the `conflicts` and `notes` of a resolution's records included), and do not review the change yourself.
 4. Record and act:
    - `pass`: post `**Factory · review <k>: pass** \`<head>\``, then the stored-data line (below), then the `testNotes` if there are any. The issue goes on to `factory-evidence`.
    - `findings`: post `**Factory · review <k>: findings** \`<head>\``, then the stored-data line (below), then the findings as a list (file and line, defect, why, fix) and the `testNotes`. Then run `factory-build` from step 3 (docs flow: step D1; tests flow: step T1) with the findings as the round's input: the implementer (or the writer, or the test-writer) fixes them, the gate runs again and pushes, and this skill runs again on the new head.
@@ -22,6 +22,24 @@ Reviews one green CityLoom branch with the `reviewer` agent, which reads the dif
 **Hand-back**: `labels.needsReview`, `**Factory · handed back** (review)` with the last round's findings. A person decides whether the findings stand.
 
 `testNotes` never go to the implementer, who may not change a test: they are for whoever reads the PR before approving it, and the evidence station copies them into the PR's Unknowns. In the tests flow the tests are the change: a weak test is a finding, sent to the test-writer, not a `testNotes` line.
+
+## When a resolution review is owed
+
+A head that got past a conflict with `main` is reviewed as a conflict resolution before anything else takes it. This is read from the history and the `review` records alone, never from another record or from what an agent said, so a run stopped at any point reads the same. It is the one definition: wherever a resolution review is said to be owed, or not, this decides.
+
+`<head>` is the head in question (a PR's head, or the worktree's `HEAD`). `<passed>` is the sha in the first line of the newest (by `createdAt`) `**Factory · review <k>: pass**` record that counts (`factory-triage`, **Whose records count**; every page of `list_comments`). No such record: the head has never passed a review, and the review it needs is an ordinary one. `<passed>` is `<head>`: no resolution review is owed. Otherwise, three commands in order. A pushed or reviewed commit stays in the main checkout's objects for a while after its branch has moved past it; the second fetches it by its sha when it is gone (a PR's head not yet here comes with `git -C "$CLAUDE_PROJECT_DIR" fetch -q origin refs/pull/<pr>/head`):
+
+```sh
+git -C "$CLAUDE_PROJECT_DIR" fetch -q origin; echo "fetch $?"
+git -C "$CLAUDE_PROJECT_DIR" cat-file -e '<passed>^{commit}' 2>/dev/null || git -C "$CLAUDE_PROJECT_DIR" fetch -q origin <passed>
+if onto=$(git -C "$CLAUDE_PROJECT_DIR" merge-base <head> origin/<github.base>); then echo "onto $onto"; python3 "$CLAUDE_PROJECT_DIR/.claude/factory/batch.py" conflicts --repo "$CLAUDE_PROJECT_DIR" --ours "$onto" --theirs <passed>; echo "exit $?"; else echo "no merge base"; fi
+```
+
+It asks whether the reviewed head conflicts with the `main` commit that `<head>` now stands on. The first command must print `fetch 0` (a lock error is waited out: README, **Side by side**); then:
+
+- `onto <sha>`, then paths, then `exit 1`, with no `Traceback`: **a resolution review is owed**: `<head>` stands on a `main` that the reviewed head conflicts with. `<old>` is `<passed>`, `<new>` the `onto` sha. It stays owed on every later head, through the fixes of its findings too, until a review passes.
+- `onto <sha>`, then `clean`, then `exit 0`: none is owed. A rebase that met the version line alone reads so, and so does a head not yet rebased.
+- Anything else (`exit 2` with `REFUSED <why>`, as when `<passed>` cannot be had; a `Traceback`; `no merge base`; a failed fetch): it cannot be told, and it is never read as none owed: run no station on the PR, and hand back with the output.
 
 ## Reading `Changes stored data:`
 

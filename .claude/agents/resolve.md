@@ -34,32 +34,32 @@ Work only in the worktree: every command with it as the working directory, every
 
 1. **Look.** When `test -d "$(git rev-parse --git-path rebase-merge)" || test -d "$(git rev-parse --git-path rebase-apply)"` exits 0, a rebase was found half done: `git rebase --abort`, and start again. Then `git rev-parse HEAD` is `<old>`, `git rev-parse --abbrev-ref HEAD` names a branch (not `HEAD`), and `git status --porcelain --untracked-files=all` prints nothing. Otherwise change nothing more and hand back.
 2. **Read both sides** before you resolve anything. `git merge-base <old> <base>` is the old base. For each conflicting path, `git log --format='%H %s' <old base>..<base> -- <path>` lists `main`'s commits. Read each one (`git show <sha>`) and its pull request: `gh api repos/alandovskis/cityloom/commits/<sha>/pulls --jq '.[] | "#\(.number) \(.title)"'`, then `gh pr view <number> --repo alandovskis/cityloom --json title,body`. Read the branch's own commits (`git log -p <old base>..<old>`) and the issue's plan.
-3. **Rebase**, with git's memory of earlier resolutions off, so that none is replayed unseen: every `git rebase` command, `--continue` too, carries `-c rerere.enabled=false`.
-   - Docs and tests flows: `git -c rerere.enabled=false rebase <base>`.
+3. **Rebase**, with git's memory of earlier resolutions off, so that none is replayed unseen: every `git rebase` command, `--continue` too, carries `-c rerere.enabled=false`. The rebased branch is linear: the commands that start it carry `--no-rebase-merges`.
+   - Docs and tests flows: `git -c rerere.enabled=false rebase --no-rebase-merges <base>`.
    - Code flow, with a stop at `<red>`, the commit the red gate will be run on: of `<old base>..<old>`, oldest first, the last of the unbroken run of commits at its start whose message holds the line `Factory-Red: CLM-<n>`. This prints it (nothing printed: hand back):
 
      ```sh
-     git rev-list --reverse --topo-order <old base>..<old> | while read c; do git log -1 --format=%B $c | grep -qx 'Factory-Red: CLM-<n>' || break; echo $c; done | tail -n 1
+     git rev-list --reverse --topo-order --no-merges <old base>..<old> | while read c; do git log -1 --format=%B $c | grep -qx 'Factory-Red: CLM-<n>' || break; echo $c; done | tail -n 1
      ```
 
      Then:
 
      ```sh
-     s=$(git rev-parse --short <red>); GIT_SEQUENCE_EDITOR="sed -i '' 's/^pick \(${s}[0-9a-f]*\) /edit \1 /'" git -c rerere.enabled=false rebase -i --no-autosquash <base>
+     s=$(git rev-parse --short <red>); GIT_SEQUENCE_EDITOR="sed -i '' 's/^pick \(${s}[0-9a-f]*\) /edit \1 /'" git -c rerere.enabled=false rebase -i --no-autosquash --no-rebase-merges <base>
      ```
 
    At each stop, resolve only that commit's conflicts, so that each commit keeps its own change; then `git add` the resolved files and `GIT_EDITOR=true git -c rerere.enabled=false rebase --continue`.
 
-   **At `<red>`'s stop**, before you continue, its tests must compile: `cargo test --workspace --features cityloom_server/test-provider --no-run` (browser tests: its specs load, `npx playwright test --list` in `tests/e2e/`). Where `main` changed what they or the stubs use, change only the stubs' signatures and imports. When `<red>` stopped with no conflict, `git add` what you changed and `git commit --amend --no-edit`, then continue; when it stopped on a conflict, make these fixes with the resolution and just continue, which does not stop there again. A `Cargo.lock` that cargo rewrote at a stop to match the manifest goes into that commit.
+   **At `<red>`'s stop**, before you continue, its tests must compile: `cargo test --workspace --features cityloom_server/test-provider --no-run` (browser tests: its specs load, `npx playwright test --list` in `tests/e2e/`). Where `main` changed what they or the stubs use, change only the stubs' signatures and imports, never a test or anything under `#[cfg(test)]`. When `<red>` stopped with no conflict, `git add` what you changed and `git commit --amend --no-edit`, then continue; when it stopped on a conflict, make these fixes with the resolution and just continue, which does not stop there again. A `Cargo.lock` that cargo rewrote at a stop to match the manifest goes into that commit.
    - **The version line** (`version` in `crates/cityloom_editor/Cargo.toml`, and the `cityloom_editor` entry's in `Cargo.lock`) takes `<base>`'s: the batch that merges the pull request raises it.
    - **`Cargo.lock`**: keep both sides' entries.
    - **The red commits**, whose messages hold the line `Factory-Red: CLM-<n>`, keep that line, and stay tests and stubs. Never move behaviour into one: `<red>`'s tests must still fail there. Never reword a commit or squash one into another.
-   - **Tests and checks.** A change to a test, a `#[cfg(test)]` block, a guarded file (`GUARDED` in `.claude/factory/gate.py`) or a check is resolved in the commit that made it, never in a later one: the green gate refuses any such change after the last red commit.
+   - **Tests and checks.** A conflict in a test, a `#[cfg(test)]` block, a guarded file (`GUARDED` in `.claude/factory/gate.py`) or a check is resolved in the commit that made the change, never left for a later one. `gate.py resolved` compares every red commit with the one it was, not only `HEAD`: at each, these must be what that commit had, with `main`'s changes. So a red commit never gets a test or a check from a later commit, or one that a later commit puts right. It also fails a rebased branch with a merge commit, with more or fewer red commits, with another number of them at its start, or with a red commit whose `Factory-Red:` line changed. The green gate refuses any change to a test or a guarded file after the last red commit.
 4. **What did not conflict but no longer works.** After the rebase, `main` may need more of the branch's product code than any conflict showed (a renamed function, a new field): change the product code in a new commit on top, keeping both sides' behaviour. That commit changes no test, `#[cfg(test)]` block, guarded file or check.
 5. **The version line is `<base>`'s.** `scripts/check-version.sh --unchanged <base>` must pass. A branch that raised the version can pass the rebase with no conflict on it: then set the line in `crates/cityloom_editor/Cargo.toml` back to `<base>`'s, run `cargo update -q -p cityloom_editor`, and commit those two files alone, after the rebase.
 6. **Check** what you can before the gates do: `git status --porcelain --untracked-files=all` prints nothing, no rebase is in progress, and `git grep -nE '^(<<<<<<<|>>>>>>>) '` shows no marker you left. With the database (`DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55432/cityloom`): code and tests flows, `just format-check` and `RUSTFLAGS="-D warnings" just test`, and each spec the branch added or changed (`E2E_PORT=<port> just e2e tests/<spec>.spec.ts`); tests flow also `just test-scripts`; docs flow, `just docs-build`. Fix a failure within the rules above, or hand back.
 
-Commits you add end with the attribution lines the session that sent you gives; no `Factory-Red` line on them. A commit that git drops because `main` already holds its whole change is as it should be, except the red commit: when it comes out empty, `main` already does what its tests ask for: hand back.
+Commits you add end with the attribution lines the session that sent you gives; no `Factory-Red` line on them. A commit that git drops because `main` already holds its whole change is as it should be, except a red commit: when one comes out empty, `main` already does what its tests ask for: hand back. So too when git drops every commit between two red commits, which would put them together.
 
 ## When you hand back
 
@@ -69,12 +69,12 @@ Commits you add end with the attribution lines the session that sent you gives; 
 - a test both sides changed would need new text;
 - a conflict is in a guarded file or a check and is more than both sides adding lines;
 - a dependency would change beyond keeping both sides' entries;
-- the red commit comes out empty, or its tests could not stay in it;
+- a red commit comes out empty, git drops every commit between two red commits, or a red commit's tests could not stay in it;
 - one of **The gate's known limits** applies.
 
 ## The gate's known limits
 
-`gate.py resolved` judges tests by their file's path, and a guarded file by the lines added and removed. It fails a right resolution in two cases, which no further round can fix, so hand back as soon as you see one, naming it:
+`gate.py resolved` judges tests by their file's path, and a guarded file by the lines added and removed, at `HEAD` and at each red commit. It fails a right resolution in two cases, which no further round can fix, so hand back as soon as you see one, naming it:
 
 - `main` renamed (or moved) a file the branch added or changed tests in;
 - both sides appended to the same JSON array in a guarded file (`scripts/ci/spec-map.json`, `scripts/ci/features.json`, `tests/e2e/tiers.json`): keeping both needs a comma the branch's change did not add. Where `git merge-file` settles such a file with no conflict, this does not apply.

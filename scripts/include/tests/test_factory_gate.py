@@ -2445,6 +2445,156 @@ class ResolvedGate(unittest.TestCase):
                 self.build({"web/app.css": "b {}\n"}, {"web/other.css": "c {}\n"}, {TOML: text, "web/app.css": "b {}\n"})
                 self.assert_refused(self.base, self.old, "tomllib")
 
+    # ---- the red commits ------------------------------------------------------------------------------------------
+
+    RED = "Tests\n\nFactory-Red: CLM-1\n\nCo-Authored-By: T <t@example.invalid>"
+
+    def chain(self, parent: str, *steps: tuple) -> list[str]:
+        """Commits one on the other from `parent`, each step its change and its message; each one's sha."""
+        made = []
+        for change, message in steps:
+            parent = self.side(parent, change, message)
+            made.append(parent)
+        return made
+
+    def rebased(self, branch: list[tuple], main: dict, resolution: list[tuple]) -> tuple[list[str], list[str], list[str]]:
+        """The branch's commits and the resolution's, each a chain, and the gate's problems; with the two chains."""
+        was = self.chain(self.old_base, *branch)
+        self.old = was[-1]
+        self.base = self.side(self.old_base, main, "main")
+        now = self.chain(self.base, *resolution)
+        return was, now, self.resolved()
+
+    # A branch the review rejected once: tests, code, then tests that rewrite the first one and add another, and code.
+    MINE = a_test("mine", "check(3);")
+    REWRITTEN = a_test("mine", "check(6);")
+    MORE = a_test("more", "check(7);")
+    THEIRS = a_test("theirs", "check(4);")
+
+    def rejected_once(self, *theirs: str) -> list[tuple]:
+        """That branch; with `theirs`, as rebased over main's tests."""
+        stub, done = "pub fn keep() { todo!() }\n", "pub fn keep() {}\npub fn add() {}\n"
+        return [
+            ({STREET: street(KEEPS, *theirs, self.MINE, product=stub)}, self.RED),
+            ({STREET: street(KEEPS, *theirs, self.MINE, product=done)}, "Code"),
+            ({STREET: street(KEEPS, *theirs, self.REWRITTEN, self.MORE, product=done)}, self.RED),
+            ({STREET: street(KEEPS, *theirs, self.REWRITTEN, self.MORE, product=done + "pub fn more() {}\n")}, "More code"),
+        ]
+
+    def at_red(self, now: str, was: str, problem: str) -> str:
+        return f"red commit {now[:12]} (was {was[:12]}): {problem}"
+
+    def test_a_later_red_commit_may_rewrite_an_earlier_ones_test(self):
+        main = {STREET: street(KEEPS, self.THEIRS)}
+        _, _, found = self.rebased(self.rejected_once(), main, self.rejected_once(self.THEIRS))
+        self.assertEqual(found, [])
+
+    def test_a_red_commit_with_another_test_that_a_later_commit_restores_fails(self):
+        branch = self.rejected_once()
+        for restored_by in (1, 2):
+            with self.subTest(restored_by=restored_by):
+                self.setUp()
+                resolution = self.rejected_once(self.THEIRS)
+                bogus = a_test("mine", "panic!();")
+                for at in range(restored_by):
+                    files, message = resolution[at]
+                    resolution[at] = ({STREET: files[STREET].replace(self.MINE, bogus)}, message)
+                was, now, found = self.rebased(branch, {STREET: street(KEEPS, self.THEIRS)}, resolution)
+                problems = (self.unlike(STREET, "mine"), self.differs(STREET))  # the test, and the block that holds it
+                self.assertEqual(found, [self.at_red(now[0], was[0], p) for p in problems])
+
+    def test_a_red_commit_with_other_test_code_or_checks_that_a_later_commit_restores_fails(self):
+        failing = "    fn check(n: u8) {\n        panic!();\n    }\n"
+        for path, spoilt in (
+            (STREET, street(KEEPS, self.MINE, helper=failing)),
+            (GUARD, guard("street", "map")),
+        ):
+            with self.subTest(path):
+                self.setUp()
+                tests, code = {STREET: street(KEEPS, self.MINE)}, {"web/app.css": "b {}\n"}
+                restored = {path: self.START[path] if path == GUARD else tests[STREET]}
+                was, now, found = self.rebased(
+                    [(tests, self.RED), (code, "Code")],
+                    {"web/other.css": "c {}\n"},
+                    [({**tests, path: spoilt}, self.RED), ({**code, **restored}, "Code")],
+                )
+                self.assertEqual(found, [self.at_red(now[0], was[0], self.differs(path))])
+
+    def test_a_red_commit_added_or_gone_fails(self):
+        branch = self.rejected_once()
+        files = [change for change, _ in branch]
+        cases = {
+            "gone": ([branch[0], branch[1], (files[2], "Tests"), branch[3]], 1),
+            "added": ([branch[0], (files[1], self.RED), branch[2], branch[3]], 3),
+        }
+        for case, (resolution, count) in cases.items():
+            with self.subTest(case):
+                self.setUp()
+                _, _, found = self.rebased(branch, {"web/other.css": "c {}\n"}, resolution)
+                self.assertEqual(found, [f"the history has {count} red commits, and had 2 before the rebase"])
+
+    def test_a_red_commit_that_names_another_issue_fails(self):
+        branch = self.rejected_once()
+        resolution = list(branch)
+        resolution[0] = (branch[0][0], self.RED.replace("CLM-1", "CLM-2"))
+        was, now, found = self.rebased(branch, {"web/other.css": "c {}\n"}, resolution)
+        self.assertEqual(found, [self.at_red(now[0], was[0], "its Factory-Red line is not the one it had")])
+
+    def test_another_number_of_red_commits_at_the_start_fails(self):
+        # The red gate runs at the last of them: with fewer there, the later ones' tests would not be the ones it runs.
+        first = ({STREET: street(KEEPS, self.MINE)}, self.RED)
+        second = ({STREET: street(KEEPS, self.REWRITTEN)}, self.RED)
+        code, between = ({"web/app.css": "b {}\n"}, "Code"), ({"web/extra.css": "d {}\n"}, "Between")
+        for case, (branch, resolution, now_at, was_at) in {
+            "a commit put between them": ([first, second, code], [first, between, second, code], 1, 2),
+            "the commit between them gone": ([first, between, second, code], [first, second, code], 2, 1),
+        }.items():
+            with self.subTest(case):
+                self.setUp()
+                _, _, found = self.rebased(branch, {"web/other.css": "c {}\n"}, resolution)
+                self.assertEqual(
+                    found, [f"the history starts with {now_at} red commits, and started with {was_at} before the rebase"]
+                )
+
+    def test_a_dropped_commit_that_is_not_red_passes(self):
+        branch = self.rejected_once()
+        bumped = branch[:2] + [({TOML: toml("0.1.1")}, "Raise"), ({TOML: toml(), **branch[2][0]}, self.RED), branch[3]]
+        _, _, found = self.rebased(bumped, {"web/other.css": "c {}\n"}, branch)
+        self.assertEqual(found, [])
+
+    def test_a_merge_commit_in_the_resolution_fails(self):
+        branch = [({STREET: street(KEEPS, self.MINE)}, self.RED), ({"web/app.css": "b {}\n"}, "Code")]
+        self.old = self.chain(self.old_base, *branch)[-1]
+        self.base = self.side(self.old_base, {"web/other.css": "c {}\n"}, "main")
+        red, code = self.chain(self.base, *branch)
+        git(self.repo, "checkout", "-q", "--detach", red)
+        git(self.repo, "merge", "-q", "--no-ff", "-m", "Merge", code)
+        merge = git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(self.resolved(), [f"{merge[:12]}: a merge commit, which a rebase does not make"])
+
+    def test_a_branch_that_had_merged_main_into_itself_passes_rebased_flat(self):
+        # Before the merge the first red commit stands on the old base; after it, the second on main's first commit.
+        red = ({STREET: street(KEEPS, self.MINE)}, self.RED)
+        first = self.chain(self.old_base, red, ({"web/app.css": "b {}\n"}, "Code"))
+        theirs = {STREET: street(KEEPS, self.THEIRS)}
+        early = self.side(self.old_base, theirs, "main")
+        git(self.repo, "checkout", "-q", "--detach", first[-1])
+        subprocess.run(["git", "merge", "-q", "--no-ff", "--no-commit", early], cwd=self.repo, capture_output=True)
+        (self.repo / STREET).write_text(street(KEEPS, self.THEIRS, self.MINE), encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "Merge main")
+        merged = git(self.repo, "rev-parse", "HEAD")
+        later = {STREET: street(KEEPS, self.THEIRS, self.REWRITTEN)}
+        self.old = self.side(merged, later, self.RED)
+        self.base = self.side(early, {"web/other.css": "c {}\n"}, "more of main")
+        self.chain(
+            self.base,
+            ({STREET: street(KEEPS, self.THEIRS, self.MINE)}, self.RED),
+            ({"web/app.css": "b {}\n"}, "Code"),
+            (later, self.RED),
+        )
+        self.assertEqual(self.resolved(), [])
+
     # ---- what is refused ------------------------------------------------------------------------------------------
 
     def assert_refused(self, base: str, old: str, why: str) -> None:

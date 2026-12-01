@@ -138,6 +138,10 @@ A run stopped between the first and the second leaves `HEAD` on a `resolve-set-a
 4. `git -C "$CLAUDE_PROJECT_DIR" fetch -q origin`, then `git -C "$CLAUDE_PROJECT_DIR" fetch -q origin refs/pull/<pr>/head`. **`<old>`** is the PR's head, read now, before any agent is dispatched: `gh pr view <pr> --repo <github.repo> --json headRefOid --jq .headRefOid`. **`<new>`**, the new base, is `git -C <wt> rev-parse origin/<github.base>`. Keep both for the whole resolution: never take either from the agent, and never read them again.
 5. The worktree's `HEAD` is `<old>`. When it is not: `git -C <wt> merge-base --is-ancestor <old> HEAD` exit 0 (commits the PR does not have), or `git -C <wt> merge-base --is-ancestor HEAD <old>` exit 0 (someone else pushed to the branch): hand back, naming the commits. Both exit 1 (a rewrite a stopped run left): **restore**.
 6. The conflict is still there: `python3 "$F/batch.py" conflicts --repo "$CLAUDE_PROJECT_DIR" --ours <new> --theirs <old>; echo "exit $?"`. Paths, then `exit 1`, with no `Traceback`: go on with them. `clean`, then `exit 0`: there is nothing to resolve: `factory-evidence` step 5. Anything else: leave the issue and report the output.
+7. **The reviewed head conflicts too.** The review the resolution is owed is read from `<passed>`, the last head a review passed (`factory-review`, **When a resolution review is owed**), so it is seen only when that head conflicts with `<new>`: `python3 "$F/batch.py" conflicts --repo "$CLAUDE_PROJECT_DIR" --ours <new> --theirs <passed>; echo "exit $?"` (`<passed>` fetched, when it is gone, as that section says; not run when `<passed>` is `<old>`, which item 6 has shown to conflict).
+   - Paths, then `exit 1`, with no `Traceback`, or `<passed>` is `<old>`: R2.
+   - `clean`, then `exit 0` (the conflict is only with commits no review has passed), or no review pass counts: have `<old>` reviewed before it is rewritten: `factory-review`, after the flow's gate when no green (docs flow: `docs`; tests flow: `tests`) record names `<old>` (step 4, D2 or T2). A `pass` makes `<passed>` `<old>`: R2. Findings go where `factory-review` sends them, and this resolution ends there: a later pass resolves.
+   - Anything else: hand back with the output.
 
 ### R2. The `Release:` line
 
@@ -167,7 +171,7 @@ Dispatch the `resolve` agent with `<wt>`, the issue's key, title, description an
 
 ### R4. The resolved gate
 
-It reads Cargo manifests with `tomllib`, so run it with Python 3.11 or later where there is one (this command picks one; without any, the gate runs and refuses what it cannot read). `<old>` and `<new>` are R1's:
+It judges the history, never the agent's word. It holds `HEAD` to both sides: every test, the guarded files, the `#[cfg(test)]` code and the checks, no conflict marker, and the base's version line. It also holds every red commit (one with a `Factory-Red:` line), since the red gate runs at one and the green gate compares from the last: the branch has no merge commit; as many red commits as before the rebase, and as many at its start; and each, in order, has the same `Factory-Red:` line and the tests, guarded files, test code and checks the one it was had, with `main`'s changes. So a red commit cannot hold another test that a later commit puts back. It holds no other commit. It reads Cargo manifests with `tomllib`, so run it with Python 3.11 or later where there is one (this command picks one; without any, the gate runs and refuses what it cannot read). `<old>` and `<new>` are R1's:
 
 ```sh
 PY=; for p in python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 python3.14 python3.13 python3.12 python3.11; do "$p" -c 'import tomllib' 2>/dev/null && { PY=$p; break; }; done; "${PY:-python3}" "$F/gate.py" resolved --repo <wt> --base <new> --old <old>
@@ -205,14 +209,14 @@ git -C <wt> -c credential.helper= -c 'credential.helper=!f() { echo username=x-a
 
 Refused, by git, GitHub or a hook: **restore**, then hand back with the output. Nothing was pushed: never push with `--force`, and never try another form.
 
-Then post the records at once. Each green, docs or tests record here holds, under its header (and, for a green record, directly under any `Fixes rejection:` lines, carried by **The `Fixes rejection:` lines**), the line `Conflict resolution: \`<old>\` onto \`<new>\``, then its gate's report, then the agent's `conflicts` and `notes`.
+Then post the records at once. Each green, docs or tests record here holds, under its header (and, for a green record, directly under any `Fixes rejection:` lines, carried by **The `Fixes rejection:` lines**), its gate's report, then that this is a conflict resolution from `<old>` onto `<new>`, with the agent's `conflicts` and `notes`. Nothing reads that: a run stopped here, before or between the records, still owes the review (`factory-review`, **When a resolution review is owed**).
 
 - Code flow: when `<red'>` is also the last commit with the trailer, first `**Factory · red** \`<red'>\`` with the red gate's report. When it is not, post no red record (it would be taken for the green gate's `--red`): the red gate's report goes in the green record. Then `**Factory · green** \`<HEAD sha>\``.
 - Docs flow: `**Factory · docs** \`<HEAD sha>\``. Tests flow: `**Factory · tests** \`<HEAD sha>\``, with the full report.
 
 ### R7. Review, evidence, approval
 
-Run `factory-review` on the new head: the record's `Conflict resolution:` line makes it a review of a conflict resolution. Its findings go to the flow's usual agent, as from any review. Once it passes, `factory-evidence` from step 1, which updates the PR and, in its step 5, has the `merge` agent prepare it and runs `factory-accept`. The issue returns to `linear.states.review` there and needs a new approval, a person's or the product owner's, by the same rules as any head.
+Run `factory-review` on the new head: it finds from the history that a resolution review is owed (**When a resolution review is owed**). Its findings go to the flow's usual agent, as from any review. Once it passes, `factory-evidence` from step 1, which updates the PR and, in its step 5, has the `merge` agent prepare it and runs `factory-accept`. The issue returns to `linear.states.review` there and needs a new approval, a person's or the product owner's, by the same rules as any head.
 
 **Hand-back**: `labels.needsReview` (`save_issue`, `addLabels`), `**Factory · handed back** (build)` with the station, the round, and the exact output that blocked it. The worktree and its commits stay as they are.
 

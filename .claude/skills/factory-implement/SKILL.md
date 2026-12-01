@@ -15,7 +15,7 @@ README, **Before a pass**, steps 1 to 5: the configuration, the App's token, `gi
 
 ## 1. Read where everything is
 
-List the team's issues in `linear.states.working` that have a `**Factory · plan**` record. For each, read its labels and comments and its worktree, and place it by README **Where an issue is** (steps 2 to 8), with the two places of section 2's table that concern a conflict with `main` (**The trial merge**). Leave alone those waiting for a person (step 2). Write the list down before acting: key, worktree, port, place, what it waits for.
+List the team's issues in `linear.states.working` that have a `**Factory · plan**` record. For each, read its labels and comments and its worktree, and place it by README **Where an issue is** (steps 2 to 8), with what section 2 adds about a conflict with `main` (**The trial merge**, and the resolution review). Leave alone those waiting for a person (step 2). Write the list down before acting: key, worktree, port, place, what it waits for.
 
 ## 2. Issues in flight
 
@@ -32,9 +32,11 @@ Every issue that waits for no person runs down the line at once, each on its own
 | reviewed and passed at the head, no PR | `factory-evidence` |
 | PR open and issue in `linear.states.working`: rejected, not built (README **Where an issue is**, step 3a) | `factory-build`, **A rejection round** |
 | the same: review findings at the head (3b) | `factory-build` step 3 with them (docs flow: D1; tests flow: T1) |
-| the same: a review owed (3c), which a conflict resolution not yet reviewed is too: the green (docs flow: `docs`; tests flow: `tests`) record at the head holds a `Conflict resolution:` line and no `review` record names the head | `factory-review`, or `factory-build`'s gate first when no green record names the head; then `factory-evidence` from step 1 |
+| the same: a review owed (3c), a resolution review among them (`factory-review`, **When a resolution review is owed**: ask it of every PR that reaches this row, whatever records are at the head) | `factory-review`, or `factory-build`'s gate first when no green record names the head; then `factory-evidence` from step 1 |
 | factory PR open, issue in `linear.states.working`, none of the three rows above, and **The trial merge** shows a conflict (its PR approved or not) | `factory-build`, **Resolving a conflict** |
 | the same: none of those (3d), an accepted PR not yet moved, an unfinished judgment and a deferred PR among them | `factory-evidence` step 5 (the `merge` agent, the gate and the evidence if the head needs them, then `factory-accept`) |
+
+**An open factory PR is placed by the five rows for it alone**, the first that holds, in their order. The rows above them are for a branch with no open PR, whatever records are at an open PR's head: a resolution pushed by a run that stopped before posting its records may have a `red` record and no `green` one, and is not `red, not green`.
 
 **The trial merge**, for every open factory PR whose issue is in `linear.states.working`, `<head>` its head (`gh pr view <pr> --repo <github.repo> --json headRefOid`):
 

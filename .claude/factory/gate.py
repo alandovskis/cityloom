@@ -48,9 +48,9 @@ test-writer).
     gate.py tests  --repo <worktree> --base <rev> --faults <file> [--proved <sha>] [--brief]
     gate.py faults --repo <main checkout> --faults <file> [--browser]   the plan's faults, before it is posted
 
-The resolved gate judges the rebase of a PR that conflicted with main, from four revisions alone: the old base (the
-merge base of `--old` and `--base`), the branch's head before the rebase (`--old`, which the caller takes from the PR,
-not from whoever resolved), the new base and HEAD. It passes HEAD when every test is as often there as the two sides
+The resolved gate judges the rebase of a PR that conflicted with main, from the history alone: the old base (the merge
+base of `--old` and `--base`), the branch's head before the rebase (`--old`, which the caller takes from the PR, not
+from whoever resolved), the new base, HEAD and the red commits of both. It passes HEAD when every test is as often there as the two sides
 left it (a Rust test function or a Playwright test, by file, name and text, attributes included; new ones may be added);
 every guarded file, the `#[cfg(test)]` items of every other Rust file (with the attributes above them) and the whole of
 a file declared for tests is the branch's where main left it alone, main's where the branch left it alone or both made it
@@ -62,6 +62,13 @@ switches are, each three ways by itself (read with tomllib; without it, a Cargo.
 clean merge, its version line aside, is refused). No file changed from main's holds a conflict marker, and one that is neither side's is an
 ordinary file of UTF-8 text; and the version line is the new base's. It reads the history as it was made: replace refs
 are off, and a grafts file is refused. It runs no test: the flow's own gates follow it.
+
+The red proof is run at an earlier commit than HEAD, and the green gate compares from the last red commit, so each red
+commit (one whose message has a `Factory-Red:` line) is held too. The new base to HEAD has no merge commit; it has as
+many red commits as the new base to `--old` had (merge commits aside, which a rebase leaves out), and as many at its
+start; and, in order, each has the `Factory-Red:` line of the one it was, and holds that one's tests, guarded files,
+test code and checks as HEAD is held to hold `--old`'s, judged from where that one left main. Other commits are not
+held: no gate runs at one.
 
 The red, green and tests gates need DATABASE_URL (the server's tests); the docs and resolved gates, accept-scope and
 verdict do not.
@@ -92,6 +99,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
+from itertools import takewhile
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -1068,6 +1076,7 @@ class Gate:
             report.problems += history.tests_lost()
             report.problems += history.checks_changed()
             report.problems += history.left_unresolved()
+            report.problems += self._red_commits_changed(base, old, head)
         except (subprocess.CalledProcessError, OSError, UnicodeDecodeError) as why:
             detail = getattr(why, "stderr", None) or str(why)
             detail = detail.decode("utf-8", "replace") if isinstance(detail, bytes) else detail
@@ -1077,6 +1086,38 @@ class Gate:
         if code != 0:
             report.problems.append(f"`{' '.join(cmd)}` fails: {_last_error(out)}")
         return report
+
+    def _commits(self, base: str, tip: str, *options: str) -> List[Tuple[str, List[str]]]:
+        """The commits of `base..tip`, oldest first, each with its `Factory-Red:` lines (none: not a red commit). Read
+        from the message's lines: git's own trailers miss one that a blank line parts from the lines under it."""
+        shas = self.git("rev-list", "--reverse", "--topo-order", *options, f"{base}..{tip}").split()
+        return [(sha, _RED_LINE.findall(self.git("log", "-1", "--format=%B", sha))) for sha in shas]
+
+    def _red_commits_changed(self, base: str, old: str, head: str) -> List[str]:
+        """Rule 4: the resolution's red commits are the branch's, each holding what it held. The red proof runs at one
+        of them, so a test changed there and put back by a later commit would be proved in the real one's place."""
+        merges = self.git("rev-list", "--reverse", "--topo-order", "--merges", f"{base}..{head}").split()
+        if merges:
+            return [f"{sha[:12]}: a merge commit, which a rebase does not make" for sha in merges]
+        # A rebase leaves merge commits out, so the branch's own are left out of what it had.
+        was, now = self._commits(base, old, "--no-merges"), self._commits(base, head)
+        reds_was, reds_now = [c for c in was if c[1]], [c for c in now if c[1]]
+        if len(reds_now) != len(reds_was):
+            return [f"the history has {len(reds_now)} red commits, and had {len(reds_was)} before the rebase"]
+        problems = []
+        first_was, first_now = (sum(1 for _ in takewhile(lambda c: c[1], commits)) for commits in (was, now))
+        if first_now != first_was:
+            problems.append(
+                f"the history starts with {first_now} red commits, and started with {first_was} before the rebase"
+            )
+        for (before, lines_before), (after, lines_after) in zip(reds_was, reds_now):
+            name = f"red commit {after[:12]} (was {before[:12]})"
+            if lines_after != lines_before:
+                problems.append(f"{name}: its Factory-Red line is not the one it had")
+            # From where this one left main: a branch that merged main into itself left it more than once.
+            history = _Resolution(self, self._old_base(base, before), before, base, after)
+            problems += [f"{name}: {found}" for found in history.tests_lost() + history.checks_changed()]
+        return problems
 
     def _old_base(self, base: str, old: str) -> str:
         """Where the branch left main before the rebase. An `old` that cannot be that branch's head is refused: judged
@@ -1560,6 +1601,7 @@ class Gate:
         return cfg_test_blocks(shown.stdout) if shown.returncode == 0 else []
 
 
+_RED_LINE = re.compile(r"(?m)^Factory-Red: \S+$")  # the line that makes a commit a red one, as the runbooks grep it
 _ABSENT = "000000"  # git's mode of a path that is not there
 _ORDINARY = ("100644", "100755")  # not a link (120000) nor a submodule (160000)
 _CONFLICT_MARKERS = ("<" * 7 + " ", ">" * 7 + " ")
@@ -1569,7 +1611,7 @@ _VERSION_LINE = re.compile(r'(?m)^version = "[0-9A-Za-z.+-]*"\r?$')
 
 class _Resolution:
     """A rebased conflict as the history shows it: the old base, the branch's head before the rebase (`old`), the new
-    base and the resolution (`head`). Whether two of them have a path the same (content and mode) is git's own list of
+    base and the resolution (`head`); or the same of one red commit (`old`) and the one it became (`head`). Whether two of them have a path the same (content and mode) is git's own list of
     what changed between them."""
 
     def __init__(self, gate: Gate, old_base: str, old: str, base: str, head: str):
