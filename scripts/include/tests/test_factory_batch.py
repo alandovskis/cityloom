@@ -539,6 +539,104 @@ class Level(Repository):
         self.assertTrue(out.startswith("REFUSED "), out)
 
 
+class PastConflict(Repository):
+    """Whether a pull request's head got past a real conflict with main, told from the heads a review read: the product
+    owner may not accept one that did."""
+
+    def reviewed_pr(self) -> str:
+        """The head the first review read: one commit on the base, changing the editor's code."""
+        return self.branch("pr", {CODE: "// theirs\n"})
+
+    def rebased(self, name: str, files: dict[str, str | None]) -> str:
+        """The branch made again on today's main, as a rebase leaves it."""
+        return self.branch(name, files, start="main")
+
+    def past(self, head: str, *reviewed: str) -> tuple[int, str]:
+        args = [part for sha in reviewed for part in ("--reviewed", sha)]
+        return self.cli("past-conflict", "--main", "main", "--head", head, *args)
+
+    def assert_refused(self, head: str, reviewed: list[str], conflicting: str, main: str, path: str = CODE) -> None:
+        self.assertEqual(self.past(head, *reviewed), (1, f"{conflicting} conflicts with {main}: {path}"))
+
+    def test_an_ordinary_pull_request_never_got_past_one(self) -> None:
+        first = self.reviewed_pr()
+        self.assertEqual(self.past(first, first), (0, "none"))
+        self.commit({"README.md": "unrelated\n"}, "main moved")
+        self.assertEqual(self.past(first, first), (0, "none"))
+        again = self.rebased("again", {CODE: "// theirs\n"})
+        self.assertEqual(self.past(again, first), (0, "none"))
+        self.assertEqual(self.past(again, first, again), (0, "none"))
+
+    def test_a_rebase_past_the_version_line_alone_is_none(self) -> None:
+        first = self.branch("pr", {**versions("0.116.15"), CODE: "// theirs\n"})
+        self.commit(versions("0.117.0"), "a batch raised the version")
+        settled = self.rebased("settled", {CODE: "// theirs\n"})
+        self.assertEqual(self.past(settled, first), (0, "none"))
+        self.assertEqual(self.past(settled, first, settled), (0, "none"))
+
+    def test_a_conflict_the_head_has_not_got_past_is_none(self) -> None:
+        first = self.reviewed_pr()
+        self.commit({CODE: "// ours\n"}, "main took the same line")
+        self.assertEqual(self.past(first, first), (0, "none"))
+
+    def test_a_resolved_head_stays_refused_after_its_review_and_later_commits(self) -> None:
+        first = self.reviewed_pr()
+        main = self.commit({CODE: "// ours\n"}, "main took the same line")
+        resolved = self.rebased("resolved", {CODE: "// ours and theirs\n"})
+        self.assert_refused(resolved, [first], first, main)
+        # Its own review passed, so it is among the reviewed heads, and a later round adds a commit.
+        self.assert_refused(resolved, [first, resolved], first, main)
+        self.git("checkout", "-q", "resolved")
+        later = self.commit({"later.rs": "// a later round\n"}, "later")
+        self.git("checkout", "-q", "main")
+        self.assert_refused(later, [first, resolved, later], first, main)
+        self.assert_refused(later, [later, resolved, first], first, main)
+
+    def test_a_conflict_main_has_since_undone_still_counts(self) -> None:
+        first = self.reviewed_pr()
+        main = self.commit({CODE: "// ours\n"}, "main took the same line")
+        self.commit({CODE: "// base\n"}, "and gave it back")
+        self.assertEqual(batch.conflicts(self.repo, "main", first), [])
+        resolved = self.rebased("resolved", {CODE: "// theirs, resolved\n"})
+        self.assert_refused(resolved, [first], first, main)
+
+    def test_a_conflict_that_came_in_by_a_merged_batch_counts(self) -> None:
+        first = self.reviewed_pr()
+        self.branch("other", {CODE: "// another pull request\n"})
+        self.git("merge", "-q", "--no-ff", "other", "-m", "a batch")
+        batch_merge = self.git("rev-parse", "HEAD")
+        resolved = self.rebased("resolved", {CODE: "// both\n"})
+        self.assert_refused(resolved, [first], first, batch_merge)
+
+    def test_a_conflict_resolved_by_merging_main_counts(self) -> None:
+        first = self.reviewed_pr()
+        main = self.commit({CODE: "// ours\n"}, "main took the same line")
+        self.git("checkout", "-q", "pr")
+        self.git("merge", "-q", "--no-ff", "-X", "theirs", "main", "-m", "main merged in")
+        merged = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        self.assert_refused(merged, [first], first, main)
+
+    def test_what_cannot_be_told_is_refused(self) -> None:
+        first = self.reviewed_pr()
+        for head, reviewed in ((first, (NEVER_FETCHED,)), (NEVER_FETCHED, (first,)), (first, (first, NEVER_FETCHED))):
+            with self.subTest(head=head, reviewed=reviewed):
+                status, out = self.past(head, *reviewed)
+                self.assertEqual(status, 2)
+                self.assertRegex(out, f"^REFUSED .*{NEVER_FETCHED}")
+        self.git("checkout", "-q", "--orphan", "unrelated")
+        unrelated = self.commit({CODE: "// unrelated\n"}, "unrelated")
+        self.git("checkout", "-q", "main")
+        status, out = self.past(first, unrelated)
+        self.assertEqual(status, 2)
+        self.assertTrue(out.startswith("REFUSED "), out)
+
+    def test_with_no_reviewed_head_it_says_nothing(self) -> None:
+        status, out = self.past(self.reviewed_pr())
+        self.assertEqual(status, 2)
+        self.assertNotIn("none", out)
+
+
 class Bump(Repository):
     def test_next_version(self) -> None:
         for levels, expected in (

@@ -116,7 +116,7 @@ A push that git rejects is a hand-back: never force-push.
 
 ## Resolving a conflict
 
-For an open factory PR whose issue is in `linear.states.working` and that the trial merge shows in conflict with `origin/<github.base>` (`factory-implement`, **The trial merge**), approved or not, in every flow. The `resolve` agent rebases the branch; the gates judge from history what it did, never its reply; the reviewer reads the new head; and the PR needs a new approval, since its head moved. Below, `<pr>` is the PR, `<branch>` its branch (`gh pr view <pr> --repo <github.repo> --json headRefName --jq .headRefName`), and `<red'>` a rewritten red commit.
+For an open factory PR whose issue is in `linear.states.working` and that the trial merge shows in conflict with `origin/<github.base>` (`factory-implement`, **The trial merge**), approved or not, in every flow. The `resolve` agent rebases the branch; the gates judge from history what it did, never its reply; the reviewer reads the new head; and the PR needs a person's approval: its head moved, and the product owner may not accept a head that got past a conflict (`factory-accept` step 2). Below, `<pr>` is the PR, `<branch>` its branch (`gh pr view <pr> --repo <github.repo> --json headRefName --jq .headRefName`), and `<red'>` a rewritten red commit.
 
 ### Restoring the old head
 
@@ -235,7 +235,7 @@ Then post the records at once. Each green, docs or tests record here holds, unde
 
 ### R7. Review, evidence, approval
 
-Run `factory-review` on the new head: it finds from the history that a resolution review is owed (**When a resolution review is owed**). Its findings go where it says: to the flow's usual agent, but one against a red commit is a hand-back. Once it passes, `factory-evidence` from step 1, which updates the PR and, in its step 5, has the `merge` agent prepare it and runs `factory-accept`. The issue returns to `linear.states.review` there and needs a new approval, a person's or the product owner's, by the same rules as any head.
+Run `factory-review` on the new head: it finds from the history that a resolution review is owed (**When a resolution review is owed**). Its findings go where it says: to the flow's usual agent, but one against a red commit is a hand-back. Once it passes, `factory-evidence` from step 1, which updates the PR and, in its step 5, has the `merge` agent prepare it and runs `factory-accept`. The issue returns to `linear.states.review` there and needs a person's approval: `factory-accept` finds the PR not eligible, on this head and every later one (its step 2).
 
 **Hand-back**: `labels.needsReview` (`save_issue`, `addLabels`), `**Factory · handed back** (build)` with the station, the round, and the exact output that blocked it. The worktree and its commits stay as they are.
 

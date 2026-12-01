@@ -5,6 +5,8 @@
     batch.py merge     --repo <worktree> --head <sha> --message <text>  `merged <sha>`, or the paths in real conflict
     batch.py level     --repo <repo> --base <rev> --head <sha> --body-file <file>   the pull request's release level
     batch.py bump      --repo <worktree> --base <rev> --level <level> [--level <level> ...]   the version written
+    batch.py past-conflict --repo <repo> --main <rev> --head <sha> --reviewed <sha> [--reviewed <sha> ...]
+                       `none`, or the reviewed head and the commit of main in real conflict that the head got past
 
 A conflict is real unless it is the editor's version line alone, in the version files (gate.VERSION_FILES): the one in
 Cargo.toml's [package] table, and the cityloom_editor entry's in Cargo.lock. Every conflict `git merge-tree` reports
@@ -16,7 +18,12 @@ resolution git remembers (rerere) adds to it. `level` is the level the pull requ
 scripts/check-version.sh reads it, else the one its own version bump since its merge base shows; it fails when two lines
 disagree and when product code is at `none`. `bump` raises the version at `<base>`, whatever the checked-out one, by the
 highest of the levels (never major) and writes the editor's version line alone: `cargo update -q -p cityloom_editor` is
-the caller's.
+the caller's. `past-conflict` says whether the pull request at `--head` ever got past a real conflict with main: whether
+a head a review read (`--reviewed`, each of them) is in real conflict with any commit main has had since that head left
+it, up to the commit of main the head now stands on (its merge base with `--main`), along main's first parents. So the
+answer stays after the resolution is reviewed, after later commits and rebases, and when main has since undone what
+conflicted. It also says yes for a conflict the head never stood on, when main undid it before the branch moved past it.
+It changes nothing.
 
 Exit 0 yes or done; 1 the answer is no (a real conflict, a level that fails, a major bump), printed; 2 refused (an
 unknown revision, a dirty worktree, git failing), printed as `REFUSED <why>`. Standard library and git only;
@@ -255,6 +262,20 @@ def merge(repo: Path, head: str, message: str) -> list[str]:
     return []
 
 
+def past_conflict(repo: Path, main: str, head: str, reviewed: list[str]) -> str | None:
+    """The first reviewed head, and commit of main's first parents between where it left main and the commit of main
+    that `head` stands on, in real conflict, with the paths; None when there is none. Changes nothing."""
+    onto = _line(repo, "merge-base", _commit(repo, head), _commit(repo, main))
+    commits = {sha: _commit(repo, sha) for sha in reviewed}  # all of them, before any answer
+    for sha in sorted(set(commits.values())):
+        left = _line(repo, "merge-base", sha, onto)
+        for there in _line(repo, "rev-list", "--first-parent", "--reverse", onto, f"^{left}").split():
+            paths = conflicts(repo, there, sha)
+            if paths:
+                return f"{sha} conflicts with {there}: {' '.join(paths)}"
+    return None
+
+
 # ---- the release level and the version ------------------------------------------------------------------------------
 
 
@@ -364,6 +385,7 @@ def _parser() -> argparse.ArgumentParser:
     command("merge", "--head", "--message")
     command("level", "--base", "--head", "--body-file")
     command("bump", "--base").add_argument("--level", action="append", required=True, choices=LEVELS)
+    command("past-conflict", "--main", "--head").add_argument("--reviewed", action="append", required=True)
     return parser
 
 
@@ -379,6 +401,10 @@ def main(argv: list[str] | None = None) -> int:
             paths = merge(repo, args.head, args.message)
             print("\n".join(paths) or f"merged {_commit(repo, 'HEAD')}")
             return 1 if paths else 0
+        if args.command == "past-conflict":
+            found = past_conflict(repo, args.main, args.head, args.reviewed)
+            print(found or "none")
+            return 1 if found else 0
         if args.command == "level":
             # Bytes: reading as text would make a lone carriage return end a line.
             body = Path(args.body_file).read_bytes().decode("utf-8")
