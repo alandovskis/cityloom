@@ -15,7 +15,7 @@ Reviews one green CityLoom branch with the `reviewer` agent, which reads the dif
 4. Record and act:
    - `pass`: post `**Factory · review <k>: pass** \`<head>\``, then the stored-data line (below), then the `testNotes` if there are any. The issue goes on to `factory-evidence`.
    - `findings`, none against a red commit (the next case): post `**Factory · review <k>: findings** \`<head>\``, then the stored-data line (below), then the findings as a list (file and line, defect, why, fix) and the `testNotes`. Then run `factory-build` from step 3 (docs flow: step D1; tests flow: step T1) with the findings as the round's input: the implementer (or the writer, or the test-writer) fixes them, the gate runs again and pushes, and this skill runs again on the new head.
-   - Findings with one whose `defect` begins `Red commit `: post the `findings` record as above, then hand back (below), and run no `factory-build`: it is against what a red commit holds, which no later commit mends, and the proof that the tests fail without the change rests on it.
+   - Findings with one whose `defect` begins `Red commit ` (**A `Red commit` finding**): post the `findings` record as above, then hand back as that section says, and run no `factory-build`.
    - A reply that is not the JSON, or does not give `changesStoredData` exactly once, as a JSON boolean (`true` or `false`, not a string): it is a bad reply, whatever its verdict. Dispatch once more; a second bad reply is handed back.
 
 **The stored-data line**, in both records: on its own second line, `Changes stored data: <true|false>`, nothing else on the line. The value is the reply's `changesStoredData` as given, never your own judgment, an earlier round's value or a line of `testNotes`. `<head>` in the record's first line is the full sha.
@@ -51,6 +51,16 @@ git -C <wt> rev-list --reverse --topo-order --no-merges <range> | while read c; 
 ```
 
 Pair the two lists in order. For each pair, give the reviewer both shas and the output of `git -C <wt> range-diff --creation-factor=100 '<old red>^!' '<new red>^!'`, which shows how the commit changed. A commit of either list with no counterpart (a rejection round's red commit made since `<old>`): give its sha, saying it has none.
+
+## A `Red commit` finding
+
+A finding whose `defect` begins `Red commit ` is against what a red commit holds. No later commit mends that, the proof that the tests fail without the change rests on it, and the implementer may not rewrite a commit. So no station builds the findings of a record that holds one, however often the record is met: right after the review (step 4), and again on every later pass in which the latest `review` record is that `findings` record and names the head (README **Where an issue is**, step 3b), as after a person has only removed the label. Each time, run no `factory-build` and hand back (**Hand-back**, below).
+
+The hand-back comment says what the person can do, since removing the label alone brings the same hand-back again, and so does a `**Factory · deferred**` comment. Give these three, with the PR, the head, and `<old>` and `<new>` of the resolution (**When a resolution review is owed**) filled in. In each, the label is removed last.
+
+1. **Mend the red commit.** In the issue's worktree, rewrite the named commit so that the finding no longer holds, keeping its `Factory-Red:` line and rebasing the later commits onto it, push the branch with a lease on the old head, then remove the label. No station runs `gate.py resolved` or the red gate on a history rewritten by hand: run both before the push, as `factory-build` R4 (with `<old>` and `<new>`) and R5 give them. The next pass finds a head no review has read (step 3c): it runs the flow's gate, posts its record, and has the head reviewed as a conflict resolution, the rewritten red commits included. A new commit on top mends nothing: that review reads the same red commit again. The rounds count on: past `rounds.review` it is handed back as not converged, which leaves the other two.
+2. **Take the PR over** (the finding is wrong, or the person accepts the commit as it is): approve the PR's head on GitHub, move the issue to `linear.states.review`, then remove the label. The merge loop merges a person's approval of the head whatever the review records say, once the PR's checks pass and it does not conflict with `main`. If the merge loop sends it back to `linear.states.working`, this finding is handed back again.
+3. **Drop it:** close the PR, move the issue to Canceled, then remove the label. Closing the PR alone is not enough: the issue would still be the implement loop's, which would review its branch again and open another PR.
 
 ## Reading `Changes stored data:`
 

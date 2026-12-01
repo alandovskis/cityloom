@@ -31,7 +31,7 @@ Every issue that waits for no person runs down the line at once, each on its own
 | green (docs flow: `docs` record; tests flow: `tests` record), not reviewed at the head | `factory-review` |
 | reviewed and passed at the head, no PR | `factory-evidence` |
 | PR open and issue in `linear.states.working`: rejected, not built (README **Where an issue is**, step 3a) | `factory-build`, **A rejection round** |
-| the same: review findings at the head (3b) | `factory-build` step 3 with them (docs flow: D1; tests flow: T1) |
+| the same: review findings at the head (3b) | `factory-build` step 3 with them (docs flow: D1; tests flow: T1). One exception: when one of them is a `Red commit` finding, no station: hand back again (`factory-review`, **A `Red commit` finding**) |
 | the same: a review owed (3c), a resolution review among them (`factory-review`, **When a resolution review is owed**: ask it of every PR that reaches this row, whatever records are at the head) | `factory-review`, or `factory-build`'s gate first when no green record names the head; then `factory-evidence` from step 1 |
 | factory PR open, issue in `linear.states.working`, none of the three rows above, and **The trial merge** shows a conflict (its PR approved or not) | `factory-build`, **Resolving a conflict** |
 | the same: none of those (3d), an accepted PR not yet moved, an unfinished judgment and a deferred PR among them | `factory-evidence` step 5 (the `merge` agent, the gate and the evidence if the head needs them, then `factory-accept`) |
