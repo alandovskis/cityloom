@@ -10,9 +10,12 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from collections import defaultdict
 from contextlib import redirect_stderr, redirect_stdout
@@ -295,6 +298,90 @@ def commit(cwd: Path, files: dict[str, str], message: str) -> str:
     git(cwd, "add", "-A")
     git(cwd, "commit", "-q", "-m", message)
     return git(cwd, "rev-parse", "HEAD")
+
+
+class RunbookRedComparison(unittest.TestCase):
+    """factory-build R5 holds a rewritten red commit's tests against the old red commit's by a shell block that reads two
+    of the red gate's reports. These run that block, as the runbook has it, on reports gate.py writes for tests it names
+    from cargo's output: a change to the report's line or to a doctest's line number that the block does not follow
+    fails here."""
+
+    RUNBOOK = ROOT / ".claude" / "skills" / "factory-build" / "SKILL.md"
+    SHELLS = [["/bin/bash", "--norc"]] + ([[shutil.which("zsh"), "-f"]] if shutil.which("zsh") else [])
+    PLAIN = ("splits_at_a_junction", "keeps_lanes")
+    # A doctest as a run names it: its item, and what follows the line number.
+    DOCTESTS = (("street::Street", ""), ("street::Lane", " - compile"), ("street::Zone", " - compile fail"))
+
+    def names(self, plain: tuple, doctests: tuple, first_line: int) -> list:
+        """The new tests the red gate lists for a run in which these fail, the doctests from `first_line` on."""
+        out = "     Running unittests src/lib.rs (target/debug/deps/m-0123456789abcdef)\n"
+        out += "".join(f"test street::tests::{name} ... FAILED\n" for name in plain)
+        out += "   Doc-tests m\n"
+        for at, (item, how) in enumerate(doctests):
+            out += f"test src/lib.rs - {item} (line {first_line + 7 * at}){how} ... FAILED\n"
+        return gate.judge_red(set(), gate.cargo_results(out), "Rust")[1]
+
+    def report(self, new_tests: list, problems: tuple = ()) -> str:
+        return gate.Report("red", problems=list(problems), new_tests=new_tests).text() + "\n"
+
+    def compare(self, old: str | None, new: str | None) -> list:
+        """The lines the runbook's block prints for these two reports (None: no such file), the same in every shell."""
+        blocks = re.findall(r"^ *```sh\n(.*?)^ *```$", self.RUNBOOK.read_text(encoding="utf-8"), re.M | re.S)
+        found = [block for block in blocks if "names()" in block]
+        self.assertEqual(len(found), 1, "factory-build has one block that compares the red reports")
+        with tempfile.TemporaryDirectory() as folder:
+            script = textwrap.dedent(found[0])
+            for place, text in (("<old report>", old), ("<new report>", new)):
+                self.assertIn(place, script)
+                path = Path(folder) / place.strip("<>").replace(" ", "-")
+                if text is not None:
+                    path.write_text(text, encoding="utf-8")
+                script = script.replace(place, str(path))
+            printed = {}
+            for shell in self.SHELLS:
+                done = subprocess.run([*shell, "-c", script], capture_output=True, text=True, cwd=folder)
+                printed[shell[0]] = done.stdout.splitlines()
+        first = printed[self.SHELLS[0][0]]
+        for shell, lines in printed.items():
+            self.assertEqual(lines, first, shell)
+        return first
+
+    def test_the_same_tests_are_compared_wherever_a_doctests_lines_are(self) -> None:
+        old, new = self.names(self.PLAIN, self.DOCTESTS, 12), self.names(self.PLAIN, self.DOCTESTS, 340)
+        self.assertEqual(len(old), len(self.PLAIN) + len(self.DOCTESTS))
+        self.assertNotEqual(old, new)
+        self.assertEqual(self.compare(self.report(old), self.report(new)), ["compared"])
+
+    def test_a_test_the_new_report_does_not_list_is_named_as_gate_py_names_it_without_its_line(self) -> None:
+        old = self.names(self.PLAIN, self.DOCTESTS, 12)
+        for name in old:
+            with self.subTest(name=name):
+                same = gate._same_test(name)
+                # gate.py reads a line number in every doctest's name, so the block has one to take out too.
+                self.assertEqual(same != name, name.startswith("doc "))
+                rest = [other for other in old if other != name]
+                self.assertEqual(self.compare(self.report(old), self.report(rest)), [same, "compared"])
+
+    def test_a_new_report_that_lists_nothing_names_every_old_test(self) -> None:
+        old = self.names(self.PLAIN, self.DOCTESTS, 12)
+        printed = self.compare(self.report(old), self.report([]))
+        self.assertEqual(printed, [*sorted(map(gate._same_test, old)), "compared"])
+
+    def test_an_old_report_no_test_is_read_from_is_not_compared(self) -> None:
+        new = self.report(self.names(self.PLAIN, self.DOCTESTS, 12))
+        for what, old in (
+            ("it lists none", self.report([])),
+            ("its lines have another form", new.replace("  new test: ", "  added test: ")),
+        ):
+            with self.subTest(what):
+                self.assertEqual(self.compare(old, new), ["not compared"])
+
+    def test_a_report_that_did_not_pass_or_is_not_there_is_not_compared(self) -> None:
+        passed = self.report(self.names(self.PLAIN, (), 1))
+        failed = self.report(self.names(self.PLAIN, (), 1), ("Rust: the test x is gone",))
+        for what, old, new in (("old", failed, passed), ("new", passed, failed), ("no old", None, passed), ("no new", passed, None)):
+            with self.subTest(what):
+                self.assertEqual(self.compare(old, new), ["not compared"])
 
 
 class FakeRunner:
