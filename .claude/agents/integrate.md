@@ -230,7 +230,7 @@ After the last PR:
    - Neither: no check is required, and 6.3 says when `no checks reported` is accepted.
 
    Whatever this shows, take 6.2 and 6.3.
-2. Wait, then list. Run the first command until it ends, then the second, as one command:
+2. Wait, then list. Run the first command until it ends. Then, separately, run the second, which is one command:
 
    ```sh
    gh pr checks <B> --repo alandovskis/cityloom --watch
