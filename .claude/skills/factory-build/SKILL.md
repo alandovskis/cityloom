@@ -139,9 +139,17 @@ A run stopped between the first and the second leaves `HEAD` on a `resolve-set-a
 5. The worktree's `HEAD` is `<old>`. When it is not: `git -C <wt> merge-base --is-ancestor <old> HEAD` exit 0 (commits the PR does not have), or `git -C <wt> merge-base --is-ancestor HEAD <old>` exit 0 (someone else pushed to the branch): hand back, naming the commits. Both exit 1 (a rewrite a stopped run left): **restore**.
 6. The conflict is still there: `python3 "$F/batch.py" conflicts --repo "$CLAUDE_PROJECT_DIR" --ours <new> --theirs <old>; echo "exit $?"`. Paths, then `exit 1`, with no `Traceback`: go on with them. `clean`, then `exit 0`: there is nothing to resolve: `factory-evidence` step 5. Anything else: leave the issue and report the output.
 7. **The reviewed head conflicts too.** The review the resolution is owed is read from `<passed>`, the last head a review passed (`factory-review`, **When a resolution review is owed**), so it is seen only when that head conflicts with `<new>`: `python3 "$F/batch.py" conflicts --repo "$CLAUDE_PROJECT_DIR" --ours <new> --theirs <passed>; echo "exit $?"` (`<passed>` fetched, when it is gone, as that section says; not run when `<passed>` is `<old>`, which item 6 has shown to conflict).
-   - Paths, then `exit 1`, with no `Traceback`, or `<passed>` is `<old>`: R2.
-   - `clean`, then `exit 0` (the conflict is only with commits no review has passed), or no review pass counts: have `<old>` reviewed before it is rewritten: `factory-review`, after the flow's gate when no green (docs flow: `docs`; tests flow: `tests`) record names `<old>` (step 4, D2 or T2). A `pass` makes `<passed>` `<old>`: R2. Findings go where `factory-review` sends them, and this resolution ends there: a later pass resolves.
+   - Paths, then `exit 1`, with no `Traceback`, or `<passed>` is `<old>`: item 8.
+   - `clean`, then `exit 0` (the conflict is only with commits no review has passed), or no review pass counts: have `<old>` reviewed before it is rewritten: `factory-review`, after the flow's gate when no green (docs flow: `docs`; tests flow: `tests`) record names `<old>` (step 4, D2 or T2). A `pass` makes `<passed>` `<old>`: item 8. Findings go where `factory-review` sends them, and this resolution ends there: a later pass resolves.
    - Anything else: hand back with the output.
+
+8. **Code flow: the old red report** (docs and tests flows: go on to R2), once for the resolution, made now, from the history, before any agent runs. R5 holds the rebased red commit's tests against it. Never take it from a record, an agent's reply or a rewritten commit. `<old red>` is, of `<old base>..<old>` (`<old base>` is `git -C <wt> merge-base <new> <old>`), oldest first, the last of the unbroken run of commits at its start that carry the trailer:
+
+   ```sh
+   git -C <wt> rev-list --reverse --topo-order --no-merges <old base>..<old> | while read c; do git -C <wt> log -1 --format=%B $c | grep -qx 'Factory-Red: CLM-<n>' || break; echo $c; done | tail -n 1
+   ```
+
+   Nothing printed: hand back. Otherwise `git -C <wt> checkout -q --detach <old red>`, then `python3 "$F/gate.py" red --repo <wt> --base "$(git -C <wt> merge-base <new> <old red>)"` with its standard output in `<old report>`, a file of the issue's `logs/` folder (`red-old-<short old red>.out`), then, whatever it said, `git -C <wt> checkout -q <branch>` (it fails: hand back with the output). The report's first line must be `PASS red gate` (a `REFUSED` for the environment is fixed and the gate run again, as step 2 says). Anything else: hand back with the report: without the whole list, nothing shows that the rebased red commit still builds every test.
 
 ### R2. The `Release:` line
 
@@ -171,7 +179,7 @@ Dispatch the `resolve` agent with `<wt>`, the issue's key, title, description an
 
 ### R4. The resolved gate
 
-It judges the history, never the agent's word. It holds `HEAD` to both sides: every test, the guarded files, the `#[cfg(test)]` code and the checks, no conflict marker, and the base's version line. It also holds every red commit (one with a `Factory-Red:` line), since the red gate runs at one and the green gate compares from the last: the branch has no merge commit; as many red commits as before the rebase, and as many at its start; and each, in order, has the same `Factory-Red:` line and the tests, guarded files, test code and checks the one it was had, with `main`'s changes. So a red commit cannot hold another test that a later commit puts back. It holds no other commit. It reads Cargo manifests with `tomllib`, so run it with Python 3.11 or later where there is one (this command picks one; without any, the gate runs and refuses what it cannot read). `<old>` and `<new>` are R1's:
+It judges the history, never the agent's word. It holds `HEAD` to both sides: every test, the guarded files, the `#[cfg(test)]` code and the checks, no conflict marker, and the base's version line. It also holds every red commit (one with a `Factory-Red:` line), since the red gate runs at one and the green gate compares from the last: the branch has no merge commit; as many red commits as before the rebase, and as many at its start; and each, in order, has the same `Factory-Red:` line and the tests, guarded files, test code and checks the one it was had, with `main`'s changes. So a red commit cannot hold another test that a later commit puts back. It holds no other commit. `gate.py resolved` does not compare product code in red commits, so the `resolve` agent's instructions and the reviewer's reading are what hold it. It reads Cargo manifests with `tomllib`, so run it with Python 3.11 or later where there is one (this command picks one; without any, the gate runs and refuses what it cannot read). `<old>` and `<new>` are R1's:
 
 ```sh
 PY=; for p in python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 python3.14 python3.13 python3.12 python3.11; do "$p" -c 'import tomllib' 2>/dev/null && { PY=$p; break; }; done; "${PY:-python3}" "$F/gate.py" resolved --repo <wt> --base <new> --old <old>
@@ -185,14 +193,25 @@ PY=; for p in python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 python3.1
 
 `<new>` is the base of every gate here.
 
-- **Code flow.** First the tests must still fail without the change, on the new `main`. `<red'>` is, of `<new>..HEAD`, oldest first, the last of the unbroken run of commits at its start that carry the trailer (a later one, a rejection round's, comes after the code it was written against, so the earlier tests pass there):
+- **Code flow.** First the red gate says whether the tests still fail without the change, on the new `main`. Nothing is ever arranged so that they do: tests that pass are its answer. `<red'>` is, of `<new>..HEAD`, oldest first, the last of the unbroken run of commits at its start that carry the trailer (a later one, a rejection round's, comes after the code it was written against, so the earlier tests pass there):
 
   ```sh
   git -C <wt> rev-list --reverse --topo-order <new>..HEAD | while read c; do git -C <wt> log -1 --format=%B $c | grep -qx 'Factory-Red: CLM-<n>' || break; echo $c; done | tail -n 1
   ```
 
-  Nothing printed: **restore**, then hand back: the history lost the red commit. Otherwise `git -C <wt> checkout -q --detach <red'>`, then `python3 "$F/gate.py" red --repo <wt> --base <new>`, then, whatever it said, `git -C <wt> checkout -q <branch>` (it fails: hand back with the output).
-  - `PASS`: the green gate, step 4's command alone (its push and record are R6's), with `--base <new>` and `--red <sha>`, `<sha>` being the **last** commit with the trailer, `git -C <wt> log -1 --format=%H --grep '^Factory-Red: CLM-<n>$' <new>..HEAD`, which may be `<red'>`. `PASS`: R6. `FAIL`: a failed round. `REFUSED`: as step 4 says, after a **restore**.
+  Nothing printed: **restore**, then hand back: the history lost the red commit. Otherwise `git -C <wt> checkout -q --detach <red'>`, then `python3 "$F/gate.py" red --repo <wt> --base <new>` with its standard output in `<new report>`, a file of the same folder, then, whatever it said, `git -C <wt> checkout -q <branch>` (it fails: hand back with the output).
+  - `PASS`: first, every test the old red report (R1, item 8) listed is listed again: a `mod` line or a target left out of `<red'>` and restored later would pass every gate with its tests never seen to fail. One command:
+
+    ```sh
+    if [ "$(head -n 1 <old report>)" = "PASS red gate" ] && [ "$(head -n 1 <new report>)" = "PASS red gate" ]; then
+      names() { sed -n 's/^  new test: //p' "$1" | sed -E '/^doc /s/ \(line [0-9]+\)( - compile( fail)?)?$//' | LC_ALL=C sort; }
+      LC_ALL=C comm -23 <(names <old report>) <(names <new report>); echo compared
+    else echo "not compared"; fi
+    ```
+
+    It prints `compared` alone: go on. Names, then `compared`: a failed round, its problem those names, as tests the old red gate listed and the one at `<red'>` does not. No name is excused here: what a side may take away (the spec's test that the branch or `main` itself removed or ignored) is either the same at both red commits, still listed (an ignored one), or `main`'s doing, which `resolve` hands back for a person. Anything else: **restore**, then hand back with the output.
+
+    Then the green gate, step 4's command alone (its push and record are R6's), with `--base <new>` and `--red <sha>`, `<sha>` being the **last** commit with the trailer, `git -C <wt> log -1 --format=%H --grep '^Factory-Red: CLM-<n>$' <new>..HEAD`, which may be `<red'>`. `PASS`: R6. `FAIL`: a failed round. `REFUSED`: as step 4 says, after a **restore**.
   - `FAIL` with a problem that a new test `already passes`, or `the red commit adds no test`: `main` already does it. **Restore**, then hand back with the report.
   - Any other `FAIL`: a failed round.
   - `REFUSED`: as step 2 says; where that is a hand-back, **restore** first.
@@ -216,7 +235,7 @@ Then post the records at once. Each green, docs or tests record here holds, unde
 
 ### R7. Review, evidence, approval
 
-Run `factory-review` on the new head: it finds from the history that a resolution review is owed (**When a resolution review is owed**). Its findings go to the flow's usual agent, as from any review. Once it passes, `factory-evidence` from step 1, which updates the PR and, in its step 5, has the `merge` agent prepare it and runs `factory-accept`. The issue returns to `linear.states.review` there and needs a new approval, a person's or the product owner's, by the same rules as any head.
+Run `factory-review` on the new head: it finds from the history that a resolution review is owed (**When a resolution review is owed**). Its findings go where it says: to the flow's usual agent, but one against a red commit is a hand-back. Once it passes, `factory-evidence` from step 1, which updates the PR and, in its step 5, has the `merge` agent prepare it and runs `factory-accept`. The issue returns to `linear.states.review` there and needs a new approval, a person's or the product owner's, by the same rules as any head.
 
 **Hand-back**: `labels.needsReview` (`save_issue`, `addLabels`), `**Factory · handed back** (build)` with the station, the round, and the exact output that blocked it. The worktree and its commits stay as they are.
 
