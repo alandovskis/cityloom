@@ -94,10 +94,12 @@ CI is two workflows. `.github/workflows/presubmit.yml` checks every pull request
 pull request is merged, then deploys it. Both run `just format-check`, `just test` and the browser tests with `RUSTFLAGS=-D warnings`, so a new compiler warning fails
 them; presubmit leaves out the E2E tier (the packed archive), which only postsubmit runs. A workflow of its own, `.github/workflows/docs.yml`, checks and builds this documentation (what `just docs-build` runs) when a change
 touches `website/`, and publishes it to GitHub Pages from main. Neither starts for a change to documentation alone. Their `test` and integration jobs run a Postgres service; the UI
-and E2E browser jobs need none. A pull request does not raise the version in `crates/cityloom_editor/Cargo.toml`: its
-description asks for a release on a line `Release: patch`, `minor`, `major` or `none`, and the batch that merges it raises
-the version. `none` is for a change made only of documentation and CI configuration (`CI_CONFIGURATION` in
-`scripts/ci/ci_changes.py`: `.github/`, `scripts/ci/`, `scripts/include/`, `scripts/check-version.sh` and `.claude/`).
+and E2E browser jobs need none. A pull request, apart from the integration pull request, does not raise the version in
+`crates/cityloom_editor/Cargo.toml`: its description asks for a release on a line `Release: patch`, `minor`, `major` or
+`none`. The batch that merges it raises the version on its integration pull request, titled `Release <version>: …`, where
+CI requires the higher version. `none` is for a change made only of documentation and CI configuration
+(`CI_CONFIGURATION` in `scripts/ci/ci_changes.py`: `.github/`, `scripts/ci/`, `scripts/include/`,
+`scripts/check-version.sh` and `.claude/`).
 
 [Testing](testing/index.md) says which level a test belongs to and where a new one goes, and
 [What must pass before a merge](testing/when-tests-run.md#what-must-pass-before-a-merge) says what must pass before a

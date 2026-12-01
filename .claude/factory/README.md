@@ -96,9 +96,9 @@ An issue whose triage record says no flow (one triaged before there were two) is
 
 ## A conflict with `main`
 
-An open factory PR that conflicts with `main` beyond the version line, approved or not, in any flow, is resolved by the implement loop (`factory-build`, **Resolving a conflict**). The `resolve` agent rebases the branch onto `main` in the issue's worktree and never pushes. Then `gate.py resolved` judges the history, never the agent's reply, and the flow's own gates run again on the new base. In the code flow the red gate also runs first on the old red commit, and the rewritten one must list every test the old one did. A failed gate goes back to `resolve`, from the old head, at most `rounds.resolve` rounds. What it may not resolve is handed back with the old branch restored, and nothing is pushed. A resolution that passes is pushed with a lease on the old head. It is reviewed as a conflict resolution, the reviewer reading each rewritten red commit, and it needs a new approval, since the head moved. The review stays owed until one passes: `factory-review`, **When a resolution review is owed**, reads that from the history and the `review` records.
+An open factory PR that conflicts with `main` beyond the version line, approved or not, in any flow, is resolved by the implement loop (`factory-build`, **Resolving a conflict**). The `resolve` agent rebases the branch onto `main` in the issue's worktree and never pushes. Then `gate.py resolved` judges the history, never the agent's reply, and the flow's own gates run again on the new base. In the code flow the red gate also runs first on the old red commit, and the rewritten one must list every test the old one did. A failed round goes back to `resolve`, from the old head, at most `rounds.resolve` rounds: a reply that does not hold, a `FAIL` of `resolved` or of one of the gates that follow, or an old test the rewritten red commit no longer lists. Two gate results are never sent back. A red gate `FAIL` saying that a new test `already passes`, or that `the red commit adds no test`, means `main` already does it: the old head is restored and the issue handed back at once, and nothing is arranged to make the tests fail. A `REFUSED` is not a round either: `factory-build`'s step for that gate says when a fault of the environment is fixed and the gate run again, and when the issue is handed back. What it may not resolve is handed back with the old branch restored, and nothing is pushed. A resolution that passes is pushed with a lease on the old head. It is reviewed as a conflict resolution (in the code flow the reviewer also reads each rewritten red commit), and it needs a new approval, since the head moved. The review stays owed until one passes: `factory-review`, **When a resolution review is owed**, reads that from the history and the `review` records.
 
-`gate.py resolved` holds the head to both sides: every test, the guarded files and the other files that decide what a check runs, `Cargo.toml`'s test switches, `#[cfg(test)]` code and inner `cfg` attributes, no conflict marker, and the base's version line. It holds every red commit of the rewritten history to the one it was in the same way. It does not compare product code in red commits: the `resolve` agent's instructions and the reviewer hold that. It runs no test. To read a hand-resolved `Cargo.toml` it needs Python 3.11 or later.
+`gate.py resolved` holds the head to both sides: every test, the guarded files and the other files that decide what a check runs, `Cargo.toml`'s test switches, `#[cfg(test)]` code and inner `cfg` attributes, no conflict marker, and the base's version line. The conflict markers and the version line are checked at the head alone. Each red commit of the rewritten history is held to the one it was for its tests and checks alone. The gate also fails a rewritten history that has a merge commit, another number of red commits, in all or at its start, or a changed `Factory-Red:` line. It does not compare product code in red commits: the `resolve` agent's instructions and the reviewer hold that. It runs no test. To read a hand-resolved `Cargo.toml` it needs Python 3.11 or later.
 
 ## Files
 
@@ -139,7 +139,7 @@ Everything the line knows, it reads back each pass from three places, so stoppin
 | `**Factory · deferred** \`<sha>\`` | factory-accept (or a person) | the PR is the person's, on this head and every later one: never judged again, and no acceptance counts |
 | `**Factory · merged** <pr url> \`<sha>\` (batch <integration PR url>, <version>)` | factory-merge | the `integrate` agent merged the PR in that batch, whose merge commit is `<sha>`, as `<version>` (or `no version`); its deploy is the deploy loop's |
 | `**Factory · deployed** <run url>` | factory-deploy | the merge deployed and the site answered |
-| `**Factory · handed back** (<station>)` | any station | why a person must look; the issue is labelled needs review or needs setup (a failed deploy: `deployFailed`). The merge loop's for a red batch also names its closed integration PR (`Integration PR: <url>`) |
+| `**Factory · handed back** (<station>)` | any station | why a person must look; the issue is labelled needs review or needs setup (a failed deploy: `deployFailed`). The merge loop's for a red batch also names the integration PR that was closed, when one had been opened (`Integration PR: <url>`) |
 
 How the product owner's records are read, and whose count, is `factory-accept`, **Reading them**; a `deferred` or a `judging` record counts from anyone, since it only stops.
 
@@ -181,7 +181,15 @@ The line works up to `caps.inFlight` issues and `caps.awaitingApproval` open PRs
 
 ## Acting on GitHub as the App
 
-Every `gh` and `git` command that touches GitHub runs with the App's token, so the PR's author is the App and a person can approve it:
+A factory PR is opened as the App, so its author is the App and a person can approve it. These use the App's token:
+
+- a loop's own reads of GitHub, with the token exported before its pass (**Before a pass**, step 2);
+- `factory-build`'s pushes of an issue's branch, a conflict resolution's included;
+- the pushes to the evidence branch (`factory-evidence`, `factory-accept`);
+- `factory-evidence` opening the factory PR and updating its body;
+- of the `integrate` agent's commands, `gh pr create` for the integration PR alone: the token is set for that one command and never exported. Its other `gh` and `git` commands run as the person, its merge among them.
+
+How a station takes the token and pushes with it:
 
 ```sh
 export GH_TOKEN=$(python3 "$F/factory.py" token)        # again after 55 minutes, or on an authentication error
@@ -189,7 +197,7 @@ git -c credential.helper= -c 'credential.helper=!f() { echo username=x-access-to
     -c url.https://github.com/.pushInsteadOf=git@github.com: push ...
 ```
 
-Commits keep the local git identity. Merging is the `integrate` agent's: it opens the integration PR as the App (the token for that command alone), pushes and deletes branches with plain `git`, and merges it as the person (`gh` without `GH_TOKEN`), once each PR's head in it is approved: by a person, or by the product owner's acceptance, which the merge loop checks (`factory-merge` section 3). The acceptance is a Linear comment, not a GitHub review, and `main`'s ruleset does not require one: it is a rule the agents follow, not a barrier.
+Commits keep the local git identity. Merging is the `integrate` agent's, as the person (`gh` without `GH_TOKEN`), once each PR's head in it is approved: by a person, or by the product owner's acceptance, which the merge loop checks (`factory-merge` section 3). The acceptance is a Linear comment, not a GitHub review, and `main`'s ruleset does not require one: it is a rule the agents follow, not a barrier.
 
 ## Hand-back
 

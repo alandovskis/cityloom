@@ -108,18 +108,19 @@ avec `--cap-lints warn`. Il n’a pas de `-D warnings`.
     deux niveaux différents échouent);
   - sinon, une version supérieure à celle de la base.
 - **La vérification Documentation**, pour un changement à `website/`. `CI` ne la couvre pas.
-- **La fusion elle-même.** L’agent d’intégration (`.claude/agents/integrate.md`) fusionne les demandes de fusion en
-  un seul lot. Il fusionne leurs têtes approuvées sur une branche `integration/*`, augmente la version une seule fois,
-  selon le niveau le plus élevé qu’elles demandent (il écarte celle qui demande `major` ou qui est en conflit avec une autre du lot), exécute `just test` et
-  `just format-check`, et ouvre une seule demande de fusion d’intégration vers `main`. Il fusionne celle-ci avec un
-  commit de fusion, seulement quand chaque vérification a réussi ou a été sautée (aucune n’est nécessaire pour la
-  documentation hors de `website/`), que GitHub indique `CLEAN` et que la dernière exécution de Postsubmit sur `main`
-  a réussi. Juste avant, il relit chaque demande de fusion, et reconstruit le lot sans celle où des modifications sont
-  demandées ou dont la tête a changé. Un test, une vérification du formatage ou une vérification de l’intégration
-  continue en échec ne fusionne rien. L’agent de déploiement (`.claude/agents/deploy.md`) suit ensuite l’unique
-  déploiement du lot et vérifie le site en ligne. Dans l’usine logicielle, la tête de chaque demande de fusion est
-  d’abord approuvée, par une personne ou, pour une fonctionnalité que l’agent responsable de produit de l’usine peut
-  accepter (les conditions sont dans `.claude/skills/factory-accept/SKILL.md`), par l’acceptation de cet agent.
+- **La fusion elle-même.** L’agent d’intégration (`.claude/agents/integrate.md`) fusionne les demandes de fusion en un
+  seul lot. Il fusionne leurs têtes approuvées sur une branche `integration/*`, augmente la version une seule fois,
+  selon le niveau le plus élevé qu’elles demandent (il écarte celle qui demande `major` ou qui est en conflit avec une
+  autre du lot), exécute `just test` et `just format-check`, et ouvre une seule demande de fusion d’intégration vers
+  `main`. Il fusionne celle-ci avec un commit de fusion, seulement quand chaque vérification a réussi ou a été sautée
+  (aucune n’est nécessaire pour la documentation hors de `website/`), que GitHub indique `CLEAN` et que la dernière
+  exécution de Postsubmit sur `main` a réussi. Juste avant, il relit chaque demande de fusion, et reconstruit le lot
+  sans celle où des modifications sont demandées ou dont la tête a changé. Un test, une vérification du formatage ou une
+  vérification de l’intégration continue en échec ne fusionne rien. L’agent de déploiement (`.claude/agents/deploy.md`)
+  suit ensuite l’unique déploiement du lot et vérifie le site en ligne. Dans l’usine logicielle, la tête de chaque
+  demande de fusion est d’abord approuvée, par une personne ou, pour une fonctionnalité que l’agent responsable de
+  produit de l’usine peut accepter (les conditions sont dans `.claude/skills/factory-accept/SKILL.md`), par
+  l’acceptation de cet agent.
 - **Les barrières de l’usine** (`.claude/factory/gate.py`, décrites dans `.claude/factory/README.md`), pour un billet
   que l’usine construit :
   - `red` : les nouveaux tests compilent, chaque nouveau test échoue, et chaque ancien test réussit;

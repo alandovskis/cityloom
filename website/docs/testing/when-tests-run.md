@@ -94,16 +94,17 @@ itself.
     levels fail);
   - else, a version above the base's.
 - **The Documentation check**, for a change to `website/`. `CI` does not cover it.
-- **The merge itself.** The integrate agent (`.claude/agents/integrate.md`) merges pull requests as one batch. It
-  merges their approved heads onto a branch `integration/*`, raises the version once, by the highest level they ask for
-  (it leaves out one that asks for `major` or conflicts with another of the batch), runs `just test` and `just format-check`, and opens one integration pull
-  request into `main`. It merges that one with a merge commit, only when every check passed or was skipped (none is
-  needed for documentation outside `website/`), GitHub says `CLEAN` and `main`'s last Postsubmit run succeeded. Just
-  before, it reads each pull request again, and builds the batch again without one that has requested changes or a new
-  head. A failing test, format check or CI check merges nothing. The deploy agent (`.claude/agents/deploy.md`) then
-  watches the batch's one deploy and checks the live site. In the software factory, each pull request's head is
-  approved first: by a person or, for a feature that the factory's product owner agent may accept (the conditions are
-  in `.claude/skills/factory-accept/SKILL.md`), by that agent's acceptance of it.
+- **The merge itself.** The integrate agent (`.claude/agents/integrate.md`) merges pull requests as one batch. It merges
+  their approved heads onto a branch `integration/*`, raises the version once, by the highest level they ask for (it
+  leaves out one that asks for `major` or conflicts with another of the batch), runs `just test` and
+  `just format-check`, and opens one integration pull request into `main`. It merges that one with a merge commit, only
+  when every check passed or was skipped (none is needed for documentation outside `website/`), GitHub says `CLEAN` and
+  `main`'s last Postsubmit run succeeded. Just before, it reads each pull request again, and builds the batch again
+  without one that has requested changes or a new head. A failing test, format check or CI check merges nothing. The
+  deploy agent (`.claude/agents/deploy.md`) then watches the batch's one deploy and checks the live site. In the
+  software factory, each pull request's head is approved first: by a person or, for a feature that the factory's product
+  owner agent may accept (the conditions are in `.claude/skills/factory-accept/SKILL.md`), by that agent's acceptance of
+  it.
 - **The factory's gates** (`.claude/factory/gate.py`, described in `.claude/factory/README.md`), for an issue the
   factory builds:
   - `red`: the new tests compile, every new test fails, and every old test passes;

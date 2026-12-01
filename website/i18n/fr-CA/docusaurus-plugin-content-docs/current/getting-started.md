@@ -99,10 +99,12 @@ avertissement du compilateur les fait donc échouer. Le flux de prévérificatio
 changement touche `website/`, et la publie sur GitHub Pages depuis main. Ni l’un ni l’autre ne démarre pour un changement qui ne touche que la
 documentation. Leurs tâches `test` et d’intégration
 exécutent un service Postgres; les tâches de tests de l’interface et de bout en bout n’en ont pas besoin. Une demande de
-fusion n’augmente pas la version dans `crates/cityloom_editor/Cargo.toml` : sa description demande une version sur une
-ligne `Release: patch`, `minor`, `major` ou `none`, et le lot qui la fusionne augmente la version. `none` vaut pour un
-changement qui ne touche que la documentation et la configuration de l’intégration continue (`CI_CONFIGURATION` dans
-`scripts/ci/ci_changes.py` : `.github/`, `scripts/ci/`, `scripts/include/`, `scripts/check-version.sh` et `.claude/`).
+fusion, sauf la demande de fusion d’intégration, n’augmente pas la version dans `crates/cityloom_editor/Cargo.toml` : sa
+description demande une version sur une ligne `Release: patch`, `minor`, `major` ou `none`. Le lot qui la fusionne
+augmente la version sur sa demande de fusion d’intégration, intitulée `Release <version>: …`, où l’intégration continue
+exige la version supérieure. `none` vaut pour un changement qui ne touche que la documentation et la configuration de
+l’intégration continue (`CI_CONFIGURATION` dans `scripts/ci/ci_changes.py` : `.github/`, `scripts/ci/`,
+`scripts/include/`, `scripts/check-version.sh` et `.claude/`).
 
 [Tests](testing/index.md) indique à quel palier appartient un test et où va un nouveau test;
 [Ce qui doit réussir avant une fusion](testing/when-tests-run.md#ce-qui-doit-réussir-avant-une-fusion) indique ce qui
