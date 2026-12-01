@@ -46,12 +46,14 @@ A file's link is `https://github.com/<github.repo>/raw/<evidenceBranch>/clm-<n>/
 
 ## 4. The pull request
 
-**One PR per branch.** First look for it (`gh pr list --repo <github.repo> --head <gitBranchName> --state open --json number,url`). When the branch already has an open factory PR (a build after a rejection or a review's findings, or a head that moved), update it and never open a second: read its body (`gh pr view <pr> --repo <github.repo> --json body`), write the body below again for the current head, with this head's Proof, keeping any `### Product owner` block under `## Reviewers` exactly as it is (only `factory-accept` writes or removes it), and `gh pr edit <pr> --repo <github.repo> --body-file <file>` as the App (with `--title` when the version changed). Post no second `**Factory · PR**` record; post it if there is none.
+**One PR per branch.** First look for it (`gh pr list --repo <github.repo> --head <gitBranchName> --state open --json number,url`). When the branch already has an open factory PR (a build after a rejection or a review's findings, a conflict resolution, or a head that moved), update it and never open a second: read its body (`gh pr view <pr> --repo <github.repo> --json body`), write the body below again for the current head, with this head's Proof, keeping any `### Product owner` block under `## Reviewers` exactly as it is (only `factory-accept` writes or removes it), and `gh pr edit <pr> --repo <github.repo> --body-file <file>` as the App (with `--title` when the open PR's title is not in the form below). Post no second `**Factory · PR**` record; post it if there is none.
 
-Otherwise open it as the App from the issue's branch, against `github.base`, titled as the repository's merged PRs are (`<what it does> (<version>) (CLM-<n>)`, a tests-flow PR saying what its tests check; docs flow, which raises no version: `<what it documents> (CLM-<n>)`), with this body:
+Otherwise open it as the App from the issue's branch, against `github.base`, titled `<what it does> (CLM-<n>)`, with no version (a tests-flow PR saying what its tests check; docs flow: `<what it documents> (CLM-<n>)`), with this body:
 
 ```
 Part of CLM-<n>: <issue title>
+
+Release: <level>
 
 ## Behavior
 One line per line of the plan's Change.
@@ -67,7 +69,7 @@ For each behaviour, its evidence steps: the step's number and caption, then the 
 What was not checked and why, and the reviewer's testNotes. If nothing: "no unknowns identified within the checks performed".
 
 ## Rollback plan
-- How to roll back: revert the squashed commit (and anything stored data needs).
+- How to roll back: `git revert -m 1 <the PR's merge commit>`, the commit `Merge #<this PR's number> (CLM-<n>)` of the batch that merges it (and anything stored data needs). A PR being opened has no number yet: write `Merge #<PR number> (CLM-<n>)`.
 - When to roll back: what, seen on the live site, would force it.
 
 ## Out of scope for this PR
@@ -77,13 +79,17 @@ The plan's Out of scope.
 - Intent and code: a person who approves, or, for a feature `factory-accept` finds eligible, the product owner agent, whose acceptance takes the place of that approval (its `### Product owner` block, when there is one). Built by the software factory: test-writer, implement, reviewer and evidence-check agents; the red and green gates passed. (Docs flow: writer, reviewer and evidence-check agents; the docs gate passed. Tests flow: test-writer, reviewer and evidence-check agents; the tests gate passed, each new test catching a fault.)
 ```
 
-ending with the attribution lines the session gives for pull requests. Then post `**Factory · PR** <url>` on the issue. The issue stays in `linear.states.working` until step 5 is done: its state is what tells the merge loop the PR is its (README, **Four loops**).
+ending with the attribution lines the session gives for pull requests.
+
+**The `Release:` line** is on a line of its own, exactly `Release: <level>`, and is the only one. It is what CI and the merge loop read; the PR never raises the version itself. A new PR's level: docs flow `none`; tests flow `patch`; code flow, the level of the plan's `## Release` (a plan posted before that heading names it under `## Version`). An open PR's body keeps the level of its `Release:` line. One with no such line takes what this prints, its body being the open one, `<head>` its head now on GitHub: `python3 "$F/batch.py" level --repo "$CLAUDE_PROJECT_DIR" --base origin/<github.base> --head <head> --body-file <file>`. Exit 0: that level (`major`: hand back). Exit 1: a new PR's level, as above. Anything else: hand back with the output. A PR is opened with its line; an edit of the description starts no CI.
+
+Then post `**Factory · PR** <url>` on the issue. The issue stays in `linear.states.working` until step 5 is done: its state is what tells the merge loop the PR is its (README, **Four loops**).
 
 ## 5. Prepare it, then the product owner
 
-**First, what comes before.** README **Where an issue is**, step 3, decides whether the open PR is this step's. A rejection whose findings are not built, review findings at the head, or a review the branch owes, goes where it says: never to the `merge` agent, a capture or `factory-accept` first. This holds after a rebase too.
+**First, what comes before.** README **Where an issue is**, step 3, decides whether the open PR is this step's. A rejection whose findings are not built, review findings at the head, or a review the branch owes (a conflict resolution not yet reviewed among them: `factory-implement` section 2), goes where it says: never to the `merge` agent, a capture or `factory-accept` first. This holds after a rebase too. Otherwise a PR that `factory-implement`'s **trial merge** shows in conflict goes to `factory-build`, **Resolving a conflict**, never to the `merge` agent or `factory-accept`.
 
-Dispatch the `merge` agent with the PR's number, `<wt>` and the issue's `E2E_PORT` (README, **Side by side**), in the background: it brings the PR up to date with `main`, fixes failing checks and SonarCloud issues on the branch, and hands it back green and `CLEAN`; it never merges. A STOP from the merge agent is a hand-back, quoting its report. Once it has handed the PR back green and `CLEAN`, make these hold, in order, whether this run's agent moved the head or an earlier, stopped run did:
+Dispatch the `merge` agent with the PR's number, `<wt>` and the issue's `E2E_PORT` (README, **Side by side**), in the background: it brings the PR up to date with `main`, fixes failing checks and SonarCloud issues on the branch, and hands it back green and `CLEAN`; it never merges. On a STOP from the merge agent, run `factory-implement`'s **trial merge** again: a conflict (`main` moved meanwhile) goes to `factory-build`, **Resolving a conflict**; no conflict is a hand-back, quoting its report; anything else leaves the issue for the next pass, reporting both. Once it has handed the PR back green and `CLEAN`, make these hold, in order, whether this run's agent moved the head or an earlier, stopped run did:
 
 1. **A green record names the head** (docs flow: a `docs` record; tests flow: a `tests` record). If none does, run the green gate on it (`factory-build` step 4, which posts a new green record and pushes nothing new; docs flow: the docs gate, step D2; tests flow: the tests gate, step T2, with `--proved <sha>`, the sha of the last `**Factory · tests**` record, which keeps that proof when the rebase changed nothing it rests on and runs the faults again otherwise). The new green record carries the earlier one's `Fixes rejection:` lines by `factory-build`, **The `Fixes rejection:` lines**.
 2. **The evidence is the head's**: published under `clm-<n>/<head sha>/` and linked from the PR's body. If not, capture, check and publish again (steps 1 to 3), then update the PR (step 4).
@@ -91,7 +97,7 @@ Dispatch the `merge` agent with the PR's number, `<wt>` and the issue's `E2E_POR
 
 If `factory-accept` stops at its step 0, having done nothing: where time or this step's next run clears the cause (a check still running, or `main` moved again so the PR is no longer `CLEAN`), leave the issue where it is for the next pass. Anything else (the heads differ, a check failed after the agent reported it ready, a record or evidence still missing after the two points above) is a hand-back, quoting what `factory-accept` reported.
 
-Once the issue is in `linear.states.review`, the merge loop (`factory-merge`) owns the PR: it merges it once the product owner's acceptance of its head holds or a person approves that head. If the PR then falls behind `main` or a check goes red while it is not approved, the merge loop moves the issue back to `linear.states.working` and the implement loop places it again (README, **Where an issue is**, step 3).
+Once the issue is in `linear.states.review`, the merge loop (`factory-merge`) owns the PR: it merges it once the product owner's acceptance of its head holds or a person approves that head. If the PR then conflicts with `main` or a check goes red, approved or not, or it is `DIRTY` with neither approval, the merge loop moves the issue back to `linear.states.working` and the implement loop places it again (`factory-implement` section 2; README, **Where an issue is**, step 3). Falling behind `main` alone sends nothing back.
 
 **Hand-back**: `labels.needsReview`, `**Factory · handed back** (evidence)` with the gaps or the merge agent's report.
 

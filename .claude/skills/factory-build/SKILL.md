@@ -1,13 +1,13 @@
 ---
 name: factory-build
-description: Use when the software factory has a planned CityLoom issue and its worktree and must turn the plan into tests and code - the test-writer's red commit, the red gate, the implementer, the green gate and the push - or, for a documentation issue, into pages - the writer, the docs gate and the push - or, for an issue that asks only for tests, into tests proved by faults - the test-writer, the tests gate and the push - or when the review sends findings back to the implementer, the writer or the test-writer, or the product owner rejects a feature.
+description: Use when the software factory has a planned CityLoom issue and its worktree and must turn the plan into tests and code - the test-writer's red commit, the red gate, the implementer, the green gate and the push - or, for a documentation issue, into pages - the writer, the docs gate and the push - or, for an issue that asks only for tests, into tests proved by faults - the test-writer, the tests gate and the push - or when the review sends findings back to the implementer, the writer or the test-writer, or the product owner rejects a feature, or when the issue's open pull request conflicts with main.
 ---
 
 # Factory build: tests first, then the code, each through its gate
 
 Takes one planned CityLoom issue from its plan to a green branch on `origin`. The tests are written first by the `test-writer`, who never sees an implementation; the code by the `implement` agent, who may not change a test. A script decides each hand-over: `gate.py red` and `gate.py green`. Read `.claude/factory/README.md` first. Below, `$F` is `$CLAUDE_PROJECT_DIR/.claude/factory`, `<wt>` the issue's worktree, and every round limit is `rounds.*` of `python3 "$F/factory.py" config`.
 
-The flow is the `Flow:` line of the issue's `**Factory · triage: feasible**` record (none: `code`; README, **Three flows**). The steps 1 to 4 below are the code flow's; an issue of the docs flow goes to **The docs flow** instead, and one of the tests flow to **The tests flow**.
+The flow is the `Flow:` line of the issue's `**Factory · triage: feasible**` record (none: `code`; README, **Three flows**). The steps 1 to 4 below are the code flow's; an issue of the docs flow goes to **The docs flow** instead, and one of the tests flow to **The tests flow**. An open PR that conflicts with `main`, in any flow, goes to **Resolving a conflict**.
 
 Run the gates from the main checkout's copy of `gate.py` (`$F`), never from the worktree's: the worktree is what is judged. They need the database: `just db` prints the `DATABASE_URL` to export. The base is the commit the branch started from: `BASE=$(git -C <wt> merge-base HEAD origin/main)`. Other issues build beside this one (README, **Side by side**): run every gate with the issue's port, `E2E_PORT=$((20000 + <n>))`, in the environment, and give that port to every agent you dispatch for it.
 
@@ -33,7 +33,7 @@ Skip to step 4 when a `**Factory · green**` record names `<wt>`'s HEAD, unless 
 
 Dispatch the `implement` agent with `<wt>`, the issue's key, title, description and comments, the plan, the red record's sha and its gate report, and on a later round the green gate's problems or the findings of the round (the `factory-review` skill sends you back here with the review's, `factory-accept` with the product owner's). Do not write the code yourself. The guard of `.claude/settings.json` refuses its edits to the tests; it may still try, and the green gate catches whatever got through.
 
-It returns `{ head, commits, version, checks, notes }`, or `{ dispute }`: a test it believes is wrong, or a dependency between slices the plan did not name, which the dependency guard refuses. A dispute is handed back, quoting it whole: a person decides whether the test or the implementer is right, and changes the test (or the guard's table) in `<wt>` if it is the test (a new commit with the `Factory-Red` trailer, then a new red record by hand or by running step 2).
+It returns `{ head, commits, checks, notes }`, or `{ dispute }`: a test it believes is wrong, or a dependency between slices the plan did not name, which the dependency guard refuses. A dispute is handed back, quoting it whole: a person decides whether the test or the implementer is right, and changes the test (or the guard's table) in `<wt>` if it is the test (a new commit with the `Factory-Red` trailer, then a new red record by hand or by running step 2).
 
 ## 4. The green gate
 
@@ -41,20 +41,20 @@ It returns `{ head, commits, version, checks, notes }`, or `{ dispute }`: a test
 python3 "$F/gate.py" green --repo <wt> --base "$BASE" --red <red sha>
 ```
 
-`<red sha>` is the latest red record's sha while it is in `<wt>`'s history. After a rebase (the `merge` agent brings the PR up to date with `main`) the red commit has a new sha: it is then the last commit of the branch carrying the trailer, `git -C <wt> log -1 --format=%H --grep '^Factory-Red: CLM-<n>$' "$BASE"..HEAD`; say so in the green record. No such commit means the history lost the red commit: hand back.
+`<red sha>` is the latest red record's sha while it is in `<wt>`'s history. After a rebase (the `merge` agent brings the PR up to date with `main`, or **Resolving a conflict**) the red commit has a new sha: it is then the last commit of the branch carrying the trailer, `git -C <wt> log -1 --format=%H --grep '^Factory-Red: CLM-<n>$' "$BASE"..HEAD`; say so in the green record. No such commit means the history lost the red commit: hand back.
 
 - `PASS`: push the branch as the App (README, **Acting on GitHub as the App**): `git -C <wt> push -u origin HEAD` with the App's credential helper. The red commit goes up with the green ones, so the branch shows the tests failing and then passing. Then post `**Factory · green** \`<HEAD sha>\``, directly under it the record's `Fixes rejection:` lines if it has any (below), then the gate's report and the implementer's `notes`. The issue goes on to `factory-review`. (When `factory-evidence` step 5 runs this gate again on a head that moved, the issue goes on as that step says.)
 - `FAIL`: back to step 3 with the gate's problems, quoted; at most `rounds.green` rounds in all, then hand back with the last report. A problem that says a test or a guarded file changed since the red commit is never fixed by the implementer changing it back by hand: send it back, and if it comes again, hand back.
 - `REFUSED`: as for the red gate. A red commit not in the history means the history was rewritten: hand back.
 
-A push that git rejects (someone else pushed to the branch) is a hand-back: never force-push.
+A push that git rejects (someone else pushed to the branch) is a hand-back: never force-push. (The one force-push of this skill is **Resolving a conflict**'s, after its own rebase.)
 
 ## The `Fixes rejection:` lines
 
 They are what lets the product owner judge a rejected feature again (`factory-accept` step 4), so they are written by these rules alone. They are the lines of a `**Factory · green**` record directly under its header, before anything else, each exactly `Fixes rejection: <k>`. Only lines there count: the same text anywhere else in a record (the gate's report, anyone's notes) is not one.
 
 - **Added** in one case: on the green record of a rejection round (below) in which the implementer made new commits for rejection `<k>`'s findings.
-- **Carried**: once written, a line is on every later green record of the branch, whoever posts it: after a later build round (this skill), or after the gate runs again on a rebased head (this skill, or `factory-evidence` step 5). Copy every such line from the newest green record before the new one that counts (`factory-triage`, **Whose records count**), as long as the branch keeps the fix commits: they are still in it, rebased or built upon. A history that dropped one, or one where you cannot tell, gets none.
+- **Carried**: once written, a line is on every later green record of the branch, whoever posts it: after a later build round (this skill), or after the gate runs again on a rebased head (this skill, **Resolving a conflict** included, or `factory-evidence` step 5). Copy every such line from the newest green record before the new one that counts (`factory-triage`, **Whose records count**), as long as the branch keeps the fix commits: they are still in it, rebased or built upon. A history that dropped one, or one where you cannot tell, gets none.
 - **Never otherwise**: not from your reading of the diff, and not added to a record afterwards. A newer rejection needs a line of its own `<k>`: an earlier line says nothing about it.
 
 ## A rejection round
@@ -114,8 +114,108 @@ It prints the brief report, for the test-writer, and writes the full one, for ev
 
 A push that git rejects is a hand-back: never force-push.
 
+## Resolving a conflict
+
+For an open factory PR whose issue is in `linear.states.working` and that the trial merge shows in conflict with `origin/<github.base>` (`factory-implement`, **The trial merge**), approved or not, in every flow. The `resolve` agent rebases the branch; the gates judge from history what it did, never its reply; the reviewer reads the new head; and the PR needs a new approval, since its head moved. Below, `<pr>` is the PR, `<branch>` its branch (`gh pr view <pr> --repo <github.repo> --json headRefName --jq .headRefName`), and `<red'>` a rewritten red commit.
+
+### Restoring the old head
+
+Wherever **restore** is said below. It sets the rewritten commits aside under a name of their own and makes the branch again at `<old>`, so nothing is lost. When `test -d "$(git -C <wt> rev-parse --git-path rebase-merge)" || test -d "$(git -C <wt> rev-parse --git-path rebase-apply)"` exits 0, first `git -C <wt> rebase --abort`. Then `git -C <wt> status --porcelain --untracked-files=all` must print nothing: otherwise hand back, leaving the worktree as it is. Then, when `git -C <wt> rev-parse --abbrev-ref HEAD` prints `HEAD`, `git -C <wt> checkout -q <branch>`. When `git -C <wt> rev-parse HEAD` prints `<old>`, it is restored. Otherwise, these three, in order (`<short>` is `git -C <wt> rev-parse --short HEAD`; a name already taken gets `-2`, `-3`):
+
+```sh
+git -C <wt> branch -m <branch> resolve-set-aside/clm-<n>-<short>
+git -C <wt> checkout -q --no-track -b <branch> <old>
+git -C <wt> branch -q --set-upstream-to=origin/<branch> <branch>
+```
+
+A run stopped between the first and the second leaves `HEAD` on a `resolve-set-aside/` branch with no `<branch>`: run the last two. A command that fails or is refused is a hand-back with its output: never try another command or form that does the same thing.
+
+### R1. The worktree, the old head and the new base
+
+1. When one of the two rebase folders above exists, `git -C <wt> rebase --abort`.
+2. `git -C <wt> rev-parse --abbrev-ref HEAD` prints `<branch>`. `HEAD` (a stopped run left it detached): `git -C <wt> checkout -q <branch>`. A `resolve-set-aside/` name: finish the restore above, once `<old>` is read (item 4). Any other name: hand back.
+3. `git -C <wt> status --porcelain --untracked-files=all` prints nothing; otherwise hand back, discarding nothing.
+4. `git -C "$CLAUDE_PROJECT_DIR" fetch -q origin`, then `git -C "$CLAUDE_PROJECT_DIR" fetch -q origin refs/pull/<pr>/head`. **`<old>`** is the PR's head, read now, before any agent is dispatched: `gh pr view <pr> --repo <github.repo> --json headRefOid --jq .headRefOid`. **`<new>`**, the new base, is `git -C <wt> rev-parse origin/<github.base>`. Keep both for the whole resolution: never take either from the agent, and never read them again.
+5. The worktree's `HEAD` is `<old>`. When it is not: `git -C <wt> merge-base --is-ancestor <old> HEAD` exit 0 (commits the PR does not have), or `git -C <wt> merge-base --is-ancestor HEAD <old>` exit 0 (someone else pushed to the branch): hand back, naming the commits. Both exit 1 (a rewrite a stopped run left): **restore**.
+6. The conflict is still there: `python3 "$F/batch.py" conflicts --repo "$CLAUDE_PROJECT_DIR" --ours <new> --theirs <old>; echo "exit $?"`. Paths, then `exit 1`, with no `Traceback`: go on with them. `clean`, then `exit 0`: there is nothing to resolve: `factory-evidence` step 5. Anything else: leave the issue and report the output.
+
+### R2. The `Release:` line
+
+A PR's description says its release level in a `Release:` line, and an edit of the description starts no CI: it is written before the push. A PR with none (opened before there was one) raised the version itself, which the resolution undoes, so the level is read now, from `<old>`. One command:
+
+```sh
+body=$(mktemp)
+if ! gh pr view <pr> --repo <github.repo> --json body --jq .body > "$body"; then echo "body not read"
+elif LC_ALL=C grep -qE '^Release: (none|patch|minor|major)[[:space:]]*$' "$body"; then echo "has its line"
+elif level=$(python3 "$F/batch.py" level --repo "$CLAUDE_PROJECT_DIR" --base <new> --head <old> --body-file "$body") && [ "$level" != major ]; then { printf 'Release: %s\n\n' "$level"; cat "$body"; } > "$body.new" && gh pr edit <pr> --repo <github.repo> --body-file "$body.new" && echo "added Release: $level"
+else echo "no level: $level"; fi
+```
+
+`has its line`, or `added Release: <level>`: go on. Anything else: hand back with the output.
+
+### R3. The resolve agent
+
+Rounds: at most `rounds.resolve` for this resolution, counted from 1. A later conflict of the same PR is a new resolution, with its own rounds. Each round starts with the worktree at `<old>`.
+
+Dispatch the `resolve` agent with `<wt>`, the issue's key, title, description and comments, the latest `**Factory · plan**` record's plan, the flow, the PR's number, `<old>`, `<new>` as the base, the conflicting paths, the port, and on a later round the failed check and its problems, quoted (tests flow: the tests gate's brief report, never the full one, and no path of a report). Do not resolve a conflict yourself.
+
+- `{ "handback": { why, files } }`: **restore**, then hand back, quoting it.
+- `{ old, head, base, conflicts, notes }`: check it against your own values. All must hold: `old` is `<old>`; `base` is `<new>`; `head` is what `git -C <wt> rev-parse HEAD` prints; `git -C <wt> rev-parse --abbrev-ref HEAD` prints `<branch>`; `git -C <wt> status --porcelain --untracked-files=all` prints nothing; neither rebase folder exists; and `git -C <wt> merge-base --is-ancestor <new> HEAD` exits 0. All hold, and `HEAD` is `<new>` (every commit was dropped: `main` already holds the change): **restore**, then hand back. All hold otherwise: R4.
+- A check that does not hold, or a reply that is neither object: a **failed round**, its problem what did not hold.
+
+**A failed round** (here, or a `FAIL` in R4 or R5): **restore**, so the next attempt starts from the old head. Below `rounds.resolve` rounds: back to R3 with the problems. At the last: hand back with the last report. A failed green gate comes back here too, never to the implementer. These gate runs count only in `rounds.resolve`.
+
+### R4. The resolved gate
+
+It reads Cargo manifests with `tomllib`, so run it with Python 3.11 or later where there is one (this command picks one; without any, the gate runs and refuses what it cannot read). `<old>` and `<new>` are R1's:
+
+```sh
+PY=; for p in python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 python3.14 python3.13 python3.12 python3.11; do "$p" -c 'import tomllib' 2>/dev/null && { PY=$p; break; }; done; "${PY:-python3}" "$F/gate.py" resolved --repo <wt> --base <new> --old <old>
+```
+
+- `PASS`: R5.
+- `FAIL`: a failed round.
+- `REFUSED` naming `tomllib` (no such Python on this machine): **restore**, then hand back with `labels.needsSetup` and the report. Any other `REFUSED`, or no verdict: **restore**, then hand back with the output.
+
+### R5. The flow's own proof, from the start
+
+`<new>` is the base of every gate here.
+
+- **Code flow.** First the tests must still fail without the change, on the new `main`. `<red'>` is, of `<new>..HEAD`, oldest first, the last of the unbroken run of commits at its start that carry the trailer (a later one, a rejection round's, comes after the code it was written against, so the earlier tests pass there):
+
+  ```sh
+  git -C <wt> rev-list --reverse --topo-order <new>..HEAD | while read c; do git -C <wt> log -1 --format=%B $c | grep -qx 'Factory-Red: CLM-<n>' || break; echo $c; done | tail -n 1
+  ```
+
+  Nothing printed: **restore**, then hand back: the history lost the red commit. Otherwise `git -C <wt> checkout -q --detach <red'>`, then `python3 "$F/gate.py" red --repo <wt> --base <new>`, then, whatever it said, `git -C <wt> checkout -q <branch>` (it fails: hand back with the output).
+  - `PASS`: the green gate, step 4's command alone (its push and record are R6's), with `--base <new>` and `--red <sha>`, `<sha>` being the **last** commit with the trailer, `git -C <wt> log -1 --format=%H --grep '^Factory-Red: CLM-<n>$' <new>..HEAD`, which may be `<red'>`. `PASS`: R6. `FAIL`: a failed round. `REFUSED`: as step 4 says, after a **restore**.
+  - `FAIL` with a problem that a new test `already passes`, or `the red commit adds no test`: `main` already does it. **Restore**, then hand back with the report.
+  - Any other `FAIL`: a failed round.
+  - `REFUSED`: as step 2 says; where that is a hand-back, **restore** first.
+- **Docs flow.** Step D2's gate command alone (its push and record are R6's), with `--base <new>`. `PASS`: R6. `FAIL`: a failed round. `REFUSED`: as step D2 says, with a **restore** before a hand-back.
+- **Tests flow.** Step T2's gate command alone (its push and record are R6's), with `--base <new>` and without `--proved`: the faults run again. `PASS`: R6. Every `FAIL`: a failed round (no planner revision here). `REFUSED`: as step T2 says, with a **restore** before a hand-back.
+
+### R6. Push and record
+
+Push as the App (README, **Acting on GitHub as the App**), with the lease on the old head spelled out:
+
+```sh
+git -C <wt> -c credential.helper= -c 'credential.helper=!f() { echo username=x-access-token; echo password=$GH_TOKEN; }; f' -c url.https://github.com/.pushInsteadOf=git@github.com: push --force-with-lease=<branch>:<old> -u origin HEAD:refs/heads/<branch>
+```
+
+Refused, by git, GitHub or a hook: **restore**, then hand back with the output. Nothing was pushed: never push with `--force`, and never try another form.
+
+Then post the records at once. Each green, docs or tests record here holds, under its header (and, for a green record, directly under any `Fixes rejection:` lines, carried by **The `Fixes rejection:` lines**), the line `Conflict resolution: \`<old>\` onto \`<new>\``, then its gate's report, then the agent's `conflicts` and `notes`.
+
+- Code flow: when `<red'>` is also the last commit with the trailer, first `**Factory · red** \`<red'>\`` with the red gate's report. When it is not, post no red record (it would be taken for the green gate's `--red`): the red gate's report goes in the green record. Then `**Factory · green** \`<HEAD sha>\``.
+- Docs flow: `**Factory · docs** \`<HEAD sha>\``. Tests flow: `**Factory · tests** \`<HEAD sha>\``, with the full report.
+
+### R7. Review, evidence, approval
+
+Run `factory-review` on the new head: the record's `Conflict resolution:` line makes it a review of a conflict resolution. Its findings go to the flow's usual agent, as from any review. Once it passes, `factory-evidence` from step 1, which updates the PR and, in its step 5, has the `merge` agent prepare it and runs `factory-accept`. The issue returns to `linear.states.review` there and needs a new approval, a person's or the product owner's, by the same rules as any head.
+
 **Hand-back**: `labels.needsReview` (`save_issue`, `addLabels`), `**Factory · handed back** (build)` with the station, the round, and the exact output that blocked it. The worktree and its commits stay as they are.
 
 ## Report
 
-Each step taken, each gate's verdict with its report, the red and green shas (docs flow: the docs record's sha; tests flow: the tests record's sha), the push, the records posted, the issues filed for bugs the tests found, and any hand-back with its reason.
+Each step taken, each gate's verdict with its report, the red and green shas (docs flow: the docs record's sha; tests flow: the tests record's sha), the push, the records posted, the issues filed for bugs the tests found, and any hand-back with its reason. Resolving a conflict: `<old>` and `<new>`, each round with the agent's reply and each gate's verdict, and any `resolve-set-aside/` branch left.

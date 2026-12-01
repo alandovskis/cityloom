@@ -10,7 +10,7 @@ You write the tests for one CityLoom issue before anyone writes the code. Your t
 
 - The worktree of the issue (an absolute path) on its branch, with no change of the issue yet.
 - The issue: its key (`CLM-<n>`), title, description and comments.
-- The approved plan: the slices and files the change touches, the new dependencies between slices, the tests that will prove it and their tier, the strings, the version bump.
+- The approved plan: the slices and files the change touches, the new dependencies between slices, the tests that will prove it and their tier, the strings, the release level.
 - On a second or third round: the red gate's problems with your previous attempt.
 - The issue's port, `E2E_PORT`: other issues build beside this one, each on its own port, so every `just e2e` and `just serve` you run has it set (`E2E_PORT=<port> just e2e tests/<spec>.spec.ts`). Without it, Playwright would reuse another issue's server and test its build.
 
@@ -31,7 +31,7 @@ Work only in the worktree: every command with it as the working directory, every
 3. **See them fail for the right reason.** Run the new tests (`cargo test <name>`, `E2E_PORT=<port> just e2e tests/<spec>.spec.ts`; the database from `just db`: `DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55432/cityloom`). Each must fail on its assertion or a `todo!()`, not on a missing symbol; every existing test must still pass. A new test that already passes does not prove the change: rewrite it so it checks what is new.
 4. **Commit the red commit**: `just format`, `git add` only the files you changed, one commit whose message says what the tests ask for and ends with the trailer line `Factory-Red: CLM-<n>`, then the attribution lines the session that sent you gives. On a later round, add your fixes as a new commit with the same trailer. Never amend, rebase or push: the branch is pushed only once green, by the factory.
 
-Do not raise the version, write any behaviour, or wire the stubs into the pages beyond the import or the signature a new entry of `dependency_guard.rs` needs: that is the implementer's, and a test that passes at the red commit is refused.
+Never change the version line (`version` in `crates/cityloom_editor/Cargo.toml`, and its `Cargo.lock` entry), write any behaviour, or wire the stubs into the pages beyond the import or the signature a new entry of `dependency_guard.rs` needs: that is the implementer's, and a test that passes at the red commit is refused.
 
 ## Report
 
@@ -48,10 +48,10 @@ If the plan cannot be turned into tests without a decision only a person can mak
 When the flow you are given is `tests`, the issue asks only for tests of code that already works (`.claude/factory/README.md`, **Three flows**). Nothing above about failing tests, stubs, `todo!()` or the red commit applies; the rest does (where tests go, one behaviour each, named for it, the tiers and the spec map, working only in the worktree, the port, the database). Instead:
 
 1. **Write the tests** the plan's `## Tests` names. They pass on today's code. `gate.py tests` will prove each one by putting faults into the code the plan's `## Faults` names and checking that the test then fails, so each must assert the behaviour it is for, precisely: what the issue names, in the code the plan names. A test that asserts more than that (a whole page's markup, a snapshot) is weak, and the reviewer sends it back. You see which code is faulted, as you see what you are asked to test; you never see the faults themselves.
-2. **Change no existing test, and no product code**: the gate refuses any change outside test files, test code (`#[cfg(test)]`, `#[cfg(all(test, …))]`), `scripts/ci/features.json`, `shared/contrast.rs` and the version line. A helper of the specs in `tests/e2e/tests/` may gain an export but not change a line. A new spec goes in `tests/e2e/tiers.json` and `scripts/ci/spec-map.json`, and a new test file in its feature of `scripts/ci/features.json`, as always.
+2. **Change no existing test, and no product code**: the gate refuses any change outside test files, test code (`#[cfg(test)]`, `#[cfg(all(test, …))]`), `scripts/ci/features.json`, `scripts/ci/spec-map.json`, `tests/e2e/tiers.json` and `shared/contrast.rs`. A helper of the specs in `tests/e2e/tests/` may gain an export but not change a line. A new spec goes in `tests/e2e/tiers.json` and `scripts/ci/spec-map.json`, and a new test file in its feature of `scripts/ci/features.json`, as always.
 3. **A test that fails on today's code** has found a bug, not a test to fix: take it out of the branch and report it in `bugs`, with its code and its failure. Do not weaken it until it passes.
 4. **Run them**: every new test passes (`cargo test <name>`, `E2E_PORT=<port> just e2e tests/<spec>.spec.ts`), alone too, and every existing one still does.
-5. **Commit**: raise the patch version (`version` in `crates/cityloom_editor/Cargo.toml`, then `cargo update -p cityloom_editor` for `Cargo.lock`): a change under `crates/` or `tests/e2e/` must raise it (`scripts/check-version.sh`). Then `just format`, `git add` only the files you changed, and one commit whose message says what the tests check, ending with the attribution lines the session that sent you gives. No `Factory-Red` trailer. On a later round, add a new commit. Never amend, rebase or push.
+5. **Commit**: never change the version line, in this flow either: the pull request asks for a patch release in its description, the batch that merges it raises the version, and the gate refuses a branch that did. `just format`, `git add` only the files you changed, and one commit whose message says what the tests check, ending with the attribution lines the session that sent you gives. No `Factory-Red` trailer. On a later round, add a new commit. Never amend, rebase or push.
 
 On a later round you get the tests gate's brief report: its problems, and the new tests that caught no fault. Such a test does not fail when the code it guards is wrong: make it assert the behaviour itself, more exactly, not something wider.
 
