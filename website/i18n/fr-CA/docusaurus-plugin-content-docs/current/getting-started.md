@@ -101,10 +101,11 @@ documentation. Leurs tâches `test` et d’intégration
 exécutent un service Postgres; les tâches de tests de l’interface et de bout en bout n’en ont pas besoin. Une demande de
 fusion, sauf la demande de fusion d’intégration, n’augmente pas la version dans `crates/cityloom_editor/Cargo.toml` : sa
 description demande une version sur une ligne `Release: patch`, `minor`, `major` ou `none`. Le lot qui la fusionne
-augmente la version sur sa demande de fusion d’intégration, intitulée `Release <version>: …`, où l’intégration continue
-exige la version supérieure. `none` vaut pour un changement qui ne touche que la documentation et la configuration de
-l’intégration continue (`CI_CONFIGURATION` dans `scripts/ci/ci_changes.py` : `.github/`, `scripts/ci/`,
-`scripts/include/`, `scripts/check-version.sh` et `.claude/`).
+augmente la version sur sa demande de fusion d’intégration, où l’intégration continue exige la version supérieure. Cette
+demande de fusion est intitulée `Release <version>: CLM-<a>, CLM-<b>`, ou `Release: CLM-<a>` quand il n’y a pas de
+nouvelle version. `none` vaut pour un changement qui ne touche que la documentation et la configuration de l’intégration
+continue (`CI_CONFIGURATION` dans `scripts/ci/ci_changes.py` : `.github/`, `scripts/ci/`, `scripts/include/`,
+`scripts/check-version.sh` et `.claude/`).
 
 [Tests](testing/index.md) indique à quel palier appartient un test et où va un nouveau test;
 [Ce qui doit réussir avant une fusion](testing/when-tests-run.md#ce-qui-doit-réussir-avant-une-fusion) indique ce qui

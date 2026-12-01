@@ -187,7 +187,7 @@ A factory PR is opened as the App, so its author is the App and a person can app
 - `factory-build`'s pushes of an issue's branch, a conflict resolution's included;
 - the pushes to the evidence branch (`factory-evidence`, `factory-accept`);
 - `factory-evidence` opening the factory PR and updating its body;
-- of the `integrate` agent's commands, `gh pr create` for the integration PR alone: the token is set for that one command and never exported. Its other `gh` and `git` commands run as the person, its merge among them.
+- of the `integrate` agent's commands, `gh pr create` for the integration PR alone: it passes the token to that command and never exports it. Its merge runs with the token unset, and its `git push` commands, a merged PR's branch delete among them, use git's own credentials for `origin`.
 
 How a station takes the token and pushes with it:
 
