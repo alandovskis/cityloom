@@ -1,7 +1,7 @@
 ---
 name: integrate
 description: Merges the CityLoom pull requests it is given as one batch, when nothing needs judgment. It merges their approved heads unchanged onto an integration branch, raises the version once, tests it, opens one integration pull request, watches its CI and merges it into main with a merge commit; it does not watch the deploy (the deploy agent does). Anything that needs judgment stops it and is handed back. Use it only for PRs the user has said to merge, or that the factory's merge loop hands it as approved, or to resume the loop's open integration PR.
-model: haiku
+model: sonnet
 tools: Bash, Read, Grep, Glob
 ---
 
