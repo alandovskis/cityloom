@@ -278,17 +278,18 @@ Ce qui relève de JavaScript est décrit dans [Architecture](architecture/index.
 
 - Le titre d’une demande de fusion est une ligne qui dit ce que fait le changement. Il commence par une majuscule et
   n’a ni point final ni préfixe de type comme `feat:`. Exemple : `.claude/skills/factory-evidence/SKILL.md`
-  (`<what it does> (<version>) (CLM-<n>)`). **Revue**
-- Après ce que fait le changement, le titre donne la version, quand la demande de fusion l’augmente, puis la clé du
-  billet. GitHub ajoute le numéro. Exemple :
-  `Keep a junction's folded options reachable by heading (0.113.1) (CLM-50) (#289)`. **Revue**
+  (`<what it does> (CLM-<n>)`). **Revue**
+- Après ce que fait le changement, le titre donne la clé du billet, et aucune version. Exemple :
+  `Keep a junction's folded options reachable by heading (CLM-50)`. **Revue**
 - Une demande de fusion fait ce que demande son billet et rien d’autre : aucun remaniement, renommage ni correctif
   ailleurs. Exemple : `.claude/agents/reviewer.md` (Scope). **Revue**
 - Chaque changement est un commit distinct, fait une fois que ses tests réussissent. Exemple : `CLAUDE.md`
   (Conventions and gotchas). **Revue**
-- Une demande de fusion augmente la version dans `crates/cityloom_editor/Cargo.toml` (majeure pour un changement
-  incompatible, mineure pour une fonctionnalité, corrective pour un correctif) et met à jour `Cargo.lock`, à moins de
-  ne changer que la documentation et la configuration de l’intégration continue (voir [Ce qui doit réussir avant une
-  fusion](testing/when-tests-run.md#ce-qui-doit-réussir-avant-une-fusion)). Exemple : `scripts/check-version.sh` (`version_of`).
-  **Outil** (la tâche Version bump du flux de prévérification) pour l’augmenter, **Revue** pour le choix de majeure,
-  mineure ou corrective et pour `Cargo.lock`.
+- Une demande de fusion n’augmente pas la version dans `crates/cityloom_editor/Cargo.toml`. Sa description demande une
+  version sur une ligne à part : `Release: major` pour un changement incompatible, `Release: minor` pour une
+  fonctionnalité, `Release: patch` pour un correctif, ou `Release: none` pour la seule documentation et la seule
+  configuration de l’intégration continue. L’agent d’intégration fusionne les demandes de fusion en lot, et augmente la
+  version et met à jour `Cargo.lock` une seule fois pour le lot (voir
+  [Ce qui doit réussir avant une fusion](testing/when-tests-run.md#ce-qui-doit-réussir-avant-une-fusion)). Exemple :
+  `.claude/factory/batch.py` (`next_version`). **Outil** (la tâche Version bump du flux de prévérification) pour que
+  la version d’une demande de fusion qui porte cette ligne reste telle quelle, **Revue** pour le choix du niveau.
