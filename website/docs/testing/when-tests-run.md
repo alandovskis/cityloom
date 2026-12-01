@@ -82,7 +82,11 @@ itself.
 ## What must pass before a merge
 
 - **`CI`**, presubmit's last job. It fails when any job failed or was cancelled, and passes the ones `changes` skipped.
-- **SonarCloud.** It is not part of `CI` and never blocks a merge. The merge agent (`.claude/agents/merge.md`) still
+- **SonarCloud.** It is not part of `CI`, and GitHub requires it for no merge. The integrate agent
+  (`.claude/agents/integrate.md`) waits for the `SonarCloud analysis` check on a batch's integration pull request whenever
+  the workflow runs for it (a change beyond documentation), and merges no batch on which it fails. SonarCloud's own
+  `SonarCloud Code Analysis` check, its quality gate, is not on every pull request: the integrate agent does not wait for
+  one, and when one is listed, its failure stops the batch too. The merge agent (`.claude/agents/merge.md`) still
   requires no open issue and no hotspot on the pull request, and the quality gate `OK`. The gate's other conditions are
   coverage of new code of at least 80 % and duplication of at most 3 %.
 - **The version.** The batch that merges a pull request raises the version in `crates/cityloom_editor/Cargo.toml`. A

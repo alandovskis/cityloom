@@ -94,7 +94,12 @@ avec `--cap-lints warn`. Il n’a pas de `-D warnings`.
 
 - **`CI`**, la dernière tâche du flux de prévérification. Elle échoue quand une tâche a échoué ou a été annulée, et
   laisse passer celles que `changes` a sautées.
-- **SonarCloud.** Son analyse ne fait pas partie de `CI` et ne bloque jamais une fusion. L’agent de fusion
+- **SonarCloud.** Son analyse ne fait pas partie de `CI`, et GitHub ne l’exige pour aucune fusion. L’agent
+  d’intégration (`.claude/agents/integrate.md`) attend la vérification `SonarCloud analysis` sur la demande de fusion
+  d’intégration d’un lot chaque fois que le flux de travail s’exécute pour elle (un changement qui dépasse la
+  documentation), et ne fusionne aucun lot sur lequel elle échoue. La vérification `SonarCloud Code Analysis` de
+  SonarCloud lui-même, sa barrière de qualité, n’apparaît pas sur toutes les demandes de fusion : l’agent
+  d’intégration ne l’attend pas et, quand elle est présente, son échec arrête aussi le lot. L’agent de fusion
   (`.claude/agents/merge.md`) exige tout de même aucun problème ouvert et aucun point chaud sur la demande de fusion,
   et la barrière de qualité à `OK`. Les autres conditions de la barrière sont une couverture du nouveau code d’au
   moins 80 % et une duplication d’au plus 3 %.
