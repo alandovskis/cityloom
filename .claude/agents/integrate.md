@@ -68,7 +68,7 @@ Also keep: the **included** PRs (each with `<head>`, issue and level), the **lef
 
 `left out` reasons, word for word: `conflicts with the batch`, `head moved`, `no longer approved`, `major`, `level none for product code`, `closing failed`, `refused`.
 
-What a command must print is its standard output. A hint or notice `gh` writes to standard error does not count, and is never something to do.
+What a command must print is its standard output. A hint or notice `gh` writes to standard error does not count, and is never something to do. `no checks reported` is not such a notice: `gh` prints it on standard error, and the command of 6.2 shows it to you there.
 
 **STOP** means: run nothing more that changes anything, and report with `Stopped at:` (**Report**). Leave the branch, the worktree and any integration PR as they are, unless the step says otherwise. A `gh` or `git` command that fails where this runbook gives it no other way on is a STOP.
 
@@ -227,27 +227,32 @@ After the last PR:
 1. Which checks must be there: `git -C <W> -c core.quotePath=false diff --name-only --no-renames <start> <tip>` lists the batch's files.
    - Any file that is not documentation (documentation is `website/…`, `docs/…`, any `*.md`, and a `LICENSE*` file at the root): a check named `CI` is required.
    - Any file starting `website/`: a check named `Documentation` is required.
-   - Neither: no check is required, and `no checks reported` is accepted at 6.3.
+   - Neither: no check is required, and 6.3 says when `no checks reported` is accepted.
 
    Whatever this shows, take 6.2 and 6.3.
-2. Wait, then list. Run the first command until it ends, then the second:
+2. Wait, then list. Run the first command until it ends, then the second, as one command:
 
    ```sh
    gh pr checks <B> --repo alandovskis/cityloom --watch
    ```
 
    ```sh
-   gh pr checks <B> --repo alandovskis/cityloom --json name,bucket,link --jq '.[] | "\(.bucket)\t\(.name)\t\(.link)"'
+   err=$(mktemp); gh pr checks <B> --repo alandovskis/cityloom --json name,bucket,link --jq '.[] | "\(.bucket)\t\(.name)\t\(.link)"' 2> "$err"; echo "== standard error"; cat "$err"
    ```
 
-   Ignore the exit status and output of `--watch`: it exits with a failure for a failed check and when there is none. Judge only the lines the second command prints, whatever its exit status. Neither is a STOP by itself.
+   Ignore the exit status and output of `--watch`: it exits with a failure for a failed check and when there is none. Neither command is a STOP by itself, whatever its exit status.
+
+   The **check lines** are the lines the second command shows before `== standard error`. Where 6.3, **A failed check** or **Resume** item 5 speaks of a line that is `pending`, `fail`, `cancel` or anything else, it means a check line. What it shows after `== standard error` is `gh`'s standard error, never a check line. When the PR has no check, `gh` prints no check line, and says `no checks reported` on standard error, not on standard output.
+
+   **No check line** does not mean that nothing failed: the read itself may have failed. Where 6.3 or **Resume** says **read again**: wait a minute and run the second command again, then judge what it shows from the top of the same list. Do this at most five times in a row. If the fifth of these still says **read again**: STOP. Leave the integration PR open and do not rebuild, even if `main` moved.
 3. Judge the list. Take the first that holds. The 120 minutes count from the first time you took 6.2.
+   - There is no check line, and either standard error does not say `no checks reported` or you have re-run a failed run of this PR `<B>`: **read again** (6.2).
    - A line is `pending`, and 120 minutes have not passed: wait a minute and take 6.2 again. This holds however `--watch` ended: it may end before a late check appears or finishes.
    - A line is `fail` or `cancel`: **A failed check**, below.
    - A line is `pending` (the 120 minutes have passed): **Stop at CI**.
    - A required check is not listed (`no checks reported` included): wait a minute and take 6.2 again, at most ten times. Then **Stop at CI** (CI did not start).
    - A line is anything but `pass` or `skipping`: **Stop at CI**.
-   - No line was printed: when no check is required and the command said `no checks reported`, go to 6.4. Otherwise **Stop at CI**.
+   - There is still no check line: go to 6.4. (Only one case gets this far with none: no check is required, standard error says `no checks reported`, and you have re-run nothing of this PR `<B>`.)
    - Every line is `pass` or `skipping`: go to 6.4.
 4. `gh pr view <B> --repo alandovskis/cityloom --json mergeStateStatus,headRefOid --jq '"\(.mergeStateStatus) \(.headRefOid)"'` must print `CLEAN <tip>`: go to step 7. `UNKNOWN <tip>`: wait a minute and read it again, at most five times. Anything else, or `UNKNOWN` still: **Stop at CI**.
 
@@ -255,7 +260,7 @@ After the last PR:
 
 ### A failed check
 
-The check `CI` only sums up the others: do not read its log. When it is the only line that is `fail` or `cancel`: **RED**.
+Reached from **Resume** item 5, a **RED** here is not acted on at once: do what that item says. The check `CI` only sums up the others: do not read its log. When it is the only line that is `fail` or `cancel`: **RED**.
 
 For every other `fail` or `cancel` line:
 
@@ -376,17 +381,30 @@ An open integration PR `<B>` is gone on with from step 6, once you know what it 
    ```
 
    It prints `<start>`. A failure: STOP.
-5. **A failed check is judged first**, before anything can rebuild the batch, so that it is never dropped and then passed by chance. Run the second command of 6.2. No line is `fail` or `cancel` (no line at all included): go on. Otherwise take **A failed check**, which ends in one of these:
-   - **RED**.
+5. **A failed check is judged first**, before anything can rebuild the batch, so that it is never dropped and then passed by chance. Run the second command of 6.2. Take the first that holds:
+   - A check line is `fail` or `cancel`: take **A failed check** (what it ends in is below).
+   - There is at least one check line, and none is `fail` or `cancel`: go on to item 6.
+   - There is no check line, standard error says `no checks reported`, and you have re-run nothing of this PR `<B>`: go on to item 6.
+   - Otherwise: **read again** (6.2).
+
+   **A failed check** ends in one of these:
+   - **RED**. Do not act on it yet. Skip item 6, even if `main` moved: take items 7 and 8 of this list; the end of item 8 says to act on it. If item 7 or 8 stops you, that STOP is the result: do not take **RED**, and do not rebuild.
    - Its STOP for a log not read.
-   - Its re-run. Here, where it says to take 6.2 again: take 6.2 until no line is `pending`, for at most 120 minutes (then **Stop at CI**). A line `fail` or `cancel` again: take **A failed check** again. None: go on.
+   - Its re-run. Here, where it says to take 6.2 again: take 6.2, then the first of these that holds. The 120 minutes count from the re-run.
+     - There is no check line, whatever standard error says: **read again** (6.2).
+     - A line is `pending`, and 120 minutes have not passed: wait a minute and take 6.2 again.
+     - A line is `fail` or `cancel`: take **A failed check** again. It again ends in one of these, with the same meaning here.
+     - A line is `pending` (the 120 minutes have passed): **Stop at CI**.
+     - Otherwise: go on to item 6.
    - **Stop at CI** (a second infrastructure failure, or a re-run that did not start).
-6. `git -C <M> rev-parse origin/main` not `<start>`: `main` moved. Go to **Rebuild**, dropping each line's PR that is not on your approved list with that same head (`head moved` when the list has the PR with another head, else `no longer approved`).
+6. Not after a **RED** of item 5. `git -C <M> rev-parse origin/main` not `<start>`: `main` moved. Go to **Rebuild**, dropping each line's PR that is not on your approved list with that same head (`head moved` when the list has the PR with another head, else `no longer approved`).
 7. **Prove the branch holds only the batch.** Make it again beside it and compare. Remove a worktree left behind as in step 2.1. Then `git -C <M> worktree add --detach <W> <start>` (a failure: STOP). For each line, in order: `git -C <W> fetch -q origin refs/pull/<N>/head`, then step 3.4 with that `<head>` and message. Anything but `merged <sha>` and `exit 0`: STOP. Then step 4.1 to 4.4 with the lines' levels.
 8. All of these must hold, or STOP, saying the integration branch holds something the batch did not make, and what differed:
    - `git -C <W> rev-parse "HEAD^{tree}"` and `git -C <W> rev-parse "<tip>^{tree}"` print the same sha.
    - `git -C <W> rev-list --count HEAD --not <start> <head of each line, with spaces between>` and the same command with `<tip>` in place of `HEAD` print the same number.
    - For each line, `git -C <W> merge-base --is-ancestor <head> <tip>` exits 0.
+
+   All hold, and item 5 ended in **RED**: take **RED** now, not item 9.
 9. `git -C <W> checkout -q -B integration/<stamp> <tip>`. Go to the section **6. Wait for CI**. Its approved heads are checked at step 7.4, which rebuilds without any that no longer match your approved list.
 
 ## Nothing approved
