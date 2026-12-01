@@ -15,15 +15,21 @@ README, **Before a pass**, steps 1, 2 and 4: the configuration, the App's token 
 
 ## 1. Read where everything is
 
-List the team's issues in `linear.states.review` and `linear.states.working`, and those in `linear.states.done` updated in the last seven days (Linear may close an issue itself when its PR merges), that have no `**Factory · deployed**` record and carry either a `**Factory · merged**` record, or a `**Factory · PR**` record whose PR is merged and is in no merged integration PR's list (one a person merged, or merged before the merge loop wrote `merged` records: its merge commit is read from the PR, `gh pr view <pr> --json mergeCommit,mergedAt`). A PR in such a list was merged in a batch, and is this loop's only once the merge loop has posted its `merged` record (`factory-merge` section 1). This prints the listed PRs' numbers:
+Read in the order of these three steps.
 
-```sh
-gh pr list --repo <github.repo> --base <github.base> --state merged --limit 200 --json headRefName,isCrossRepository,body --jq '.[] | select((.headRefName | startswith("integration/")) and (.isCrossRepository | not)) | .body | split("\n")[] | select(test("^- #[0-9]+ ")) | split(" ")[1]'
-```
+1. **The issues.** List the team's issues in `linear.states.review` and `linear.states.working`, and those in `linear.states.done` updated in the last seven days (Linear may close an issue itself when its PR merges), that have no `**Factory · deployed**` record and carry either a `**Factory · merged**` record or a `**Factory · PR**` record. One with a `merged` record is this loop's.
+2. **Their PRs.** For each of the others, read the PR its `PR` record names: `gh pr view <pr> --repo <github.repo> --json state,mergeCommit,mergedAt`. One that is not `MERGED` is not this loop's. Read them all before step 3.
+3. **The batches, read last**, after every read of step 2, and never from an earlier read. A batch can merge between two reads: with the list read after the PRs, every PR that step 2 saw merged in a batch is in it. Read the other way round, such a PR would be taken for one merged on its own, and recorded under a merge commit that has no Postsubmit run. This prints a line `<integration PR> #<N>` for each PR that a merged integration PR lists:
 
-If it fails, take no issue by its `PR` record this pass.
+   ```sh
+   gh pr list --repo <github.repo> --base <github.base> --state merged --limit 200 --json number,headRefName,isCrossRepository,body --jq '.[] | select((.headRefName | startswith("integration/")) and (.isCrossRepository | not)) | .number as $batch | .body | split("\n")[] | select(test("^- #[0-9]+ ")) | "\($batch) \(split(" ")[1])"'
+   ```
 
-**Group them by merge commit** (the sha of the `merged` record, or the one read from the PR): each group is one merge with one deploy. Its PR is the integration PR, named in the record's `(batch <integration PR url>, <version>)`; for a record without that, the issue's own PR. Then, by the waiting labels (README, **Where an issue is**, step 2):
+   As in `factory-merge` section 1 (**Missing records**), an integration PR counts only when `gh api repos/<github.repo>/pulls/<its number> --jq .user.type` prints `Bot`: ask it for each one whose line names a PR of step 2, and ignore the lines of one that prints anything else. If either command fails, take no issue by its `PR` record this pass.
+
+A PR of step 2 that is `MERGED` and on no line of an integration PR that counts is this loop's: a person merged it, or it was merged before the merge loop wrote `merged` records, and its merge commit is the one step 2 read. A PR on such a line was merged in a batch, and is this loop's only once the merge loop has posted its `merged` record (`factory-merge` section 1).
+
+**Group this loop's issues by merge commit** (the sha of the `merged` record, or the one step 2 read from the PR): each group is one merge with one deploy. Its PR is the integration PR, named in the record's `(batch <integration PR url>, <version>)`; for a record without that, the issue's own PR. Then, by the waiting labels (README, **Where an issue is**, step 2):
 
 - A group with any issue labelled `labels.deployFailed` waits: its one deploy waits for a person.
 - A group whose every issue carries a waiting label waits too.
