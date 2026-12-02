@@ -24,22 +24,59 @@ pub enum Verdict {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordKind {
-    TriageFeasible { flow: Flow },
+    TriageFeasible {
+        flow: Flow,
+    },
     Plan,
-    Red { sha: String },
-    Green { sha: String, fixes_rejection: Vec<u32> },
-    Docs { sha: String },
-    Tests { sha: String },
-    Review { k: u32, verdict: Verdict, sha: String },
-    Pr { url: String },
-    Judging { sha: String },
-    JudgingVoid { sha: String },
-    Accepted { sha: String },
-    Rejected { k: u32, sha: String },
-    Deferred { sha: String },
-    Merged { url: String, sha: String },
-    Deployed { url: String },
-    HandedBack { station: String },
+    Red {
+        sha: String,
+    },
+    Green {
+        sha: String,
+        fixes_rejection: Vec<u32>,
+    },
+    Docs {
+        sha: String,
+    },
+    Tests {
+        sha: String,
+    },
+    Review {
+        k: u32,
+        verdict: Verdict,
+        sha: String,
+    },
+    Pr {
+        url: String,
+    },
+    /// An empty `sha` means the header carried no valid sha; it still counts, since it only stops.
+    Judging {
+        sha: String,
+    },
+    JudgingVoid {
+        sha: String,
+    },
+    Accepted {
+        sha: String,
+    },
+    Rejected {
+        k: u32,
+        sha: String,
+    },
+    /// An empty `sha` means the header carried no valid sha; it still counts, since it only stops.
+    Deferred {
+        sha: String,
+    },
+    Merged {
+        url: String,
+        sha: String,
+    },
+    Deployed {
+        url: String,
+    },
+    HandedBack {
+        station: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,10 +106,10 @@ pub fn parse_record(c: &Comment) -> Option<Record> {
         "docs" => RecordKind::Docs { sha: sha(tail)? },
         "tests" => RecordKind::Tests { sha: sha(tail)? },
         "PR" => RecordKind::Pr { url: word(tail)? },
-        "judging" => RecordKind::Judging { sha: sha(tail)? },
+        "judging" => RecordKind::Judging { sha: sha(tail).unwrap_or_default() },
         "judging void" => RecordKind::JudgingVoid { sha: sha(tail)? },
         "accepted" => RecordKind::Accepted { sha: sha(tail)? },
-        "deferred" => RecordKind::Deferred { sha: sha(tail)? },
+        "deferred" => RecordKind::Deferred { sha: sha(tail).unwrap_or_default() },
         "merged" => {
             let (url, sha_part) = tail.split_once(' ')?;
             RecordKind::Merged { url: word(url)?, sha: sha(sha_part.trim())? }
@@ -203,6 +240,17 @@ mod tests {
             parse("**Factory \u{b7} green** `abc123`\nreport\nFixes rejection: 1"),
             Some(RecordKind::Green { sha: s("abc123"), fixes_rejection: vec![] })
         );
+    }
+
+    #[test]
+    fn deferred_and_judging_parse_without_a_valid_sha() {
+        let deferred = Some(RecordKind::Deferred { sha: String::new() });
+        let judging = Some(RecordKind::Judging { sha: String::new() });
+        assert_eq!(parse("**Factory \u{b7} deferred**"), deferred);
+        assert_eq!(parse("**Factory \u{b7} deferred** because I said so"), deferred);
+        assert_eq!(parse("**Factory \u{b7} judging**"), judging);
+        assert_eq!(parse("**Factory \u{b7} deferred** `abc123`"), Some(RecordKind::Deferred { sha: s("abc123") }));
+        assert_eq!(parse("**Factory \u{b7} accepted**"), None);
     }
 
     #[test]

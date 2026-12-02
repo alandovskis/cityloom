@@ -56,6 +56,15 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_or_judging_header_without_a_sha_counts_from_anyone() {
+        for body in ["**Factory \u{b7} deferred** because I said so", "**Factory \u{b7} judging**"] {
+            let r =
+                crate::record::parse_record(&crate::record::Comment { id: "c".into(), author: "mallory".into(), created_at: 1, body: body.into() }).unwrap();
+            assert!(trust().counts(&r));
+        }
+    }
+
+    #[test]
     fn deferred_and_judging_count_from_anyone() {
         assert!(trust().counts(&record("mallory", RecordKind::Deferred { sha: "abc".into() })));
         assert!(trust().counts(&record("mallory", RecordKind::Judging { sha: "abc".into() })));
