@@ -759,7 +759,7 @@ class Pipelines(unittest.TestCase):
     def test_the_treadle_job_is_wired_to_its_output(self):
         jobs = self.jobs("presubmit.yml")
         self.assertIn("treadle == 'true'", jobs["treadle"])
-        for command in ("cargo fmt --check", "cargo clippy -- -D warnings", "cargo test"):
+        for command in ("cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"):
             self.assertIn(command, jobs["treadle"])
         self.assertIn("treadle: ${{ steps.select.outputs.treadle }}", jobs["changes"])
         self.assertNotIn("treadle", self.jobs("postsubmit.yml"))

@@ -209,7 +209,7 @@ jobs:
         with:
           workspaces: .claude/factory/coordinator
       - run: cargo fmt --check
-      - run: cargo clippy -- -D warnings
+      - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
   # The wasm and the test-provider server are built once and handed to the three browser tiers, so splitting them does
