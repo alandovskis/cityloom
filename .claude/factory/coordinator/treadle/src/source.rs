@@ -66,8 +66,11 @@ impl fmt::Debug for SecretString {
 }
 
 pub trait IssueSource {
-    /// Every issue of the Linear project in one of the states.
-    fn issues(&self, linear_project_id: &str, states: &[String]) -> Result<Vec<RawIssue>, SourceError>;
+    /// Every issue of the Linear team (by name) that is in one of `states`, or
+    /// in the `done_state` and was updated at or after `done_since` (seconds
+    /// since the Unix epoch), each with its Linear project, if any. Issues of
+    /// other projects, or of none, are returned too: the caller routes them.
+    fn issues_for_team(&self, team: &str, states: &[String], done_state: &str, done_since: i64) -> Result<Vec<RawIssue>, SourceError>;
 }
 
 pub trait PrSource {
@@ -106,7 +109,7 @@ mod tests {
     // new required method fails to compile.
     struct Reads;
     impl IssueSource for Reads {
-        fn issues(&self, _: &str, _: &[String]) -> Result<Vec<RawIssue>, SourceError> {
+        fn issues_for_team(&self, _: &str, _: &[String], _: &str, _: i64) -> Result<Vec<RawIssue>, SourceError> {
             Ok(vec![])
         }
     }
@@ -126,7 +129,7 @@ mod tests {
 
     #[test]
     fn the_traits_have_no_write_method() {
-        assert!(Reads.issues("p", &[]).unwrap().is_empty());
+        assert!(Reads.issues_for_team("t", &[], "Done", 0).unwrap().is_empty());
         assert_eq!(Reads.pr_for_branch("b").unwrap(), None);
         assert!(!Reads.merged_pr_for_branch("b").unwrap());
         assert_eq!(Reads.worktree("CLM-1").unwrap(), None);

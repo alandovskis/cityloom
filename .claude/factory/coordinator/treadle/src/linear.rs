@@ -95,17 +95,23 @@ impl LinearClient {
 }
 
 impl IssueSource for LinearClient {
-    fn issues(&self, linear_project_id: &str, states: &[String]) -> Result<Vec<RawIssue>, SourceError> {
+    fn issues_for_team(&self, team: &str, states: &[String], done_state: &str, done_since: i64) -> Result<Vec<RawIssue>, SourceError> {
+        // The open states, or the done state if updated since `done_since`:
+        // Linear may close an issue when its PR merges, and it then waits for its deploy.
         let query = format!(
-            "query($project: ID!, $states: [String!], $after: String) {{ issues(first: {PAGE}, after: $after, \
-             filter: {{ project: {{ id: {{ eq: $project }} }}, state: {{ name: {{ in: $states }} }} }}) {{ \
+            "query($team: String!, $states: [String!], $done: String!, $since: DateTimeOrDuration!, $after: String) {{ \
+             issues(first: {PAGE}, after: $after, filter: {{ team: {{ name: {{ eq: $team }} }}, or: [ \
+             {{ state: {{ name: {{ in: $states }} }} }}, \
+             {{ state: {{ name: {{ eq: $done }} }}, updatedAt: {{ gte: $since }} }} ] }}) {{ \
              nodes {{ id identifier title state {{ name }} labels {{ nodes {{ name }} }} project {{ id }} branchName \
              comments(first: {PAGE}) {{ {COMMENT_FIELDS} }} }} pageInfo {{ hasNextPage endCursor }} }} }}"
         );
+        let since = iso_time(done_since);
         let mut issues = Vec::new();
         let mut after: Option<String> = None;
         for pages in 1.. {
-            let data = self.query(&query, json!({ "project": linear_project_id, "states": states, "after": after }))?;
+            let variables = json!({ "team": team, "states": states, "done": done_state, "since": since, "after": after });
+            let data = self.query(&query, variables)?;
             let page = data.get("issues").ok_or_else(|| missing("issues"))?;
             for node in page.get("nodes").and_then(Value::as_array).ok_or_else(|| missing("issues.nodes"))? {
                 issues.push(self.raw_issue(node)?);
@@ -117,6 +123,11 @@ impl IssueSource for LinearClient {
         }
         Ok(issues)
     }
+}
+
+/// `2026-12-02T10:00:00Z` for seconds since the Unix epoch, as a Linear filter takes it.
+fn iso_time(secs: i64) -> String {
+    crate::status::utc_time(secs).replace(" UTC", "Z").replace(' ', "T")
 }
 
 fn missing(what: &str) -> SourceError {
@@ -167,7 +178,9 @@ fn author_of(comment: &Value) -> String {
     comment.pointer("/user/id").and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// Seconds since the epoch of an RFC 3339 UTC time such as `2026-12-01T10:20:30.123Z`.
+/// Milliseconds since the epoch of an RFC 3339 UTC time such as
+/// `2026-12-01T10:20:30.123Z`, so two records in the same second still order.
+/// Anything finer than a millisecond is dropped.
 fn parse_time(s: &str) -> Result<i64, SourceError> {
     let bad = || SourceError::Malformed(format!("time {s:?} is not RFC 3339 UTC"));
     let s = s.strip_suffix('Z').ok_or_else(bad)?;
@@ -179,7 +192,13 @@ fn parse_time(s: &str) -> Result<i64, SourceError> {
         return Err(bad());
     }
     let (y, m, day) = (num(d[0])?, num(d[1])?, num(d[2])?);
-    let seconds = num(t[2].split('.').next().unwrap_or_default())?;
+    let (seconds, fraction) = t[2].split_once('.').unwrap_or((t[2], ""));
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    // The first three digits of the fraction, padded: ".7" is 700 ms.
+    let millis = num(&format!("{fraction:0<3}")[..3])?;
+    let seconds = num(seconds)?;
     // Days since 1970-01-01 (Howard Hinnant's days_from_civil).
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -187,7 +206,7 @@ fn parse_time(s: &str) -> Result<i64, SourceError> {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    Ok(days * 86400 + num(t[0])? * 3600 + num(t[1])? * 60 + seconds)
+    Ok((days * 86400 + num(t[0])? * 3600 + num(t[1])? * 60 + seconds) * 1000 + millis)
 }
 
 #[cfg(test)]
@@ -232,6 +251,9 @@ mod tests {
         url
     }
 
+    /// 2026-12-02 10:00:00 UTC.
+    const SINCE: i64 = 1_796_205_600 - 7 * 86_400;
+
     fn client(url: String) -> LinearClient {
         LinearClient::new(url, SecretString::new("lin_api_SECRET".into())).with_repo("o/r".into())
     }
@@ -247,14 +269,19 @@ mod tests {
             let query = req["query"].as_str().unwrap();
             assert!(query.contains("user { id }") && query.contains("botActor") && query.contains("externalUser"), "{query}");
             assert!(!query.contains("user { name"), "a display name is never asked for");
-            assert_eq!(req["variables"]["project"], "proj-1");
+            assert_eq!(req["variables"]["team"], "Cityloom");
+            assert_eq!(req["variables"]["states"], json!(["Todo", "In Progress"]));
+            assert_eq!(req["variables"]["done"], "Done");
+            assert_eq!(req["variables"]["since"], "2026-11-25T10:00:00Z", "seven days before the pass, as a Linear time");
+            assert!(query.contains("team: { name: { eq: $team } }") && query.contains("updatedAt: { gte: $since }"), "{query}");
+            assert!(!query.contains("$project"), "issues are read by team, not by project");
             match req["variables"]["after"].as_str() {
                 None => (200, include_str!("../tests/fixtures/linear_issues_page1.json").to_string()),
                 Some("cursor-1") => (200, include_str!("../tests/fixtures/linear_issues_page2.json").to_string()),
                 other => panic!("unexpected cursor {other:?}"),
             }
         });
-        let issues = client(url).issues("proj-1", &["Todo".into(), "In Progress".into()]).unwrap();
+        let issues = client(url).issues_for_team("Cityloom", &["Todo".into(), "In Progress".into()], "Done", SINCE).unwrap();
         let ids: Vec<&str> = issues.iter().map(|i| i.key.identifier.as_str()).collect();
         assert_eq!(ids, ["CLM-12", "CLM-13"]);
         assert_eq!(issues[0].key.repo, "o/r");
@@ -263,7 +290,8 @@ mod tests {
         assert_eq!(issues[1].project_id, None);
         assert_eq!(issues[0].branch, "alex/clm-12-show-the-bus-stops");
         assert_eq!(issues[0].comments.len(), 2);
-        assert_eq!(issues[0].comments[0].created_at, 1_796_120_430);
+        assert_eq!(issues[0].comments[0].created_at, 1_796_120_430_000);
+        assert_eq!(issues[0].comments[1].created_at, 1_796_120_700_500, "milliseconds are kept");
         assert_eq!(issues[0].comments[0].author, "user-1", "the author is the Linear user id");
         assert_eq!(issues[0].comments[1].author, "", "no user: no author");
     }
@@ -305,7 +333,7 @@ mod tests {
             };
             (200, answer.to_string())
         });
-        let issues = client(url).issues("proj-1", &["Todo".into()]).unwrap();
+        let issues = client(url).issues_for_team("Cityloom", &["Todo".into()], "Done", SINCE).unwrap();
         let bodies: Vec<String> = issues[0].comments.iter().map(|c| c.body.clone()).collect();
         assert_eq!(bodies.len(), 120);
         assert_eq!(bodies[0], "comment 0");
@@ -316,7 +344,7 @@ mod tests {
     fn the_token_never_appears_in_an_error_or_debug_output() {
         let url = serve(|_, _| (401, r#"{"errors":[{"message":"Authentication required"}]}"#.to_string()));
         let c = client(url);
-        let error = c.issues("proj-1", &[]).unwrap_err();
+        let error = c.issues_for_team("Cityloom", &[], "Done", SINCE).unwrap_err();
         assert_eq!(error, SourceError::Status(401));
         assert!(!error.to_string().contains("lin_api_SECRET"));
         assert!(!format!("{error:?}").contains("lin_api_SECRET"));
@@ -330,7 +358,7 @@ mod tests {
     #[test]
     fn a_repeated_cursor_on_issues_is_an_error_not_a_loop() {
         let url = serve(|_, _| (200, stuck_issues_page()));
-        assert!(matches!(client(url).issues("proj-1", &[]), Err(SourceError::Malformed(m)) if m.contains("cursor")));
+        assert!(matches!(client(url).issues_for_team("Cityloom", &[], "Done", SINCE), Err(SourceError::Malformed(m)) if m.contains("cursor")));
     }
 
     #[test]
@@ -346,7 +374,7 @@ mod tests {
             };
             (200, answer.to_string())
         });
-        assert!(matches!(client(url).issues("proj-1", &[]), Err(SourceError::Malformed(m)) if m.contains("cursor")));
+        assert!(matches!(client(url).issues_for_team("Cityloom", &[], "Done", SINCE), Err(SourceError::Malformed(m)) if m.contains("cursor")));
     }
 
     #[test]
@@ -356,7 +384,7 @@ mod tests {
             let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             (200, json!({"data": {"issues": {"nodes": [], "pageInfo": {"hasNextPage": true, "endCursor": format!("c{n}")}}}}).to_string())
         });
-        assert!(matches!(client(url).issues("proj-1", &[]), Err(SourceError::Malformed(m)) if m.contains("pages")));
+        assert!(matches!(client(url).issues_for_team("Cityloom", &[], "Done", SINCE), Err(SourceError::Malformed(m)) if m.contains("pages")));
     }
 
     #[test]
@@ -366,9 +394,26 @@ mod tests {
     }
 
     #[test]
-    fn times_are_read_as_epoch_seconds() {
+    fn times_are_read_as_epoch_milliseconds() {
         assert_eq!(parse_time("1970-01-01T00:00:00.000Z").unwrap(), 0);
-        assert_eq!(parse_time("2024-02-29T12:00:01Z").unwrap(), 1_709_208_001);
+        assert_eq!(parse_time("2024-02-29T12:00:01Z").unwrap(), 1_709_208_001_000);
+        assert_eq!(parse_time("2024-02-29T12:00:01.7Z").unwrap(), 1_709_208_001_700, "a short fraction is a fraction");
+        assert_eq!(parse_time("2024-02-29T12:00:01.123456Z").unwrap(), 1_709_208_001_123, "finer than a millisecond is dropped");
         assert!(parse_time("yesterday").is_err());
+    }
+
+    #[test]
+    fn two_records_a_millisecond_apart_order_by_time_not_by_comment_id() {
+        let at = |id: &str, t: &str| json!({"id": id, "body": "b", "createdAt": t, "user": {"id": "u"}});
+        // The later one has the smaller id, so only the milliseconds can order them.
+        let page = json!({"nodes": [at("z", "2026-12-01T10:00:00.001Z"), at("a", "2026-12-01T10:00:00.002Z")]});
+        let comments = comments_of(&page).unwrap();
+        assert_eq!(comments[1].created_at - comments[0].created_at, 1);
+    }
+
+    #[test]
+    fn a_time_is_formatted_for_a_linear_filter() {
+        assert_eq!(iso_time(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_time(SINCE), "2026-11-25T10:00:00Z");
     }
 }

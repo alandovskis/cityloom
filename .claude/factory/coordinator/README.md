@@ -31,7 +31,7 @@ Note: on a Mac whose default rustup host is x86_64, prefix them with `RUSTUP_TOO
    not 0600.
 3. Set `allowed_authors` (the Linear user ids whose comments count as a person's; at least one. Find yours by sending
    `{ viewer { id } }` to the Linear API with your read-only key, never pasting the key anywhere), `db_path`, and one `[[projects]]` entry
-   per Linear project with its `linear_project_id`, `team` and `paused`. The factory's own settings stay in
+   per Linear project with its `linear_project_id`, `team` (the Linear team's name) and `paused`. The factory's own settings stay in
    `.claude/factory/config.json`, which Treadle reads too.
 4. Give `gh` a GitHub token for this run: `export GH_TOKEN=$(python3 .claude/factory/factory.py token)` (run from the
    repository root; the token lasts about an hour).
@@ -45,10 +45,12 @@ Both commands take `--config <treadle.toml>` (required) and `--root <repository>
 cargo run --release --manifest-path .claude/factory/coordinator/Cargo.toml -p treadle -- shadow once --config ~/.config/treadle/treadle.toml
 ```
 
-`shadow once` reads Linear, GitHub (through `gh api`) and each issue's git worktree, places every issue in the intake,
-fallback, working and review states, and prints a status table shaped like the factory's `Factory status`: a header
+`shadow once` reads Linear (once per configured team, so issues in other projects or in none are seen), GitHub (through
+`gh api`) and each issue's git worktree, places every issue in the intake, fallback, working and review states and every
+issue in the done state updated in the last 7 days (it may be waiting for its deploy), and prints a status table shaped like the factory's `Factory status`: a header
 (headed `Treadle shadow`), the `In flight` and `PRs open` counts, then one row per issue with its `Loop` and `Where`.
-Below the table it may list issues that are in no configured project, and each project that could not be read. It exits
+Below the table it may list issues that are in no configured project (the person places them), each project or team that
+could not be read, and each issue that could not be read (`<issue>: <why>`; that issue has no row, the others do). It exits
 0 when it printed the table.
 
 `shadow compare <status.md>` does the same pass and compares each issue's loop with a saved `Factory status` table. To

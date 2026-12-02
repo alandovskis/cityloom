@@ -12,7 +12,8 @@ use crate::projects::Projects;
 use crate::source::{GitSource, IssueSource, PrSource, SourceError, to_facts};
 use crate::store::{Decision, Store, StoreError};
 
-/// A project whose issues could not be read; the other projects went on.
+/// A project whose issues could not be read, or one issue (named first in the
+/// message) that could not; the rest went on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectError {
     pub project: String,
@@ -50,6 +51,10 @@ impl From<StoreError> for ShadowError {
     }
 }
 
+/// An issue closed in the done state is still read for this long after its last
+/// update: Linear may close it when its PR merges, and it waits for its deploy.
+const DONE_WINDOW_SECS: i64 = 7 * 86_400;
+
 pub fn shadow_once(
     cfg: &Config,
     issues: &dyn IssueSource,
@@ -64,63 +69,72 @@ pub fn shadow_once(
     states.extend(cfg.place.fallback.iter().cloned());
     states.push(cfg.place.working.clone());
     states.push(cfg.place.review.clone());
+    // The done state is the first closed state; the others are not read.
+    let done_state = cfg.place.closed.first().map_or("", String::as_str);
 
-    let mut returned = Vec::new();
-    let mut errors = Vec::new();
-    let mut decisions = Vec::new();
+    let mut teams: Vec<&str> = Vec::new();
     for project in &cfg.projects {
-        match read_project(&project.linear_project_id, &states, issues, prs, git) {
-            Ok(read) => returned.extend(read),
-            Err(e) => errors.push(ProjectError { project: project.name.clone(), message: e }),
+        if !teams.contains(&project.team.as_str()) {
+            teams.push(&project.team);
         }
     }
-    for (raw, facts) in &returned {
-        let Some(project) = routes.route(raw.project_id.as_deref()) else { continue };
-        let placement = place(facts, &cfg.place, &trust);
-        decisions.push(Decision {
-            project: project.linear_project_id.clone(),
-            key: raw.key.clone(),
-            title: raw.title.clone(),
-            state: raw.state.clone(),
-            place: placement.place,
-            owner: placement.owner,
-            at: now,
-        });
+
+    let mut errors = Vec::new();
+    let mut decisions = Vec::new();
+    let mut unplaced = Vec::new();
+    for team in teams {
+        // One read per team: it returns every issue of the team, so an issue in
+        // another project or in none is seen, and listed rather than placed.
+        let raws = match issues.issues_for_team(team, &states, done_state, now - DONE_WINDOW_SECS) {
+            Ok(raws) => raws,
+            Err(e) => {
+                for project in cfg.projects.iter().filter(|p| p.team == team) {
+                    errors.push(ProjectError { project: project.name.clone(), message: e.to_string() });
+                }
+                continue;
+            }
+        };
+        unplaced.extend(routes.unplaced(&raws).into_iter().map(|i| i.key.clone()));
+        for raw in &raws {
+            let Some(project) = routes.route(raw.project_id.as_deref()) else { continue };
+            match read_issue(raw, prs, git) {
+                Ok(facts) => {
+                    let placement = place(&facts, &cfg.place, &trust);
+                    decisions.push(Decision {
+                        project: project.linear_project_id.clone(),
+                        key: raw.key.clone(),
+                        title: raw.title.clone(),
+                        state: raw.state.clone(),
+                        place: placement.place,
+                        owner: placement.owner,
+                        at: now,
+                    });
+                }
+                // The issue has no decision; the others of its project go on.
+                Err(e) => errors.push(ProjectError { project: project.name.clone(), message: format!("{}: {e}", raw.key.identifier) }),
+            }
+        }
     }
-    let raws: Vec<RawIssue> = returned.into_iter().map(|(raw, _)| raw).collect();
-    let unplaced = routes.unplaced(&raws).into_iter().map(|i| i.key.clone()).collect();
     for d in &decisions {
         store.record(d)?;
     }
     Ok(ShadowReport { decisions, unplaced, errors, at: now })
 }
 
-/// One project's issues with their facts; the first source error fails the project.
-fn read_project(
-    linear_project_id: &str,
-    states: &[String],
-    issues: &dyn IssueSource,
-    prs: &dyn PrSource,
-    git: &dyn GitSource,
-) -> Result<Vec<(RawIssue, IssueFacts)>, String> {
-    let mut out = Vec::new();
-    for raw in issues.issues(linear_project_id, states).map_err(|e| e.to_string())? {
-        let id = &raw.key.identifier;
-        let named = |e: SourceError| format!("{id}: {e}");
-        let pr = prs.pr_for_branch(&raw.branch).map_err(named)?;
-        let merged = prs.merged_pr_for_branch(&raw.branch).map_err(named)?;
-        let wt = git.worktree(id).map_err(named)?;
-        let facts = to_facts(&raw, pr, merged, wt);
-        out.push((raw, facts));
-    }
-    Ok(out)
+/// One issue with what the other sources know of it.
+fn read_issue(raw: &RawIssue, prs: &dyn PrSource, git: &dyn GitSource) -> Result<IssueFacts, SourceError> {
+    let pr = prs.pr_for_branch(&raw.branch)?;
+    let merged = prs.merged_pr_for_branch(&raw.branch)?;
+    let wt = git.worktree(&raw.key.identifier)?;
+    Ok(to_facts(raw, pr, merged, wt))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{FakeIssues, FakeOthers, config, issue, project};
+    use crate::testutil::{FakeIssues, FakeOthers, config, issue, project, project_in};
     use treadle_core::place::{Loop, Place};
+    use treadle_core::record::Comment;
 
     const NOW: i64 = 1_796_205_600;
 
@@ -136,7 +150,7 @@ mod tests {
     fn shadow_once_writes_only_to_its_own_store() {
         let cfg = config(vec![project("p1", false)]);
         let mut issues = FakeIssues::default();
-        issues.by_project.insert("p1".into(), Ok(vec![issue(1, "Todo", Some("p1")), issue(2, "In Progress", Some("p1"))]));
+        issues.by_team.insert("Cityloom".into(), Ok(vec![issue(1, "Todo", Some("p1")), issue(2, "In Progress", Some("p1"))]));
         let others = FakeOthers::default();
         let dir = tempfile::tempdir().unwrap();
         let store = store_in(&dir);
@@ -151,7 +165,7 @@ mod tests {
         // Every call to a source was a read method; the traits have no others.
         let calls = issues.calls.borrow();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0], "issues p1 Todo,Triage,Backlog,In Progress,In Review");
+        assert_eq!(calls[0], "issues_for_team Cityloom Todo,Triage,Backlog,In Progress,In Review done Done since 1795600800");
         let other_calls = others.calls.borrow();
         assert_eq!(other_calls.len(), 6);
         assert!(other_calls.iter().all(|c| c.starts_with("pr_for_branch ") || c.starts_with("merged_pr_for_branch ") || c.starts_with("worktree ")));
@@ -161,7 +175,7 @@ mod tests {
     fn an_empty_or_missing_database_changes_no_placement() {
         let cfg = config(vec![project("p1", false)]);
         let mut issues = FakeIssues::default();
-        issues.by_project.insert("p1".into(), Ok(vec![issue(1, "Todo", Some("p1")), issue(2, "In Review", Some("p1"))]));
+        issues.by_team.insert("Cityloom".into(), Ok(vec![issue(1, "Todo", Some("p1")), issue(2, "In Review", Some("p1"))]));
         let others = FakeOthers::default();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
@@ -181,7 +195,7 @@ mod tests {
     fn a_paused_project_is_still_placed() {
         let cfg = config(vec![project("p1", true)]);
         let mut issues = FakeIssues::default();
-        issues.by_project.insert("p1".into(), Ok(vec![issue(1, "Todo", Some("p1"))]));
+        issues.by_team.insert("Cityloom".into(), Ok(vec![issue(1, "Todo", Some("p1"))]));
         let dir = tempfile::tempdir().unwrap();
         let report = run(&cfg, &issues, &FakeOthers::default(), &store_in(&dir));
         assert_eq!(report.decisions.len(), 1);
@@ -193,7 +207,7 @@ mod tests {
     fn an_unconfigured_project_issue_is_listed_not_placed() {
         let cfg = config(vec![project("p1", false)]);
         let mut issues = FakeIssues::default();
-        issues.by_project.insert("p1".into(), Ok(vec![issue(1, "Todo", Some("p1")), issue(2, "Todo", Some("elsewhere")), issue(3, "Todo", None)]));
+        issues.by_team.insert("Cityloom".into(), Ok(vec![issue(1, "Todo", Some("p1")), issue(2, "Todo", Some("elsewhere")), issue(3, "Todo", None)]));
         let dir = tempfile::tempdir().unwrap();
         let store = store_in(&dir);
         let report = run(&cfg, &issues, &FakeOthers::default(), &store);
@@ -204,18 +218,70 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_project_does_not_stop_the_others() {
-        let cfg = config(vec![project("p1", false), project("p2", false)]);
+    fn a_failing_team_read_is_recorded_against_each_of_its_projects_and_the_other_teams_go_on() {
+        let cfg = config(vec![project("p1", false), project_in("p3", "Cityloom"), project_in("p2", "Other")]);
         let mut issues = FakeIssues::default();
-        issues.by_project.insert("p1".into(), Err(SourceError::Status(500)));
-        issues.by_project.insert("p2".into(), Ok(vec![issue(5, "Todo", Some("p2"))]));
+        issues.by_team.insert("Cityloom".into(), Err(SourceError::Status(500)));
+        issues.by_team.insert("Other".into(), Ok(vec![issue(5, "Todo", Some("p2"))]));
         let dir = tempfile::tempdir().unwrap();
         let report = run(&cfg, &issues, &FakeOthers::default(), &store_in(&dir));
         assert_eq!(report.decisions.len(), 1);
         assert_eq!(report.decisions[0].key.identifier, "CLM-5");
-        assert_eq!(report.errors.len(), 1);
-        assert_eq!(report.errors[0].project, "name-p1");
-        assert!(report.errors[0].message.contains("500"));
+        let failed: Vec<&str> = report.errors.iter().map(|e| e.project.as_str()).collect();
+        assert_eq!(failed, ["name-p1", "name-p3"]);
+        assert!(report.errors.iter().all(|e| e.message.contains("500")));
+        assert_eq!(issues.calls.borrow().len(), 2, "one read per distinct team");
+    }
+
+    #[test]
+    fn issues_of_the_other_projects_of_a_team_are_not_read_further() {
+        let cfg = config(vec![project("p1", false)]);
+        let mut issues = FakeIssues::default();
+        issues.by_team.insert("Cityloom".into(), Ok(vec![issue(1, "Todo", Some("p1")), issue(2, "Todo", Some("elsewhere")), issue(3, "Todo", None)]));
+        let others = FakeOthers::default();
+        let dir = tempfile::tempdir().unwrap();
+        run(&cfg, &issues, &others, &store_in(&dir));
+        assert!(others.calls.borrow().iter().all(|c| !c.contains("clm-2") && !c.contains("clm-3") && !c.contains("CLM-2") && !c.contains("CLM-3")));
+    }
+
+    fn deployed_by(author: &str) -> Comment {
+        Comment { id: "d1".into(), author: author.into(), created_at: 1, body: "**Factory \u{b7} deployed** https://github.com/o/r/actions/runs/1".into() }
+    }
+
+    #[test]
+    fn a_done_issue_with_a_merged_pr_and_no_deployed_record_waits_for_its_deploy() {
+        let mut cfg = config(vec![project("p1", false)]);
+        cfg.allowed_authors = vec!["u1".into()];
+        let (waiting, deployed) = (issue(7, "Done", Some("p1")), {
+            let mut i = issue(8, "Done", Some("p1"));
+            i.comments.push(deployed_by("u1"));
+            i
+        });
+        let mut issues = FakeIssues::default();
+        issues.by_team.insert("Cityloom".into(), Ok(vec![waiting.clone(), deployed.clone()]));
+        let mut others = FakeOthers::default();
+        others.merged.insert(waiting.branch.clone());
+        others.merged.insert(deployed.branch.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let report = run(&cfg, &issues, &others, &store_in(&dir));
+        let placed: Vec<(&str, Place, Loop)> = report.decisions.iter().map(|d| (d.key.identifier.as_str(), d.place, d.owner)).collect();
+        assert_eq!(placed, [("CLM-7", Place::WatchDeploy, Loop::Deploy), ("CLM-8", Place::Closed, Loop::None)]);
+        assert!(issues.calls.borrow()[0].ends_with("done Done since 1795600800"), "Done issues updated in the last seven days are read");
+    }
+
+    #[test]
+    fn a_deployed_record_from_a_stranger_does_not_close_the_deploy_watch() {
+        let mut cfg = config(vec![project("p1", false)]);
+        cfg.allowed_authors = vec!["u1".into()];
+        let mut i = issue(9, "Done", Some("p1"));
+        i.comments.push(deployed_by("stranger"));
+        let mut issues = FakeIssues::default();
+        issues.by_team.insert("Cityloom".into(), Ok(vec![i.clone()]));
+        let mut others = FakeOthers::default();
+        others.merged.insert(i.branch.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let report = run(&cfg, &issues, &others, &store_in(&dir));
+        assert_eq!(report.decisions[0].place, Place::WatchDeploy);
     }
 
     #[test]
@@ -231,18 +297,37 @@ mod tests {
         }
         let cfg = config(vec![project("p1", false)]);
         let mut issues = FakeIssues::default();
-        issues.by_project.insert("p1".into(), Ok(vec![issue(12, "Todo", Some("p1"))]));
+        issues.by_team.insert("Cityloom".into(), Ok(vec![issue(12, "Todo", Some("p1"))]));
         let dir = tempfile::tempdir().unwrap();
         let report = shadow_once(&cfg, &issues, &BadPrs, &FakeOthers::default(), &store_in(&dir), NOW).unwrap();
         assert_eq!(report.errors[0].project, "name-p1");
         assert_eq!(report.errors[0].message, "CLM-12: command failed: gh broke");
+        assert!(report.decisions.is_empty(), "the issue with the error has no decision");
+    }
+
+    #[test]
+    fn one_bad_issue_does_not_blind_its_project() {
+        let cfg = config(vec![project("p1", false)]);
+        let mut issues = FakeIssues::default();
+        issues.by_team.insert("Cityloom".into(), Ok(vec![issue(11, "Todo", Some("p1")), issue(12, "Todo", Some("p1")), issue(13, "In Progress", Some("p1"))]));
+        let mut others = FakeOthers::default();
+        others.failing_worktrees.insert("CLM-12".into());
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        let report = run(&cfg, &issues, &others, &store);
+        let placed: Vec<&str> = report.decisions.iter().map(|d| d.key.identifier.as_str()).collect();
+        assert_eq!(placed, ["CLM-11", "CLM-13"]);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].project, "name-p1");
+        assert_eq!(report.errors[0].message, "CLM-12: command failed: CLM-12 is not a repository");
+        assert_eq!(store.rows().len(), 2);
     }
 
     #[test]
     fn a_new_issue_is_placed_for_the_intake_loop() {
         let cfg = config(vec![project("p1", false)]);
         let mut issues = FakeIssues::default();
-        issues.by_project.insert("p1".into(), Ok(vec![issue(1, "Todo", Some("p1"))]));
+        issues.by_team.insert("Cityloom".into(), Ok(vec![issue(1, "Todo", Some("p1"))]));
         let dir = tempfile::tempdir().unwrap();
         let report = run(&cfg, &issues, &FakeOthers::default(), &store_in(&dir));
         assert_eq!(report.decisions[0].owner, Loop::Intake);

@@ -5,6 +5,7 @@
 pub struct Comment {
     pub id: String,
     pub author: String,
+    /// Milliseconds since the Unix epoch; records are ordered by it.
     pub created_at: i64,
     pub body: String,
 }
@@ -83,6 +84,7 @@ pub enum RecordKind {
 pub struct Record {
     pub comment_id: String,
     pub author: String,
+    /// Milliseconds since the Unix epoch; records are ordered by it.
     pub created_at: i64,
     pub kind: RecordKind,
 }

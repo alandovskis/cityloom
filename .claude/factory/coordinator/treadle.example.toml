@@ -14,6 +14,7 @@ linear_token_file = "/etc/treadle/linear-token"
 [[projects]]
 name = "cityloom"
 linear_project_id = "00000000-0000-0000-0000-000000000000"
+# The name of the Linear team the project belongs to; issues are read by team.
 team = "Cityloom"
 # true stops new steps; the project's issues are still listed.
 paused = false
