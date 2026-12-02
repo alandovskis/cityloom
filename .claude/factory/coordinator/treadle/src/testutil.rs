@@ -5,11 +5,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use treadle_core::facts::{IssueKey, PrFacts, RawIssue, WorktreeFacts};
+use treadle_core::facts::{IssueKey, RawIssue, WorktreeFacts};
 use treadle_core::place::PlaceConfig;
 
 use crate::config::{Config, ProjectConfig};
-use crate::source::{GitSource, IssueSource, PrSource, SourceError};
+use crate::source::{BranchPrs, GitSource, IssueSource, PrSource, SourceError};
 
 pub fn project(id: &str, paused: bool) -> ProjectConfig {
     ProjectConfig { name: format!("name-{id}"), linear_project_id: id.to_string(), team: "Cityloom".to_string(), paused }
@@ -77,13 +77,9 @@ pub struct FakeOthers {
 }
 
 impl PrSource for FakeOthers {
-    fn pr_for_branch(&self, branch: &str) -> Result<Option<PrFacts>, SourceError> {
-        self.calls.borrow_mut().push(format!("pr_for_branch {branch}"));
-        Ok(None)
-    }
-    fn merged_pr_for_branch(&self, branch: &str) -> Result<bool, SourceError> {
-        self.calls.borrow_mut().push(format!("merged_pr_for_branch {branch}"));
-        Ok(self.merged.contains(branch))
+    fn prs_for_branch(&self, branch: &str) -> Result<BranchPrs, SourceError> {
+        self.calls.borrow_mut().push(format!("prs_for_branch {branch}"));
+        Ok(BranchPrs { pr: None, merged: self.merged.contains(branch) })
     }
 }
 

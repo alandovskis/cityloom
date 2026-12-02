@@ -73,11 +73,18 @@ pub trait IssueSource {
     fn issues_for_team(&self, team: &str, states: &[String], done_state: &str, done_since: i64) -> Result<Vec<RawIssue>, SourceError>;
 }
 
-pub trait PrSource {
+/// What GitHub knows of a branch's factory PRs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchPrs {
     /// The factory PR of the branch: the open one if there is one.
-    fn pr_for_branch(&self, branch: &str) -> Result<Option<PrFacts>, SourceError>;
+    pub pr: Option<PrFacts>,
     /// Whether a factory PR of the branch was merged.
-    fn merged_pr_for_branch(&self, branch: &str) -> Result<bool, SourceError>;
+    pub merged: bool,
+}
+
+pub trait PrSource {
+    /// Both answers for the branch, from one read.
+    fn prs_for_branch(&self, branch: &str) -> Result<BranchPrs, SourceError>;
 }
 
 pub trait GitSource {
@@ -114,11 +121,8 @@ mod tests {
         }
     }
     impl PrSource for Reads {
-        fn pr_for_branch(&self, _: &str) -> Result<Option<PrFacts>, SourceError> {
-            Ok(None)
-        }
-        fn merged_pr_for_branch(&self, _: &str) -> Result<bool, SourceError> {
-            Ok(false)
+        fn prs_for_branch(&self, _: &str) -> Result<BranchPrs, SourceError> {
+            Ok(BranchPrs { pr: None, merged: false })
         }
     }
     impl GitSource for Reads {
@@ -130,8 +134,7 @@ mod tests {
     #[test]
     fn the_traits_have_no_write_method() {
         assert!(Reads.issues_for_team("t", &[], "Done", 0).unwrap().is_empty());
-        assert_eq!(Reads.pr_for_branch("b").unwrap(), None);
-        assert!(!Reads.merged_pr_for_branch("b").unwrap());
+        assert_eq!(Reads.prs_for_branch("b").unwrap(), BranchPrs { pr: None, merged: false });
         assert_eq!(Reads.worktree("CLM-1").unwrap(), None);
     }
 

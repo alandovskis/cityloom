@@ -9,7 +9,7 @@ use treadle_core::trust::Trust;
 
 use crate::config::Config;
 use crate::projects::Projects;
-use crate::source::{GitSource, IssueSource, PrSource, SourceError, to_facts};
+use crate::source::{BranchPrs, GitSource, IssueSource, PrSource, SourceError, to_facts};
 use crate::store::{Decision, Store, StoreError};
 
 /// A project whose issues could not be read, or one issue (named first in the
@@ -123,8 +123,7 @@ pub fn shadow_once(
 
 /// One issue with what the other sources know of it.
 fn read_issue(raw: &RawIssue, prs: &dyn PrSource, git: &dyn GitSource) -> Result<IssueFacts, SourceError> {
-    let pr = prs.pr_for_branch(&raw.branch)?;
-    let merged = prs.merged_pr_for_branch(&raw.branch)?;
+    let BranchPrs { pr, merged } = prs.prs_for_branch(&raw.branch)?;
     let wt = git.worktree(&raw.key.identifier)?;
     Ok(to_facts(raw, pr, merged, wt))
 }
@@ -167,8 +166,8 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0], "issues_for_team Cityloom Todo,Triage,Backlog,In Progress,In Review done Done since 1795600800");
         let other_calls = others.calls.borrow();
-        assert_eq!(other_calls.len(), 6);
-        assert!(other_calls.iter().all(|c| c.starts_with("pr_for_branch ") || c.starts_with("merged_pr_for_branch ") || c.starts_with("worktree ")));
+        assert_eq!(other_calls.len(), 4, "one PR read and one worktree read per issue");
+        assert!(other_calls.iter().all(|c| c.starts_with("prs_for_branch ") || c.starts_with("worktree ")));
     }
 
     #[test]
@@ -288,11 +287,8 @@ mod tests {
     fn a_per_issue_error_names_the_issue() {
         struct BadPrs;
         impl PrSource for BadPrs {
-            fn pr_for_branch(&self, _: &str) -> Result<Option<treadle_core::facts::PrFacts>, SourceError> {
+            fn prs_for_branch(&self, _: &str) -> Result<BranchPrs, SourceError> {
                 Err(SourceError::Command("gh broke".into()))
-            }
-            fn merged_pr_for_branch(&self, _: &str) -> Result<bool, SourceError> {
-                Ok(false)
             }
         }
         let cfg = config(vec![project("p1", false)]);
