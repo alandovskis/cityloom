@@ -97,6 +97,8 @@ les règles d’étiquetage concordent), `test_architecture_docs.py` (les pages 
 de stockage et table du serveur, dans les deux langues) et `test_features.py` (la liste des fonctionnalités est
 complète, et la part des tests Rust qu’aucune fonctionnalité ne nomme reste dans sa limite).
 
+La postvérification les exécute sur `main`; la prévérification ne les exécute pas (voir [quand les tests s’exécutent](when-tests-run.md)).
+
 ## Tests dans le navigateur
 
 Les tests dans le navigateur sont des spécifications Playwright, `tests/e2e/tests/*.spec.ts`, exécutées contre le

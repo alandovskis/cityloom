@@ -1,6 +1,8 @@
 name: Presubmit
 
 # What a pull request must pass before it is merged. postsubmit.yml checks main in full once it is merged, and deploys it.
+# The script tests (`just test-scripts`) are not run here: postsubmit.yml runs them on main, and the factory's gates run them
+# before it opens a pull request.
 #
 # A change to documentation alone (the `docs` rule of scripts/ci/spec-map.json) does not start this workflow: it changes
 # nothing the site serves, and .github/workflows/docs.yml builds, checks and publishes the documentation. No check is
@@ -45,7 +47,6 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
-      unit: ${{ steps.select.outputs.unit }}
       rust: ${{ steps.select.outputs.rust }}
       rust_args: ${{ steps.select.outputs.rust_args }}
       wasm: ${{ steps.select.outputs.wasm }}
@@ -93,26 +94,6 @@ jobs:
       - run: npm ci
         working-directory: tests/e2e
       - run: just format-check
-
-  # The issue system's labels, forms and labeler rules, and the CI selector's own tests (standard library only, no setup).
-  scripts:
-    name: Script tests
-    needs: changes
-    if: needs.changes.outputs.unit == 'true'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
-        with:
-          just-version: ${{ env.JUST_VERSION }}
-      # The base the limit on unmapped tests may not be raised from (test_features.py).
-      - env:
-          FEATURES_BASE: ${{ github.event.pull_request.base.sha }}
-        run: just test-scripts
 
   # The crates the change touches and the crates that depend on them (`rust_args`; every crate when something they all read
   # changed, such as web/ or Cargo.lock).
@@ -355,7 +336,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [changes, images, format, scripts, test, wasm, build, ui, integration, server-release, version]
+    needs: [changes, images, format, test, wasm, build, ui, integration, server-release, version]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

@@ -90,6 +90,8 @@ factory; the last, the faults its tests flow puts into the code),
 Architecture pages name every slice, storage key and server table, in both languages) and `test_features.py` (the
 feature list is whole, and the share of Rust tests that no feature names stays within its limit).
 
+Postsubmit runs them on `main`; presubmit does not (see [when tests run](when-tests-run.md)).
+
 ## Browser tests
 
 The browser tests are Playwright specs, `tests/e2e/tests/*.spec.ts`, run against the built `web/pkg` and a server built with

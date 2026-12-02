@@ -389,7 +389,7 @@ class TheRepository(unittest.TestCase):
         self.assertEqual(problems(ROOT), [])
 
     def test_the_limit_on_unmapped_tests_is_not_raised(self) -> None:
-        """Against `FEATURES_BASE` (presubmit's pull request base), else the commit the branch left `origin/main` at."""
+        """Against `FEATURES_BASE` (a pull request's base, when something sets it), else the commit the branch left `origin/main` at."""
         base = os.environ.get("FEATURES_BASE")
         if not base:
             left = git("merge-base", "origin/main", "HEAD")
