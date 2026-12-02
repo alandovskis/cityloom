@@ -1,7 +1,7 @@
-//! Where an issue is: the README's "Where an issue is", steps 1 to 3.
+//! Where an issue is: the README's "Where an issue is", steps 1 to 10.
 
 use crate::facts::IssueFacts;
-use crate::record::{Record, RecordKind, Verdict};
+use crate::record::{Flow, Record, RecordKind, Verdict};
 use crate::trust::Trust;
 
 /// The names `place` compares an issue's state and labels with.
@@ -15,7 +15,6 @@ pub struct PlaceConfig {
     pub closed: Vec<String>,
     /// The needs-review, needs-setup, deploy-failed and blocked labels.
     pub wait_labels: Vec<String>,
-    pub deploy_failed: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,8 +52,7 @@ pub struct Placement {
     pub owner: Loop,
 }
 
-/// Where the issue is: the first of the README's steps that holds. Steps 4 to
-/// 10 are not placed yet and fall through to `Place::Unplaced`.
+/// Where the issue is: the first of the README's steps that holds.
 pub fn place(f: &IssueFacts, cfg: &PlaceConfig, trust: &Trust) -> Placement {
     let counted: Vec<&Record> = f.records.iter().filter(|r| trust.counts(r)).collect();
     let waiting = f.labels.iter().any(|l| cfg.wait_labels.contains(l));
@@ -82,6 +80,80 @@ pub fn place(f: &IssueFacts, cfg: &PlaceConfig, trust: &Trust) -> Placement {
         if f.state == cfg.working {
             return placed(open_pr_in_working(f, &counted, &pr.head), Loop::Implement);
         }
+    }
+
+    // An open PR in any other state falls through to the build steps.
+    place_build(f, cfg, &counted)
+}
+
+/// Steps 4 to 10.
+fn place_build(f: &IssueFacts, cfg: &PlaceConfig, counted: &[&Record]) -> Placement {
+    let triage = latest(counted.iter().copied().filter(|r| matches!(r.kind, RecordKind::TriageFeasible { .. })));
+    let flow = match triage.map(|r| &r.kind) {
+        Some(RecordKind::TriageFeasible { flow }) => *flow,
+        _ => Flow::Code,
+    };
+    let has = |pred: fn(&RecordKind) -> bool| counted.iter().any(|r| pred(&r.kind));
+    let plan = has(|k| matches!(k, RecordKind::Plan));
+
+    if let Some(wt) = &f.worktree {
+        let green_at = |sha: &str| {
+            counted.iter().any(|r| match (&r.kind, flow) {
+                (RecordKind::Green { sha: s, .. }, Flow::Code) | (RecordKind::Docs { sha: s }, Flow::Docs) | (RecordKind::Tests { sha: s }, Flow::Tests) => {
+                    s == sha
+                }
+                _ => false,
+            })
+        };
+        let green_at_head = green_at(&wt.head);
+
+        // 4. A green record at the HEAD, and the latest review at that HEAD
+        // passes.
+        let review_at_head = latest(counted.iter().copied().filter(|r| matches!(&r.kind, RecordKind::Review { sha, .. } if *sha == wt.head)));
+        if green_at_head && matches!(review_at_head, Some(Record { kind: RecordKind::Review { verdict: Verdict::Pass, .. }, .. })) {
+            return placed(Place::EvidenceAndPr, Loop::Implement);
+        }
+
+        // 5. A green record at the HEAD.
+        if green_at_head {
+            return placed(Place::Review, Loop::Implement);
+        }
+
+        // 6. Code flow: a red record in the history, or, after a rebase, the
+        // trailer.
+        if flow == Flow::Code {
+            let red_in_history = counted.iter().any(|r| matches!(&r.kind, RecordKind::Red { sha } if wt.history.contains(sha)));
+            if red_in_history || wt.red_trailer {
+                return placed(Place::BuildImplement, Loop::Implement);
+            }
+        }
+
+        // 7. A worktree and a plan. Commits after the base that their
+        // gate has not recorded are gated first.
+        if plan {
+            let gate_first = wt.commits_after_base
+                && match flow {
+                    Flow::Code => !has(|k| matches!(k, RecordKind::Red { .. })),
+                    // The HEAD has no docs (tests) record: step 5 did not hold.
+                    Flow::Docs | Flow::Tests => true,
+                };
+            return placed(Place::BuildFromPlan { gate_first }, Loop::Implement);
+        }
+    }
+
+    // 8. A plan, and no worktree.
+    if plan {
+        return placed(Place::MakeWorktree, Loop::Implement);
+    }
+
+    // 9. A feasible triage.
+    if triage.is_some() {
+        return placed(Place::Plan, Loop::Intake);
+    }
+
+    // 10. The intake state or a fallback state.
+    if f.state == cfg.intake || cfg.fallback.contains(&f.state) {
+        return placed(Place::TriageQueue, Loop::Intake);
     }
 
     placed(Place::Unplaced, Loop::None)
@@ -142,7 +214,8 @@ fn open_pr_in_working(f: &IssueFacts, counted: &[&Record], head: &str) -> Place 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::facts::{IssueKey, PrFacts};
+    use crate::facts::{IssueKey, PrFacts, WorktreeFacts};
+    use crate::record::Flow;
 
     const HEAD: &str = "head1";
     const OLD: &str = "old1";
@@ -155,7 +228,6 @@ mod tests {
             review: "In Review".into(),
             closed: vec!["Done".into(), "Canceled".into(), "Duplicate".into()],
             wait_labels: vec!["needsReview".into(), "needsSetup".into(), "deployFailed".into(), "blocked".into()],
-            deploy_failed: "deployFailed".into(),
         }
     }
 
@@ -209,6 +281,41 @@ mod tests {
         place(f, &cfg(), &trust())
     }
 
+    fn worktree(commits: bool, history: &[&str], trailer: bool) -> WorktreeFacts {
+        WorktreeFacts { head: HEAD.into(), commits_after_base: commits, history: history.iter().map(|s| s.to_string()).collect(), red_trailer: trailer }
+    }
+
+    fn building(state: &str, wt: Option<WorktreeFacts>, records: Vec<Record>) -> IssueFacts {
+        let mut f = facts(state);
+        f.worktree = wt;
+        f.records = records;
+        f
+    }
+
+    fn triage(flow: Flow) -> Record {
+        rec("t", 1, "alex", RecordKind::TriageFeasible { flow })
+    }
+
+    fn plan() -> Record {
+        rec("p", 2, "alex", RecordKind::Plan)
+    }
+
+    fn red(sha: &str) -> Record {
+        rec("red", 3, "alex", RecordKind::Red { sha: sha.into() })
+    }
+
+    fn docs(sha: &str) -> Record {
+        rec("d", 3, "alex", RecordKind::Docs { sha: sha.into() })
+    }
+
+    fn tests_rec(sha: &str) -> Record {
+        rec("te", 3, "alex", RecordKind::Tests { sha: sha.into() })
+    }
+
+    fn at_head(f: &IssueFacts) -> Placement {
+        at(f)
+    }
+
     #[test]
     fn placement_table() {
         let mut rows: Vec<(&str, IssueFacts, Placement)> = vec![];
@@ -258,9 +365,171 @@ mod tests {
 
         rows.push(("open PR in working, nothing else", open_pr("In Progress"), p(Place::Prepare, Loop::Implement)));
 
+        let mut merged_wait_closed = facts("Done");
+        merged_wait_closed.merged_pr = true;
+        merged_wait_closed.labels = vec!["needsSetup".into()];
+        rows.push(("merged, wait label, closed state", merged_wait_closed, p(Place::Closed, Loop::None)));
+
+        rows.push(("open PR in another state continues to step 10", open_pr("Todo"), p(Place::TriageQueue, Loop::Intake)));
+        let mut other_state = open_pr("Backlog");
+        other_state.records = vec![triage(Flow::Code)];
+        rows.push(("open PR in a fallback state, triaged: step 9 first", other_state, p(Place::Plan, Loop::Intake)));
+        let mut other_planned = open_pr("Odd");
+        other_planned.records = vec![triage(Flow::Code), plan()];
+        rows.push(("open PR in another state, planned", other_planned, p(Place::MakeWorktree, Loop::Implement)));
+
+        for (flow, green_rec) in [(Flow::Code, green("g", 4, HEAD, vec![])), (Flow::Docs, docs(HEAD)), (Flow::Tests, tests_rec(HEAD))] {
+            let name = format!("{flow:?}");
+            rows.push((
+                leak(format!("{name}: green and a passing review")),
+                building("In Progress", Some(worktree(true, &[], false)), vec![triage(flow), plan(), green_rec.clone(), review("r", 5, Verdict::Pass, HEAD)]),
+                p(Place::EvidenceAndPr, Loop::Implement),
+            ));
+            rows.push((
+                leak(format!("{name}: green, no review")),
+                building("In Progress", Some(worktree(true, &[], false)), vec![triage(flow), plan(), green_rec.clone()]),
+                p(Place::Review, Loop::Implement),
+            ));
+            rows.push((
+                leak(format!("{name}: green, findings review")),
+                building(
+                    "In Progress",
+                    Some(worktree(true, &[], false)),
+                    vec![triage(flow), plan(), green_rec.clone(), review("r", 5, Verdict::Findings, HEAD)],
+                ),
+                p(Place::Review, Loop::Implement),
+            ));
+            rows.push((
+                leak(format!("{name}: green, pass for another head")),
+                building("In Progress", Some(worktree(true, &[], false)), vec![triage(flow), plan(), green_rec, review("r", 5, Verdict::Pass, OLD)]),
+                p(Place::Review, Loop::Implement),
+            ));
+        }
+
+        // A green of the wrong kind for the flow is not step 4 or 5.
+        rows.push((
+            "docs flow ignores green",
+            building("In Progress", Some(worktree(true, &[], false)), vec![triage(Flow::Docs), plan(), green("g", 4, HEAD, vec![])]),
+            p(Place::BuildFromPlan { gate_first: true }, Loop::Implement),
+        ));
+        rows.push((
+            "code flow ignores docs",
+            building("In Progress", Some(worktree(true, &[], false)), vec![triage(Flow::Code), plan(), docs(HEAD)]),
+            p(Place::BuildFromPlan { gate_first: true }, Loop::Implement),
+        ));
+        rows.push((
+            "green for an old head",
+            building("In Progress", Some(worktree(true, &[OLD], false)), vec![triage(Flow::Code), plan(), red(OLD), green("g", 4, OLD, vec![])]),
+            p(Place::BuildImplement, Loop::Implement),
+        ));
+        rows.push((
+            "green from a stranger",
+            building(
+                "In Progress",
+                Some(worktree(true, &[], false)),
+                vec![triage(Flow::Code), plan(), rec("g", 4, "mallory", RecordKind::Green { sha: HEAD.into(), fixes_rejection: vec![] })],
+            ),
+            p(Place::BuildFromPlan { gate_first: true }, Loop::Implement),
+        ));
+
+        rows.push((
+            "red in history",
+            building("In Progress", Some(worktree(true, &[OLD, HEAD], false)), vec![triage(Flow::Code), plan(), red(OLD)]),
+            p(Place::BuildImplement, Loop::Implement),
+        ));
+        rows.push((
+            "red not in history, no trailer",
+            building("In Progress", Some(worktree(true, &[HEAD], false)), vec![triage(Flow::Code), plan(), red(OLD)]),
+            p(Place::BuildFromPlan { gate_first: false }, Loop::Implement),
+        ));
+        rows.push((
+            "red in history in the docs flow",
+            building("In Progress", Some(worktree(true, &[OLD], false)), vec![triage(Flow::Docs), plan(), red(OLD)]),
+            p(Place::BuildFromPlan { gate_first: true }, Loop::Implement),
+        ));
+        rows.push((
+            "no triage record is the code flow",
+            building("In Progress", Some(worktree(true, &[OLD], false)), vec![plan(), red(OLD)]),
+            p(Place::BuildImplement, Loop::Implement),
+        ));
+
+        rows.push((
+            "plan, commits, no red",
+            building("In Progress", Some(worktree(true, &[], false)), vec![triage(Flow::Code), plan()]),
+            p(Place::BuildFromPlan { gate_first: true }, Loop::Implement),
+        ));
+        rows.push((
+            "plan, no commits",
+            building("In Progress", Some(worktree(false, &[], false)), vec![triage(Flow::Code), plan()]),
+            p(Place::BuildFromPlan { gate_first: false }, Loop::Implement),
+        ));
+        rows.push((
+            "docs: commits, docs record for an old head",
+            building("In Progress", Some(worktree(true, &[], false)), vec![triage(Flow::Docs), plan(), docs(OLD)]),
+            p(Place::BuildFromPlan { gate_first: true }, Loop::Implement),
+        ));
+        rows.push((
+            "tests: no commits",
+            building("In Progress", Some(worktree(false, &[], false)), vec![triage(Flow::Tests), plan()]),
+            p(Place::BuildFromPlan { gate_first: false }, Loop::Implement),
+        ));
+        rows.push((
+            "worktree without a plan",
+            building("In Progress", Some(worktree(true, &[], false)), vec![triage(Flow::Code)]),
+            p(Place::Plan, Loop::Intake),
+        ));
+        rows.push(("plan and no worktree", building("In Progress", None, vec![triage(Flow::Code), plan()]), p(Place::MakeWorktree, Loop::Implement)));
+        rows.push(("feasible and no plan", building("Todo", None, vec![triage(Flow::Code)]), p(Place::Plan, Loop::Intake)));
+        rows.push((
+            "plan from a stranger",
+            building("In Progress", None, vec![triage(Flow::Code), rec("p", 2, "mallory", RecordKind::Plan)]),
+            p(Place::Plan, Loop::Intake),
+        ));
+        rows.push(("the intake state", facts("Todo"), p(Place::TriageQueue, Loop::Intake)));
+        rows.push(("a fallback state", facts("Backlog"), p(Place::TriageQueue, Loop::Intake)));
+        rows.push(("no known state", facts("Mystery"), p(Place::Unplaced, Loop::None)));
+
         for (name, f, want) in rows {
             assert_eq!(at(&f), want, "{name}");
         }
+    }
+
+    fn leak(s: String) -> &'static str {
+        Box::leak(s.into_boxed_str())
+    }
+
+    #[test]
+    fn an_issue_in_no_known_state_is_unplaced() {
+        assert_eq!(at(&facts("Mystery")), p(Place::Unplaced, Loop::None));
+    }
+
+    #[test]
+    fn a_rebased_branch_places_at_step_6() {
+        // Review Focus 3: the red sha is gone from history after a rebase.
+        let f = building("In Progress", Some(worktree(true, &[HEAD], true)), vec![triage(Flow::Code), plan(), red(OLD)]);
+        assert_eq!(at_head(&f), p(Place::BuildImplement, Loop::Implement));
+    }
+
+    #[test]
+    fn the_latest_triage_record_sets_the_flow() {
+        let mut f = building(
+            "In Progress",
+            Some(worktree(true, &[], false)),
+            vec![rec("t2", 9, "alex", RecordKind::TriageFeasible { flow: Flow::Docs }), plan(), docs(HEAD), triage(Flow::Code)],
+        );
+        assert_eq!(at(&f), p(Place::Review, Loop::Implement));
+        f.records.reverse();
+        assert_eq!(at(&f), p(Place::Review, Loop::Implement));
+    }
+
+    #[test]
+    fn a_triage_from_a_stranger_does_not_set_the_flow() {
+        let f = building(
+            "In Progress",
+            Some(worktree(true, &[], false)),
+            vec![triage(Flow::Code), rec("t2", 9, "mallory", RecordKind::TriageFeasible { flow: Flow::Docs }), plan(), green("g", 4, HEAD, vec![])],
+        );
+        assert_eq!(at(&f), p(Place::Review, Loop::Implement));
     }
 
     #[test]
