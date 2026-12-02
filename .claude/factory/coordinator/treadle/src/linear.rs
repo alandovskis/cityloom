@@ -13,7 +13,7 @@ const PAGE: u32 = 50;
 /// No listing is read past this many pages.
 const MAX_PAGES: usize = 1000;
 
-const COMMENT_FIELDS: &str = "nodes { id body createdAt user { name } } pageInfo { hasNextPage endCursor }";
+const COMMENT_FIELDS: &str = "nodes { id body createdAt user { id } botActor { id } externalUser { id } } pageInfo { hasNextPage endCursor }";
 
 #[derive(Debug)]
 pub struct LinearClient {
@@ -150,14 +150,21 @@ fn comments_of(page: &Value) -> Result<Vec<Comment>, SourceError> {
         .iter()
         .map(|c| {
             let field = |k: &str| c.get(k).and_then(Value::as_str).ok_or_else(|| missing(&format!("comment {k}")));
-            Ok(Comment {
-                id: field("id")?.to_string(),
-                author: c.pointer("/user/name").and_then(Value::as_str).unwrap_or_default().to_string(),
-                created_at: parse_time(field("createdAt")?)?,
-                body: field("body")?.to_string(),
-            })
+            Ok(Comment { id: field("id")?.to_string(), author: author_of(c), created_at: parse_time(field("createdAt")?)?, body: field("body")?.to_string() })
         })
         .collect()
+}
+
+/// The Linear user id of a comment's author. An integration's or a synced
+/// comment (`botActor`, `externalUser`) and a comment with no user have none,
+/// and an empty author never counts. The display name is never used: it can be
+/// changed, and ids are what the allowed authors are.
+fn author_of(comment: &Value) -> String {
+    let set = |k: &str| comment.get(k).is_some_and(|v| !v.is_null());
+    if set("botActor") || set("externalUser") {
+        return String::new();
+    }
+    comment.pointer("/user/id").and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
 /// Seconds since the epoch of an RFC 3339 UTC time such as `2026-12-01T10:20:30.123Z`.
@@ -230,13 +237,16 @@ mod tests {
     }
 
     fn comment(n: usize) -> Value {
-        json!({"id": format!("c{n}"), "body": format!("comment {n}"), "createdAt": "2026-12-01T10:00:00.000Z", "user": {"name": "factory"}})
+        json!({"id": format!("c{n}"), "body": format!("comment {n}"), "createdAt": "2026-12-01T10:00:00.000Z", "user": {"id": "user-1"}, "botActor": null, "externalUser": null})
     }
 
     #[test]
     fn issues_are_paged_to_the_end() {
         let url = serve(|auth, req| {
             assert_eq!(auth, "lin_api_SECRET", "sent as it is, without Bearer");
+            let query = req["query"].as_str().unwrap();
+            assert!(query.contains("user { id }") && query.contains("botActor") && query.contains("externalUser"), "{query}");
+            assert!(!query.contains("user { name"), "a display name is never asked for");
             assert_eq!(req["variables"]["project"], "proj-1");
             match req["variables"]["after"].as_str() {
                 None => (200, include_str!("../tests/fixtures/linear_issues_page1.json").to_string()),
@@ -254,7 +264,24 @@ mod tests {
         assert_eq!(issues[0].branch, "alex/clm-12-show-the-bus-stops");
         assert_eq!(issues[0].comments.len(), 2);
         assert_eq!(issues[0].comments[0].created_at, 1_796_120_430);
-        assert_eq!(issues[0].comments[1].author, "");
+        assert_eq!(issues[0].comments[0].author, "user-1", "the author is the Linear user id");
+        assert_eq!(issues[0].comments[1].author, "", "no user: no author");
+    }
+
+    #[test]
+    fn the_author_is_the_user_id_never_the_name_and_bots_have_none() {
+        let page = |comment: Value| json!({"nodes": [comment], "pageInfo": {"hasNextPage": false, "endCursor": null}});
+        let author = |extra: Value| {
+            let mut c = json!({"id": "c", "body": "b", "createdAt": "2026-12-01T10:00:00.000Z"});
+            c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            comments_of(&page(c)).unwrap()[0].author.clone()
+        };
+        assert_eq!(author(json!({"user": {"id": "u-7", "name": "Alex"}})), "u-7");
+        assert_eq!(author(json!({"user": {"id": "u-7"}, "botActor": null, "externalUser": null})), "u-7");
+        assert_eq!(author(json!({"user": {"id": "u-7"}, "botActor": {"id": "bot"}})), "", "an integration's comment never counts");
+        assert_eq!(author(json!({"user": {"id": "u-7"}, "externalUser": {"id": "ext"}})), "", "a synced comment never counts");
+        assert_eq!(author(json!({"user": null, "externalUser": {"id": "ext"}})), "");
+        assert_eq!(author(json!({"user": null})), "");
     }
 
     #[test]
