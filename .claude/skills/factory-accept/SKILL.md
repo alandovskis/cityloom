@@ -62,6 +62,13 @@ All must hold, each read now:
    ```
 
    Exit 0 (`PASS accept-scope gate`) holds. Only a report beginning `FAIL accept-scope gate` means not eligible. `REFUSED`, or no report at all (a crash, a bad invocation), says nothing about the change: fix what it names if that discards nothing (a missing `git fetch`, a mistyped argument) and run it again, else hand back.
+6. **The branch never got past a real conflict with `main`.** A head that did is a person's to approve, never the product owner's, also once its resolution has passed review and after any later commit: the proof that the tests of a resolution's red commits fail without the change rests on instructions and a review, with no gate over their product code. It is told from the history and the `review` records alone. `<reviewed>` is the sha in the first line of a `review` record that counts (`factory-triage`, **Whose records count**, its last rule included: a comment with a `review` header that does not count makes the issue not eligible; every page of `list_comments`). Give every such record's sha, `pass` and `findings` alike, of every head: each one both in the `for` list and after a `--reviewed` of its own. One command:
+
+   ```sh
+   if git -C "$CLAUDE_PROJECT_DIR" fetch -q origin && git -C "$CLAUDE_PROJECT_DIR" fetch -q origin refs/pull/<pr>/head; then for s in <reviewed> <reviewed>; do git -C "$CLAUDE_PROJECT_DIR" cat-file -e "$s^{commit}" 2>/dev/null || git -C "$CLAUDE_PROJECT_DIR" fetch -q origin "$s"; done; python3 "$CLAUDE_PROJECT_DIR/.claude/factory/batch.py" past-conflict --repo "$CLAUDE_PROJECT_DIR" --main origin/<github.base> --head <HEAD> --reviewed <reviewed> --reviewed <reviewed>; echo "exit $?"; else echo "not fetched"; fi
+   ```
+
+   It holds only when it shows `none`, then `exit 0`. Anything else means not eligible, with no hand-back: a line `<reviewed> conflicts with <main commit>: <paths>`, then `exit 1` (the head got past that conflict); and whatever leaves it untold (`REFUSED`, a `Traceback`, `not fetched`, no `review` record that counts, so no command to run). A lock error is waited out and the command run again (README, **Side by side**).
 
 ## 3. Reviewed at this head
 

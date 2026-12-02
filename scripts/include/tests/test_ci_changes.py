@@ -71,6 +71,7 @@ class Selection(unittest.TestCase):
             [".github/labels.yml", ".github/ISSUE_TEMPLATE/bug.yml"],
             ["scripts/ci/ci_changes.py", "scripts/ci/spec-map.json", "scripts/include/tests/test_ci_changes.py"],
             [".claude/agents/deploy.md", ".github/workflows/presubmit.yml"],
+            ["scripts/check-version.sh", ".claude/agents/integrate.md", "CLAUDE.md"],
         ):
             with self.subTest(files):
                 self.assertFalse(pick(*files).version)

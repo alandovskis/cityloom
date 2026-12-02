@@ -5,7 +5,7 @@ description: Use when asked to run the software factory, to work CityLoom's Line
 
 # The software factory: one pass of each loop
 
-The factory is four loops, each owning its own part of the line (README, **Four loops**): `factory-intake` takes new issues from Linear, triages and plans them; `factory-implement` builds each planned issue to a pull request, which the product owner accepts or which waits for a person's approval; `factory-merge` merges the PRs approved either way, one at a time; `factory-deploy` watches each merge's deploy and closes its issue. `/factory` runs one pass of each, in this order:
+The factory is four loops, each owning its own part of the line (README, **Four loops**): `factory-intake` takes new issues from Linear, triages and plans them; `factory-implement` builds each planned issue to a pull request, which the product owner accepts or which waits for a person's approval; `factory-merge` merges the PRs approved either way as one batch; `factory-deploy` watches each merge's deploy and closes its issues. `/factory` runs one pass of each, in this order:
 
 1. **`factory-deploy`**: a recorded deploy clears the way for the next merge and closes an issue, so it reads first.
 2. **`factory-merge`**: a merge frees room for a PR and for an issue, and the deploy it starts is the longest wait, so it starts next. A deploy still being watched holds it (`factory-merge`, **The deploy is clear**): it merges nothing until a later pass.

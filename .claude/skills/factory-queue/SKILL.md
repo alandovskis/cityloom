@@ -12,7 +12,7 @@ Picks the next CityLoom issues for the software factory from Linear, as many as 
 The line takes new issues only while both hold:
 
 - fewer than `caps.inFlight` issues **in flight**: issues of `linear.team` in `linear.states.working` that carry none of `labels.needsReview`, `labels.needsSetup`, `labels.deployFailed`, `labels.blocked` and have no open factory PR;
-- fewer than `caps.awaitingApproval` **open factory PRs** (`gh pr list --repo <github.repo> --state open --json number,headRefName,author`, then the REST author type, `gh api repos/<github.repo>/pulls/<pr> --jq .user.type`, is `Bot`).
+- fewer than `caps.awaitingApproval` **open factory PRs**: of `gh pr list --repo <github.repo> --state open --limit 200 --json number,headRefName,author`, those whose head is an issue's branch (it names `clm-<n>` and is the `gitBranchName` of CLM-<n>) and whose REST author type, `gh api repos/<github.repo>/pulls/<pr> --jq .user.type`, is `Bot`. An integration PR (head `integration/…`) is never counted: the App opens it too, but its head is no issue's branch.
 
 When either is reached, say which, with the count, and return none. Otherwise the **room** is the smaller of `caps.inFlight` less the issues in flight and `caps.awaitingApproval` less the open factory PRs: the most issues this call returns.
 

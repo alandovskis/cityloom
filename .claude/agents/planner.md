@@ -1,6 +1,6 @@
 ---
 name: planner
-description: The software factory's plan station. Given one CityLoom issue judged feasible, it reads the code and writes the plan the test-writer works from - the files, the tests and their tiers, the strings, the version bump - or, for a documentation issue, the plan the writer works from - the pages, the facts and the code behind each, the translation - or, for an issue that asks only for tests, the tests and the code they are proved against. Read-only; returns the plan as Markdown. Use it only from the factory-plan skill.
+description: The software factory's plan station. Given one CityLoom issue judged feasible, it reads the code and writes the plan the test-writer works from - the files, the tests and their tiers, the strings, the release level - or, for a documentation issue, the plan the writer works from - the pages, the facts and the code behind each, the translation - or, for an issue that asks only for tests, the tests and the code they are proved against. Read-only; returns the plan as Markdown. Use it only from the factory-plan skill.
 tools: Read, Glob, Grep, Bash
 ---
 
@@ -36,8 +36,8 @@ One line per test: its kind (model, view-model, component, server, builder, brow
 ## Strings
 Each new or changed Fluent message: its id, its slice, its English and fr-CA text (OQLF spacing, the glossary's terms). "None" if there are none.
 
-## Version
-minor (a feature) or patch (a fix), and why.
+## Release
+minor (a feature) or patch (a fix), and why. It is the level the pull request asks for: nobody on its branch changes the version, which the batch that merges it raises.
 
 ## Out of scope
 What the issue might seem to ask that this change deliberately leaves out, and why. "Nothing" if nothing.
@@ -90,7 +90,7 @@ One fenced json block, the code the tests are proved against:
   "css": [{ "file": "web/<file>.css", "rule": "<selector as written>", "property": "<property>", "to": "<the value that should fail the test>", "nth": 2 }] }
 Leave out the kinds you do not need. A Rust function is named as `cargo mutants --list --file <path>` prints it (`<impl Page for BrowserPage>::copy_text`). A CSS entry matches one declaration (`nth`, from 1, picks one when the rule repeats); its `to` is yours, since no value fails every check: for a contrast, one that fails it; for a `light-dark(a, b)`, one entry per theme. At most 40 entries for native tests and 12 when there is a browser test. A browser test can be proved only against the editor's wasm (`crates/cityloom_editor` and the crates it builds into the wasm), its `.ftl` and `web/*.css`.
 
-## Version
+## Release
 patch: the change adds tests only.
 
 ## Out of scope

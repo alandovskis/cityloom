@@ -55,6 +55,10 @@ class Config(unittest.TestCase):
         self.assertEqual(config["linear"]["proposed"], "Proposed")
         self.assertEqual(config["rounds"]["accept"], 3)
 
+    def test_a_conflict_resolution_has_its_rounds(self):
+        self.assertEqual(factory.load_config(ROOT)["rounds"]["resolve"], 3)
+        self.assertEqual(problems_after(lambda own: own["rounds"].pop("resolve", None)), ["rounds.resolve is missing"])
+
     def test_the_product_owners_keys_are_asked_for(self):
         for section, key in (("linear", "proposed"), ("rounds", "accept")):
             with self.subTest(f"{section}.{key}"):

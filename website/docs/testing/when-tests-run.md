@@ -82,28 +82,45 @@ itself.
 ## What must pass before a merge
 
 - **`CI`**, presubmit's last job. It fails when any job failed or was cancelled, and passes the ones `changes` skipped.
-- **SonarCloud.** It is not part of `CI` and never blocks a merge. The merge agent (`.claude/agents/merge.md`) still
+- **SonarCloud.** It is not part of `CI`, and GitHub requires it for no merge. The integrate agent
+  (`.claude/agents/integrate.md`) waits for the `SonarCloud analysis` check on a batch's integration pull request whenever
+  the workflow runs for it (a change beyond documentation), and merges no batch on which it fails. SonarCloud's own
+  `SonarCloud Code Analysis` check, its quality gate, is not on every pull request: the integrate agent does not wait for
+  one, and when one is listed, its failure stops the batch too. The merge agent (`.claude/agents/merge.md`) still
   requires no open issue and no hotspot on the pull request, and the quality gate `OK`. The gate's other conditions are
   coverage of new code of at least 80 % and duplication of at most 3 %.
-- **The version.** `scripts/check-version.sh` requires the version in `crates/cityloom_editor/Cargo.toml` to be above
-  the base's. A change made only of documentation and CI configuration (`CI_CONFIGURATION` in `ci_changes.py`:
-  `.github/**`, `scripts/ci/**`, `scripts/include/**`, `.claude/**`) needs none, and the job is skipped.
+- **The version.** The batch that merges a pull request raises the version in `crates/cityloom_editor/Cargo.toml`. A
+  change made only of documentation and CI configuration (`CI_CONFIGURATION` in `ci_changes.py`: `.github/**`,
+  `scripts/ci/**`, `scripts/include/**`, `scripts/check-version.sh`, `.claude/**`) needs no release, and the job is
+  skipped. An edit of the description alone starts no run. `scripts/check-version.sh --pull-request` requires:
+  - for a branch `integration/*`, a version above the base's;
+  - else, for a pull request whose description has a `Release:` line, the base's version (lines with two different
+    levels fail);
+  - else, a version above the base's.
 - **The Documentation check**, for a change to `website/`. `CI` does not cover it.
-- **The merge itself.** The integrate agent (`.claude/agents/integrate.md`) merges only when every check passed or was
-  skipped, GitHub says `CLEAN` and `main`'s last Postsubmit run succeeded. The deploy agent (`.claude/agents/deploy.md`)
-  then watches the deploy and checks the live site. In the software factory, the pull request's head is approved first:
-  by a person or, for a feature that the factory's product owner agent may accept (the conditions are in
-  `.claude/skills/factory-accept/SKILL.md`), by that agent's acceptance of it.
+- **The merge itself.** The integrate agent (`.claude/agents/integrate.md`) merges pull requests as one batch. It merges
+  their approved heads onto a branch `integration/*`, raises the version once, by the highest level they ask for (it
+  leaves out one that asks for `major` or conflicts with another of the batch), runs `just test` and
+  `just format-check`, and opens one integration pull request into `main`. It merges that one with a merge commit, only
+  when every check passed or was skipped (none is needed for documentation outside `website/`), GitHub says `CLEAN` and
+  `main`'s last Postsubmit run succeeded. Just before, it reads each pull request again, and builds the batch again
+  without one that has requested changes or a new head. A failing test, format check or CI check merges nothing. The
+  deploy agent (`.claude/agents/deploy.md`) then watches the batch's one deploy and checks the live site. In the
+  software factory, each pull request's head is approved first: by a person or, for a feature that the factory's product
+  owner agent may accept (the conditions are in `.claude/skills/factory-accept/SKILL.md`), by that agent's acceptance of
+  it.
 - **The factory's gates** (`.claude/factory/gate.py`, described in `.claude/factory/README.md`), for an issue the
   factory builds:
   - `red`: the new tests compile, every new test fails, and every old test passes;
-  - `green`: every test passes with `-D warnings`, formatting and the version hold, and no test file, `#[cfg(test)]`
-    block, check or factory file changed since the red commit;
+  - `green`: every test passes with `-D warnings`, formatting holds, the version line is the base's, and no test file,
+    `#[cfg(test)]` block, check or factory file changed since the red commit;
   - `docs`: only documentation changed, every page has its page in the other language, and the site passes Prettier
     and builds;
-  - `tests`, for an issue that asks only for tests of code that already works: only tests changed (and the version
-    line), every existing test is as it was, every test passes as for `green`, and each new test fails under at least
+  - `tests`, for an issue that asks only for tests of code that already works: only tests changed, the version line is
+    the base's, every existing test is as it was, every test passes as for `green`, and each new test fails under at least
     one fault of the code the plan names (mutation: the gate puts each fault in, from `.claude/factory/faults.py` and
     `cargo-mutants`, runs the new tests and takes it back);
   - `faults`: before a plan of that flow is posted, every function, message and declaration its faults name is there
-    and yields a fault. It builds nothing.
+    and yields a fault. It builds nothing;
+  - `resolved`, after an agent rebased a pull request that conflicted with `main`: the history kept both sides' tests
+    and checks, with no conflict marker and the base's version line. It runs no test: the flow's own gates run next.

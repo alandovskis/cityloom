@@ -15,7 +15,7 @@ README, **Before a pass**, steps 1 to 5: the configuration, the App's token, `gi
 
 ## 1. Read where everything is
 
-List the team's issues in `linear.states.working` that have a `**Factory · plan**` record. For each, read its labels and comments and its worktree, and place it by README **Where an issue is** (steps 2 to 8). Leave alone those waiting for a person (step 2). Write the list down before acting: key, worktree, port, place, what it waits for.
+List the team's issues in `linear.states.working` that have a `**Factory · plan**` record. For each, read its labels and comments and its worktree, and place it by README **Where an issue is** (steps 2 to 8), with what section 2 adds about a conflict with `main` (**The trial merge**, and the resolution review). Leave alone those waiting for a person (step 2). Write the list down before acting: key, worktree, port, place, what it waits for.
 
 ## 2. Issues in flight
 
@@ -31,11 +31,22 @@ Every issue that waits for no person runs down the line at once, each on its own
 | green (docs flow: `docs` record; tests flow: `tests` record), not reviewed at the head | `factory-review` |
 | reviewed and passed at the head, no PR | `factory-evidence` |
 | PR open and issue in `linear.states.working`: rejected, not built (README **Where an issue is**, step 3a) | `factory-build`, **A rejection round** |
-| the same: review findings at the head (3b) | `factory-build` step 3 with them (docs flow: D1; tests flow: T1) |
-| the same: a review owed (3c) | `factory-review`, or `factory-build`'s gate first when no green record names the head; then `factory-evidence` from step 1 |
+| the same: review findings at the head (3b) | `factory-build` step 3 with them (docs flow: D1; tests flow: T1). One exception: when one of them is a `Red commit` finding, no station: hand back again (`factory-review`, **A `Red commit` finding**) |
+| the same: a review owed (3c), a resolution review among them (`factory-review`, **When a resolution review is owed**: ask it of every PR that reaches this row, whatever records are at the head) | `factory-review`, or `factory-build`'s gate first when no green record names the head; then `factory-evidence` from step 1 |
+| factory PR open, issue in `linear.states.working`, none of the three rows above, and **The trial merge** shows a conflict (its PR approved or not) | `factory-build`, **Resolving a conflict** |
 | the same: none of those (3d), an accepted PR not yet moved, an unfinished judgment and a deferred PR among them | `factory-evidence` step 5 (the `merge` agent, the gate and the evidence if the head needs them, then `factory-accept`) |
 
-The last four rows are also how a PR comes back from the merge loop: when `main` moved under it or a check went red while it was not approved, `factory-merge` moves its issue back to `linear.states.working`, and this loop places it again. `factory-accept` moves the issue to `linear.states.review` (accepted, deferred, or not eligible) or sends it back to the build (rejected, or review findings); a deferred PR is the person's, and `factory-accept` only moves it back. Only `factory-evidence` step 5 and `factory-build`'s **A rejection round** lead to it.
+**An open factory PR is placed by the five rows for it alone**, the first that holds, in their order. The rows above them are for a branch with no open PR, whatever records are at an open PR's head: a resolution pushed by a run that stopped before posting its records may have a `red` record and no `green` one, and is not `red, not green`.
+
+**The trial merge**, for every open factory PR whose issue is in `linear.states.working`, `<head>` its head (`gh pr view <pr> --repo <github.repo> --json headRefOid`):
+
+```sh
+git -C "$CLAUDE_PROJECT_DIR" fetch -q origin <github.base> && git -C "$CLAUDE_PROJECT_DIR" fetch -q origin refs/pull/<pr>/head && { python3 "$CLAUDE_PROJECT_DIR/.claude/factory/batch.py" conflicts --repo "$CLAUDE_PROJECT_DIR" --ours origin/<github.base> --theirs <head>; echo "exit $?"; }
+```
+
+Paths, then `exit 1`, with no `Traceback`: it conflicts. `clean`, then `exit 0`: it does not (the version line alone, which the `merge` agent settles, may differ). Anything else: leave the issue, and report the output.
+
+The last five rows are also how a PR comes back from the merge loop. `factory-merge` moves its issue back to `linear.states.working` when its trial merge shows a conflict or a check of its failed, approved or not, or when it is `DIRTY` with neither approval, and this loop places it again. `factory-accept` moves the issue to `linear.states.review` (accepted, deferred, or not eligible) or sends it back to the build (rejected, or review findings); a deferred PR is the person's, and `factory-accept` only moves it back. Only `factory-evidence` step 5 and `factory-build`'s **A rejection round** lead to it.
 
 **One judgment of an issue at a time.** While `factory-accept` runs for an issue, its `product-owner` agent in the background included, run no other station, agent or gate for that issue, and no second `factory-accept`. A judgment that ended with no recorded answer is never asked again: the next run defers the PR to the person.
 
@@ -72,7 +83,7 @@ When it finishes, read the exit status. A gate's `.out` is only its report, so r
 
 ## 3. Report
 
-The table of every issue: key, title, where it is, what it waits for and what this pass did to it; the PRs opened or prepared again, each with what `factory-accept` said (accepted, rejected, deferred, not eligible and why) and every idea of its verdict; where each issue now is; the hand-backs with their reasons; the bugs filed by the tests flow; for each PR the `merge` agent prepared, its report in full (what it fixed, rebased or re-ran, and why). When nothing moved and nothing is running, say the implement loop is idle. Then print the status (README, **Status**) with `implement` as its loop, as the last thing of the run, also when the pass stopped before it began.
+The table of every issue: key, title, where it is, what it waits for and what this pass did to it; each conflict resolution, with its rounds and what the `resolve` agent said it resolved; the PRs opened or prepared again, each with what `factory-accept` said (accepted, rejected, deferred, not eligible and why) and every idea of its verdict; where each issue now is; the hand-backs with their reasons; the bugs filed by the tests flow; for each PR the `merge` agent prepared, its report in full (what it fixed, rebased or re-ran, and why). When nothing moved and nothing is running, say the implement loop is idle. Then print the status (README, **Status**) with `implement` as its loop, as the last thing of the run, also when the pass stopped before it began.
 
 ## Red flags
 
@@ -86,5 +97,6 @@ The table of every issue: key, title, where it is, what it waits for and what th
 | "This test caught no fault; the faults are wrong, I'll pass it" | Only the tests gate's `PASS` goes on. The planner may revise the faults once; after that it is a hand-back. |
 | "The PR is open, I'll move the issue to review now" | Only `factory-accept` moves it, run once the `merge` agent has handed it back green and `CLEAN` (`factory-evidence` step 5): the state tells the merge loop it may take it. |
 | "It was rejected, but the rebase made a new head, so I'll prepare it and have it judged" | A rejection holds on every head until its findings are built: they go to the build first. |
+| "The conflict is two lines, I'll resolve it myself" | The `resolve` agent resolves, and only the gates' `PASS` pushes it. |
 | "This issue has no plan yet, I'll plan it here" | Triage and plan are the intake loop's. |
 | "This issue's e2e can use the usual port" | Every issue has its own `E2E_PORT`: a server on another's port would be reused, serving the wrong build. |

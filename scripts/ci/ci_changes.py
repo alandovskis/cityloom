@@ -48,7 +48,7 @@ EDITOR_TOML = "crates/cityloom_editor/Cargo.toml"  # where the product's version
 TIERS = ("ui", "integration", "e2e")  # the tiers of tests/e2e/tiers.json, and the CI job of each
 # CI configuration and its tooling: they change nothing the pages show, so they need no version bump (they still run
 # every test).
-CI_CONFIGURATION = (".github/**", "scripts/ci/**", "scripts/include/**", ".claude/**")
+CI_CONFIGURATION = (".github/**", "scripts/ci/**", "scripts/include/**", "scripts/check-version.sh", ".claude/**")
 # What no Rust crate reads: a change to only these leaves the crates' tests as they were. Anything else outside crates/
 # (web/, tests/e2e/fixtures, Cargo.lock, the justfile, the workflows) runs every crate: the tests include_str! the pages, read the
 # fixtures and are built by those files.
@@ -317,20 +317,24 @@ def normalize_lock(text: str) -> str:
 REVISION = re.compile(r"[0-9a-fA-F]{7,64}|HEAD")
 
 
-def git(*args: str) -> str:
-    return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+def git(*args: str, repo: Path | None = None) -> str:
+    return subprocess.run(["git", *args], cwd=repo or ROOT, check=True, capture_output=True, text=True).stdout
 
 
-def changed_files(base: str, head: str) -> list[str] | None:
-    """The files that differ, a bare version bump left out; None when the base is not known."""
+def changed_files(base: str, head: str, repo: Path | None = None) -> list[str] | None:
+    """The files that differ in `repo` (this one by default), a bare version bump left out; None when the base is not
+    known."""
     if not base or set(base) == {"0"}:
         return None
     if not (REVISION.fullmatch(base) and REVISION.fullmatch(head)):
         return None  # only a commit id or HEAD goes to git
     try:
-        files = [f for f in git("diff", "--name-only", "--no-renames", base, head, "--").splitlines() if f]
+        diff = git("diff", "--name-only", "--no-renames", base, head, "--", repo=repo)
+        files = [f for f in diff.splitlines() if f]
         for name, norm in ((EDITOR_TOML, normalize_toml), ("Cargo.lock", normalize_lock)):
-            if name in files and norm(git("show", f"{base}:{name}")) == norm(git("show", f"{head}:{name}")):
+            if name in files and norm(git("show", f"{base}:{name}", repo=repo)) == norm(
+                git("show", f"{head}:{name}", repo=repo)
+            ):
                 files.remove(name)
         return files
     except subprocess.CalledProcessError:

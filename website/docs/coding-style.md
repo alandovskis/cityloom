@@ -259,16 +259,20 @@ What belongs in JavaScript is in [Architecture](architecture/index.md#javascript
 
 - The title of a pull request is one line that says what the change does. It begins with a capital and has no final
   period and no type prefix such as `feat:`. Example: `.claude/skills/factory-evidence/SKILL.md`
-  (`<what it does> (<version>) (CLM-<n>)`). **Review**
-- After what the change does, the title gives the version, when the pull request raises it, and then the issue's key.
-  GitHub adds the number. Example: `Keep a junction's folded options reachable by heading (0.113.1) (CLM-50) (#289)`.
-  **Review**
+  (`<what it does> (CLM-<n>)`). **Review**
+- After what the change does, the title gives the issue's key, and no version. Example:
+  `Keep a junction's folded options reachable by heading (CLM-50)`. The integration pull request is the exception: its
+  title is `Release <version>: CLM-<a>, CLM-<b>`, or `Release: CLM-<a>` when there is no new version. **Review**
 - A pull request does what its issue asks and nothing else: no refactor, rename or fix elsewhere. Example:
   `.claude/agents/reviewer.md` (Scope). **Review**
 - Each change is a commit of its own, made once its tests pass. Example: `CLAUDE.md` (Conventions and gotchas).
   **Review**
-- A pull request raises the version in `crates/cityloom_editor/Cargo.toml` (major for a breaking change, minor for a
-  feature, patch for a fix) and updates `Cargo.lock`, unless it changes only documentation and CI configuration (see
-  [What must pass before a merge](testing/when-tests-run.md#what-must-pass-before-a-merge)). Example: `scripts/check-version.sh`
-  (`version_of`). **Tool** (presubmit's Version bump job) for raising it, **Review** for the choice of major, minor or
-  patch and for `Cargo.lock`.
+- A pull request, apart from the integration pull request, does not raise the version in
+  `crates/cityloom_editor/Cargo.toml`. Its description asks for a release on a line of its own: `Release: major` for a
+  breaking change, `Release: minor` for a feature, `Release: patch` for a
+  fix, or `Release: none` for only documentation and CI configuration. The integrate agent merges pull requests as a
+  batch, and raises the version and updates `Cargo.lock` once for it, on the integration pull request, where presubmit
+  requires the higher version (see
+  [What must pass before a merge](testing/when-tests-run.md#what-must-pass-before-a-merge)). Example:
+  `.claude/factory/batch.py` (`next_version`). **Tool** (presubmit's Version bump job) for leaving the version of a
+  pull request with that line as it is, **Review** for the choice of level.

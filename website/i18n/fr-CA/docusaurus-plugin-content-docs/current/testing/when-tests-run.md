@@ -94,31 +94,52 @@ avec `--cap-lints warn`. Il n’a pas de `-D warnings`.
 
 - **`CI`**, la dernière tâche du flux de prévérification. Elle échoue quand une tâche a échoué ou a été annulée, et
   laisse passer celles que `changes` a sautées.
-- **SonarCloud.** Son analyse ne fait pas partie de `CI` et ne bloque jamais une fusion. L’agent de fusion
+- **SonarCloud.** Son analyse ne fait pas partie de `CI`, et GitHub ne l’exige pour aucune fusion. L’agent
+  d’intégration (`.claude/agents/integrate.md`) attend la vérification `SonarCloud analysis` sur la demande de fusion
+  d’intégration d’un lot chaque fois que le flux de travail s’exécute pour elle (un changement qui dépasse la
+  documentation), et ne fusionne aucun lot sur lequel elle échoue. La vérification `SonarCloud Code Analysis` de
+  SonarCloud lui-même, sa barrière de qualité, n’apparaît pas sur toutes les demandes de fusion : l’agent
+  d’intégration ne l’attend pas et, quand elle est présente, son échec arrête aussi le lot. L’agent de fusion
   (`.claude/agents/merge.md`) exige tout de même aucun problème ouvert et aucun point chaud sur la demande de fusion,
   et la barrière de qualité à `OK`. Les autres conditions de la barrière sont une couverture du nouveau code d’au
   moins 80 % et une duplication d’au plus 3 %.
-- **La version.** `scripts/check-version.sh` exige que la version de `crates/cityloom_editor/Cargo.toml` soit
-  supérieure à celle de la base. Un changement qui ne touche que la documentation et la configuration de l’intégration
-  continue (`CI_CONFIGURATION` dans `ci_changes.py` : `.github/**`, `scripts/ci/**`, `scripts/include/**`,
-  `.claude/**`) n’en exige pas, et la tâche est sautée.
+- **La version.** Le lot qui fusionne une demande de fusion augmente la version de `crates/cityloom_editor/Cargo.toml`.
+  Un changement qui ne touche que la documentation et la configuration de l’intégration continue (`CI_CONFIGURATION`
+  dans `ci_changes.py` : `.github/**`, `scripts/ci/**`, `scripts/include/**`, `scripts/check-version.sh`,
+  `.claude/**`) n’exige aucune nouvelle version, et la tâche est sautée. Une modification de la seule description ne
+  démarre aucune exécution. `scripts/check-version.sh --pull-request` exige :
+  - pour une branche `integration/*`, une version supérieure à celle de la base;
+  - sinon, pour une demande de fusion dont la description a une ligne `Release:`, la version de la base (des lignes à
+    deux niveaux différents échouent);
+  - sinon, une version supérieure à celle de la base.
 - **La vérification Documentation**, pour un changement à `website/`. `CI` ne la couvre pas.
-- **La fusion elle-même.** L’agent d’intégration (`.claude/agents/integrate.md`) ne fusionne que lorsque chaque
-  vérification a réussi ou a été sautée, que GitHub indique `CLEAN` et que la dernière exécution de Postsubmit sur
-  `main` a réussi. L’agent de déploiement (`.claude/agents/deploy.md`) suit ensuite le déploiement et vérifie le site en
-  ligne. Dans l’usine logicielle, la tête de la demande de fusion est d’abord approuvée, par une personne ou, pour une
-  fonctionnalité que l’agent responsable de produit de l’usine peut accepter (les conditions sont dans
-  `.claude/skills/factory-accept/SKILL.md`), par l’acceptation de cet agent.
+- **La fusion elle-même.** L’agent d’intégration (`.claude/agents/integrate.md`) fusionne les demandes de fusion en un
+  seul lot. Il fusionne leurs têtes approuvées sur une branche `integration/*`, augmente la version une seule fois,
+  selon le niveau le plus élevé qu’elles demandent (il écarte celle qui demande `major` ou qui est en conflit avec une
+  autre du lot), exécute `just test` et `just format-check`, et ouvre une seule demande de fusion d’intégration vers
+  `main`. Il fusionne celle-ci avec un commit de fusion, seulement quand chaque vérification a réussi ou a été sautée
+  (aucune n’est nécessaire pour la documentation hors de `website/`), que GitHub indique `CLEAN` et que la dernière
+  exécution de Postsubmit sur `main` a réussi. Juste avant, il relit chaque demande de fusion, et reconstruit le lot
+  sans celle où des modifications sont demandées ou dont la tête a changé. Un test, une vérification du formatage ou une
+  vérification de l’intégration continue en échec ne fusionne rien. L’agent de déploiement (`.claude/agents/deploy.md`)
+  suit ensuite l’unique déploiement du lot et vérifie le site en ligne. Dans l’usine logicielle, la tête de chaque
+  demande de fusion est d’abord approuvée, par une personne ou, pour une fonctionnalité que l’agent responsable de
+  produit de l’usine peut accepter (les conditions sont dans `.claude/skills/factory-accept/SKILL.md`), par
+  l’acceptation de cet agent.
 - **Les barrières de l’usine** (`.claude/factory/gate.py`, décrites dans `.claude/factory/README.md`), pour un billet
   que l’usine construit :
   - `red` : les nouveaux tests compilent, chaque nouveau test échoue, et chaque ancien test réussit;
-  - `green` : chaque test réussit avec `-D warnings`, la mise en forme et la version tiennent, et aucun fichier de
-    test, bloc `#[cfg(test)]`, vérification ou fichier de l’usine n’a changé depuis le commit rouge;
+  - `green` : chaque test réussit avec `-D warnings`, la mise en forme tient, la ligne de version est celle de la base,
+    et aucun fichier de test, bloc `#[cfg(test)]`, vérification ou fichier de l’usine n’a changé depuis le commit rouge;
   - `docs` : seule la documentation a changé, chaque page a sa page dans l’autre langue, et le site passe Prettier et
     se construit;
-  - `tests`, pour un billet qui ne demande que des tests d’un code qui fonctionne déjà : seuls des tests ont changé
-    (et la ligne de version), chaque test existant est tel qu’il était, chaque test réussit comme pour `green`, et chaque
-    nouveau test échoue sous au moins un défaut du code que le plan nomme (par mutation : la barrière introduit chaque
-    défaut, tiré de `.claude/factory/faults.py` et de `cargo-mutants`, exécute les nouveaux tests et le retire);
+  - `tests`, pour un billet qui ne demande que des tests d’un code qui fonctionne déjà : seuls des tests ont changé,
+    la ligne de version est celle de la base, chaque test existant est tel qu’il était, chaque test réussit comme pour
+    `green`, et chaque nouveau test échoue sous au moins un défaut du code que le plan nomme (par mutation : la barrière
+    introduit chaque défaut, tiré de `.claude/factory/faults.py` et de `cargo-mutants`, exécute les nouveaux tests et le
+    retire);
   - `faults` : avant qu’un plan de ce flux soit publié, chaque fonction, message et déclaration que ses défauts nomment
-    existe et donne un défaut. Elle ne construit rien.
+    existe et donne un défaut. Elle ne construit rien;
+  - `resolved`, après qu’un agent a rebasé une demande de fusion en conflit avec `main` : l’historique a gardé les
+    tests et les vérifications des deux côtés, sans marqueur de conflit et avec la ligne de version de la base. Elle
+    n’exécute aucun test : les barrières du flux s’exécutent ensuite.
