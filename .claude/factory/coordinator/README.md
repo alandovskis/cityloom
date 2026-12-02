@@ -46,12 +46,13 @@ cargo run --release --manifest-path .claude/factory/coordinator/Cargo.toml -p tr
 ```
 
 `shadow once` reads Linear (once per configured team, so issues in other projects or in none are seen), GitHub (through
-`gh api`) and each issue's git worktree, places every issue in the intake, fallback, working and review states and every
-issue in the done state updated in the last 7 days (it may be waiting for its deploy), and prints a status table shaped like the factory's `Factory status`: a header
-(headed `Treadle shadow`), the `In flight` and `PRs open` counts, then one row per issue with its `Loop` and `Where`.
-Below the table it may list issues that are in no configured project (the person places them), each project or team that
-could not be read, and each issue that could not be read (`<issue>: <why>`; that issue has no row, the others do). It exits
-0 when it printed the table.
+`gh api`) and each issue's git worktree. It places every issue in the intake, fallback, working and review states, and
+every issue in the done state updated in the last 7 days (it may be waiting for its deploy). It prints a status table
+shaped like the factory's `Factory status`: a header (headed `Treadle shadow`), the `In flight` and `PRs open` counts,
+then one row per issue with its `Loop` and `Where`. Below the table it may list issues that are in no configured project
+(the person places them), each project or team that could not be read, and each issue that could not be read
+(`<issue>: <why>`; that issue has no row, the others do). It exits 1 when any project, team or issue could not be read,
+otherwise 0.
 
 `shadow compare <status.md>` does the same pass and compares each issue's loop with a saved `Factory status` table. To
 save one, run `/factory` and copy its `Factory status` output (the header, the counts and the table) into a file, for
@@ -81,8 +82,9 @@ GitHub or git. The Linear key is read-only.
 
 Exit codes:
 
-- 0: success; for `compare`, no loop disagreement, no project read error, and at least one issue in both (or nothing on
-  either side).
-- 1: `compare` only: a loop disagreement, a project read error, or no issue in both although one side has some.
+- 0: success: no project, team or issue read error; for `compare` also no loop disagreement, and at least one issue in
+  both (or nothing on either side).
+- 1: a project, team or issue read error (`once` and `compare`; the output is printed first); for `compare` also a loop
+  disagreement, or no issue in both although one side has some.
 - 2: the command failed before it could report: bad arguments, a configuration problem (each listed on its own line), an
   unreadable status file or token file, or a store error. The message is on stderr.

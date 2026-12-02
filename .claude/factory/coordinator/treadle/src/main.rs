@@ -67,6 +67,12 @@ fn run_pass(args: &Args) -> Result<(Config, ShadowReport), String> {
     Ok((cfg, report))
 }
 
+/// The text `shadow once` prints, and whether it succeeded: not when a project
+/// or team, or an issue, could not be read (the table is printed all the same).
+fn once_result(report: &ShadowReport, cfg: &Config) -> (String, bool) {
+    (status::render_status(report, cfg), report.errors.is_empty())
+}
+
 fn run(args: &[String]) -> Result<bool, String> {
     let args = parse(args)?;
     // Read the saved table first, so a bad path fails before any network use.
@@ -76,8 +82,9 @@ fn run(args: &[String]) -> Result<bool, String> {
     };
     let (cfg, report) = run_pass(&args)?;
     let Some(saved) = saved else {
-        print!("{}", status::render_status(&report, &cfg));
-        return Ok(true);
+        let (text, ok) = once_result(&report, &cfg);
+        print!("{text}");
+        return Ok(ok);
     };
     let (text, ok) = status::render_comparison(&report, &status::compare(&report, &saved));
     print!("{text}");
@@ -102,6 +109,17 @@ mod tests {
 
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn once_fails_when_anything_could_not_be_read_and_still_prints_the_table() {
+        let cfg = testutil::config(vec![testutil::project("p1", false)]);
+        let mut report = ShadowReport { decisions: vec![], unplaced: vec![], errors: vec![], at: 1_796_205_600 };
+        assert!(once_result(&report, &cfg).1);
+        report.errors = vec![shadow::ProjectError { project: "name-p1".into(), message: "CLM-12: boom".into() }];
+        let (text, ok) = once_result(&report, &cfg);
+        assert!(!ok);
+        assert!(text.contains("| Issue |") && text.contains("Project name-p1 could not be read: CLM-12: boom"));
     }
 
     #[test]
