@@ -6,8 +6,6 @@
 Reads the files the change touches (git diff base..head) and the rules in scripts/ci/spec-map.json, prints what it
 decided and, when GITHUB_OUTPUT is set, writes the job's outputs:
 
-    unit       true unless every file is documentation (presubmit.yml does not start for a change to documentation alone,
-               so in CI this is always true)
     rust       true when some Rust crate has tests to run: the changed crates and every crate that depends on them (a
                change to anything else Rust reads, such as web/, Cargo.lock or a workflow, runs every crate)
     rust_args  their `cargo` arguments ("-p a -p b"; "" runs the whole workspace)
@@ -193,10 +191,6 @@ class Selection:
     crates: list[str] | None = None  # None: every crate
     specs: list[str] = field(default_factory=list)
     tiers: dict = field(default_factory=dict)  # tests/e2e/tiers.json
-
-    @property
-    def unit(self) -> bool:
-        return not self.docs_only
 
     @property
     def rust(self) -> bool:
@@ -551,7 +545,6 @@ def main() -> int:
     if a.event != "pull_request" and not s.docs_only:
         s = Selection(all=True, version=s.version, tiers=tiers)
     out = {
-        "unit": str(s.unit).lower(),
         "rust": str(s.rust).lower(),
         "rust_args": s.rust_args,
         "wasm": str(s.wasm).lower(),

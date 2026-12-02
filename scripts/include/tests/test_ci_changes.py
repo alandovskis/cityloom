@@ -80,7 +80,6 @@ class Selection(unittest.TestCase):
         s = pick(".github/workflows/presubmit.yml", "website/docs/intro.md")
         self.assertFalse(s.version)
         self.assertTrue(s.all)
-        self.assertTrue(s.unit)
 
     def test_anything_else_needs_a_version_bump(self):
         for files in (
@@ -161,7 +160,6 @@ class Selection(unittest.TestCase):
         self.assertFalse(s.docs_only)
         self.assertEqual(s.specs, [])
         self.assertFalse(s.browser)
-        self.assertTrue(s.unit)
 
     def test_a_changed_spec_runs_itself_alone(self):
         s = pick("tests/e2e/tests/speed.spec.ts")
@@ -752,9 +750,10 @@ class Pipelines(unittest.TestCase):
         self.assertIn("wasm == 'true'", jobs["wasm"])
         self.assertIn("just test-wasm $CRATES", jobs["wasm"])
         self.assertIn("server_release == 'true'", jobs["server-release"])
-        # The script tests need no Rust, so a change without any crate still runs them.
-        self.assertIn("just test-scripts", jobs["scripts"])
-        self.assertNotIn("just test-scripts", jobs["test"])
+        # The script tests are not a presubmit job: main runs them (postsubmit.yml), and the factory's gates before a PR.
+        self.assertNotIn("run: just test-scripts", self.text("presubmit.yml"))
+        self.assertNotIn("scripts", jobs)
+        self.assertNotIn("scripts", jobs["ci"])
         outputs = self.text("presubmit.yml").split("steps:")[0]
         for name in ("rust", "rust_args", "wasm", "wasm_args", "server_release"):
             self.assertIn(f"{name}: ${{{{ steps.select.outputs.{name} }}}}", outputs)
@@ -843,7 +842,7 @@ class Pipelines(unittest.TestCase):
         "docs.yml": {"build": "docs"},
     }
     RUNNER_JOBS = {
-        "presubmit.yml": ("changes", "scripts", "version", "ci"),
+        "presubmit.yml": ("changes", "version", "ci"),
         "postsubmit.yml": ("changes", "scripts", "ci", "deploy-build", "deploy"),
         "docs.yml": ("deploy",),
     }

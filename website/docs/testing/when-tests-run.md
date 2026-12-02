@@ -27,8 +27,14 @@ Its `changes` job runs `scripts/ci/ci_changes.py`, which decides what runs from 
 - Each chosen spec runs in its tier, and a tier with no chosen spec does not run. There is no E2E job. The UI tier's
   chosen specs are shared out over six Playwright shards, and a shard that gets no test passes.
 
-The jobs are Format, Script tests, Unit tests, Wasm type-check, Release server has no fake provider, Build for the
+The jobs are Format, Unit tests, Wasm type-check, Release server has no fake provider, Build for the
 browser tests, UI tests, Integration tests and Version bump, and `CI`, which gathers them.
+
+Presubmit does not run the script tests (`just test-scripts`). A pull request that breaks one, such as the selector's, the
+issue system's, the feature list's or the Architecture pages' tests, is not stopped by `CI`: the failure shows in
+postsubmit, on `main`. They still run on the factory's pull requests (its green gate runs them before the pull request
+is opened), in the Documentation workflow for the Architecture pages' test, and wherever a person runs them. Run
+`just test-scripts` before pushing a change that can break them.
 
 ## Postsubmit
 

@@ -31,8 +31,15 @@ demande de fusion :
   n’y a pas de tâche de bout en bout. Les spécifications choisies du niveau de l’interface sont réparties entre six
   partitions Playwright, et une partition qui ne reçoit aucun test réussit.
 
-Les tâches sont Format, Script tests, Unit tests, Wasm type-check, Release server has no fake provider, Build for the
+Les tâches sont Format, Unit tests, Wasm type-check, Release server has no fake provider, Build for the
 browser tests, UI tests, Integration tests et Version bump, et `CI`, qui les rassemble.
+
+La prévérification n’exécute pas les tests des scripts (`just test-scripts`). Une demande de tirage qui en casse un,
+comme ceux du sélecteur, du système de billets, de la liste des fonctionnalités ou des pages d’Architecture, n’est pas
+arrêtée par `CI` : l’échec apparaît dans la postvérification, sur `main`. Ils s’exécutent encore sur les demandes de
+tirage de l’usine (sa barrière verte les exécute avant l’ouverture de la demande), dans le flux de travail de la
+documentation pour le test des pages d’Architecture, et partout où une personne les lance. Exécutez
+`just test-scripts` avant de pousser un changement qui peut les casser.
 
 ## Flux de postvérification
 
