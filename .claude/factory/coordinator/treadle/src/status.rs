@@ -102,17 +102,29 @@ fn cells(line: &str) -> Option<Vec<&str>> {
     Some(inner.split('|').map(str::trim).collect())
 }
 
+/// What comparing Treadle's placements with the factory's saved table found.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Comparison {
+    /// Issues in both whose loop differs.
+    pub disagreements: Vec<Disagreement>,
+    /// Issues Treadle placed that the factory's table does not list.
+    pub only_treadle: Vec<String>,
+    /// Issues the factory's table lists that Treadle did not place.
+    pub only_factory: Vec<String>,
+    /// How many issues are in both.
+    pub overlap: usize,
+}
+
 /// Compares the loop of every issue present in both the report and the
-/// factory's saved status table. An issue in only one of them is ignored.
-pub fn compare(r: &ShadowReport, factory_status_md: &str) -> Vec<Disagreement> {
+/// factory's saved status table, and lists the issues in only one of them.
+pub fn compare(r: &ShadowReport, factory_status_md: &str) -> Comparison {
     let mut columns: Option<(usize, usize)> = None;
-    let mut out = Vec::new();
+    let mut cmp = Comparison::default();
+    let mut in_table: Vec<String> = Vec::new();
     for line in factory_status_md.lines() {
         let Some(row) = cells(line) else {
             // A table ends at its first line that is not a row.
-            if columns.is_some() {
-                columns = None;
-            }
+            columns = None;
             continue;
         };
         let Some((issue_at, loop_at)) = columns else {
@@ -122,12 +134,59 @@ pub fn compare(r: &ShadowReport, factory_status_md: &str) -> Vec<Disagreement> {
             continue;
         };
         let (Some(issue), Some(factory)) = (row.get(issue_at), row.get(loop_at)) else { continue };
-        let Some(d) = r.decisions.iter().find(|d| d.key.identifier == *issue) else { continue };
+        // The separator row under the header.
+        if issue.chars().all(|c| matches!(c, '-' | ':' | ' ')) {
+            continue;
+        }
+        if in_table.iter().any(|i| i == issue) {
+            continue;
+        }
+        in_table.push((*issue).to_string());
+        let Some(d) = r.decisions.iter().find(|d| d.key.identifier == *issue) else {
+            cmp.only_factory.push((*issue).to_string());
+            continue;
+        };
+        cmp.overlap += 1;
         if loop_name(d.owner) != *factory {
-            out.push(Disagreement { issue: (*issue).to_string(), treadle: d.owner, factory: (*factory).to_string() });
+            cmp.disagreements.push(Disagreement { issue: (*issue).to_string(), treadle: d.owner, factory: (*factory).to_string() });
         }
     }
-    out
+    cmp.only_treadle = r.decisions.iter().map(|d| d.key.identifier.clone()).filter(|i| !in_table.contains(i)).collect();
+    cmp
+}
+
+/// The text `treadle shadow compare` prints, and whether the run succeeded.
+/// It fails on a project that could not be read, on a loop that differs, and
+/// when the two sides share no issue though one of them has some. The two
+/// one-sided lists are informational: the factory's table also lists issues
+/// closed in its run.
+pub fn render_comparison(r: &ShadowReport, c: &Comparison) -> (String, bool) {
+    let mut out = String::new();
+    for e in &r.errors {
+        out.push_str(&format!("Project {} could not be read: {}\n", e.project, e.message));
+    }
+    let nothing = c.overlap == 0 && c.only_treadle.is_empty() && c.only_factory.is_empty();
+    out.push_str(&format!("Issues in both: {}\n", c.overlap));
+    for d in &c.disagreements {
+        out.push_str(&format!("{}: Treadle says {}, the factory says {}\n", d.issue, loop_name(d.treadle), d.factory));
+    }
+    for (label, list) in [("Only in Treadle", &c.only_treadle), ("Only in the factory's table", &c.only_factory)] {
+        if !list.is_empty() {
+            out.push_str(&format!("{label}: {}\n", list.join(", ")));
+        }
+    }
+    let no_overlap = c.overlap == 0 && !nothing;
+    if no_overlap {
+        out.push_str("The two sides share no issue, so nothing could be compared.\n");
+    }
+    if nothing {
+        out.push_str("Nothing to compare.\n");
+    }
+    let ok = r.errors.is_empty() && c.disagreements.is_empty() && !no_overlap;
+    if ok && c.overlap > 0 {
+        out.push_str("No issue differs in its loop.\n");
+    }
+    (out, ok)
 }
 
 #[cfg(test)]
@@ -202,7 +261,10 @@ Running: none
 
     #[test]
     fn compare_is_empty_when_all_loops_agree() {
-        assert_eq!(compare(&agreeing(), FACTORY_STATUS), vec![]);
+        let c = compare(&agreeing(), FACTORY_STATUS);
+        assert_eq!(c.disagreements, vec![]);
+        assert_eq!(c.overlap, 4);
+        assert!(render_comparison(&agreeing(), &c).1);
     }
 
     #[test]
@@ -210,16 +272,63 @@ Running: none
         let mut r = agreeing();
         r.decisions[1].owner = Loop::Deploy; // CLM-14: the factory says merge
         r.decisions.push(decision(99, Loop::Intake, Place::TriageQueue, "Todo")); // only in Treadle: ignored
-        assert_eq!(compare(&r, FACTORY_STATUS), vec![Disagreement { issue: "CLM-14".into(), treadle: Loop::Deploy, factory: "merge".into() }]);
+        let c = compare(&r, FACTORY_STATUS);
+        assert_eq!(c.disagreements, vec![Disagreement { issue: "CLM-14".into(), treadle: Loop::Deploy, factory: "merge".into() }]);
+        assert_eq!(c.only_treadle, ["CLM-99"]);
+        assert!(!render_comparison(&r, &c).1);
     }
 
     #[test]
     fn compare_reads_the_dash_loop_as_no_loop() {
         let mut r = agreeing();
         r.decisions[3].owner = Loop::Merge; // CLM-17: the factory says —
-        let found = compare(&r, FACTORY_STATUS);
+        let found = compare(&r, FACTORY_STATUS).disagreements;
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].factory, "—");
+    }
+
+    #[test]
+    fn a_project_error_is_never_agreement() {
+        let mut r = agreeing();
+        r.errors = vec![ProjectError { project: "name-p1".into(), message: "boom".into() }];
+        let (text, ok) = render_comparison(&r, &compare(&r, FACTORY_STATUS));
+        assert!(!ok);
+        assert!(text.starts_with("Project name-p1 could not be read: boom\n"));
+        assert!(!text.contains("No issue differs"));
+    }
+
+    #[test]
+    fn no_overlap_fails() {
+        let r = report(vec![decision(50, Loop::Intake, Place::TriageQueue, "Todo")]);
+        let c = compare(&r, FACTORY_STATUS);
+        assert_eq!(c.overlap, 0);
+        assert_eq!(c.only_treadle, ["CLM-50"]);
+        assert_eq!(c.only_factory, ["CLM-12", "CLM-14", "CLM-15", "CLM-17"]);
+        let (text, ok) = render_comparison(&r, &c);
+        assert!(!ok);
+        assert!(!text.contains("No issue differs"));
+    }
+
+    #[test]
+    fn one_sided_issues_are_listed_and_do_not_fail_alone() {
+        let mut r = agreeing();
+        r.decisions.remove(3); // CLM-17 only in the factory
+        r.decisions.push(decision(99, Loop::Intake, Place::TriageQueue, "Todo"));
+        let c = compare(&r, FACTORY_STATUS);
+        assert_eq!((c.overlap, c.only_treadle.clone(), c.only_factory.clone()), (3, vec!["CLM-99".to_string()], vec!["CLM-17".to_string()]));
+        let (text, ok) = render_comparison(&r, &c);
+        assert!(ok);
+        assert!(text.contains("Only in Treadle: CLM-99"));
+        assert!(text.contains("Only in the factory's table: CLM-17"));
+        assert!(text.contains("No issue differs in its loop."));
+    }
+
+    #[test]
+    fn both_sides_empty_is_nothing_to_compare() {
+        let (text, ok) = render_comparison(&report(vec![]), &compare(&report(vec![]), "no table here"));
+        assert!(ok);
+        assert!(text.contains("Nothing to compare."));
+        assert!(!text.contains("No issue differs"));
     }
 
     #[test]

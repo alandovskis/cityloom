@@ -71,7 +71,7 @@ pub fn shadow_once(
     for project in &cfg.projects {
         match read_project(&project.linear_project_id, &states, issues, prs, git) {
             Ok(read) => returned.extend(read),
-            Err(e) => errors.push(ProjectError { project: project.name.clone(), message: e.to_string() }),
+            Err(e) => errors.push(ProjectError { project: project.name.clone(), message: e }),
         }
     }
     for (raw, facts) in &returned {
@@ -102,12 +102,14 @@ fn read_project(
     issues: &dyn IssueSource,
     prs: &dyn PrSource,
     git: &dyn GitSource,
-) -> Result<Vec<(RawIssue, IssueFacts)>, SourceError> {
+) -> Result<Vec<(RawIssue, IssueFacts)>, String> {
     let mut out = Vec::new();
-    for raw in issues.issues(linear_project_id, states)? {
-        let pr = prs.pr_for_branch(&raw.branch)?;
-        let merged = prs.merged_pr_for_branch(&raw.branch)?;
-        let wt = git.worktree(&raw.key.identifier)?;
+    for raw in issues.issues(linear_project_id, states).map_err(|e| e.to_string())? {
+        let id = &raw.key.identifier;
+        let named = |e: SourceError| format!("{id}: {e}");
+        let pr = prs.pr_for_branch(&raw.branch).map_err(named)?;
+        let merged = prs.merged_pr_for_branch(&raw.branch).map_err(named)?;
+        let wt = git.worktree(id).map_err(named)?;
         let facts = to_facts(&raw, pr, merged, wt);
         out.push((raw, facts));
     }
@@ -214,6 +216,26 @@ mod tests {
         assert_eq!(report.errors.len(), 1);
         assert_eq!(report.errors[0].project, "name-p1");
         assert!(report.errors[0].message.contains("500"));
+    }
+
+    #[test]
+    fn a_per_issue_error_names_the_issue() {
+        struct BadPrs;
+        impl PrSource for BadPrs {
+            fn pr_for_branch(&self, _: &str) -> Result<Option<treadle_core::facts::PrFacts>, SourceError> {
+                Err(SourceError::Command("gh broke".into()))
+            }
+            fn merged_pr_for_branch(&self, _: &str) -> Result<bool, SourceError> {
+                Ok(false)
+            }
+        }
+        let cfg = config(vec![project("p1", false)]);
+        let mut issues = FakeIssues::default();
+        issues.by_project.insert("p1".into(), Ok(vec![issue(12, "Todo", Some("p1"))]));
+        let dir = tempfile::tempdir().unwrap();
+        let report = shadow_once(&cfg, &issues, &BadPrs, &FakeOthers::default(), &store_in(&dir), NOW).unwrap();
+        assert_eq!(report.errors[0].project, "name-p1");
+        assert_eq!(report.errors[0].message, "CLM-12: command failed: gh broke");
     }
 
     #[test]

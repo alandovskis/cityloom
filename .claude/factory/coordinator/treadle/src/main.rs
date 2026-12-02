@@ -23,7 +23,6 @@ const USAGE: &str = "usage:
   treadle shadow compare <status.md> --config <treadle.toml> [--root <repository>]";
 
 struct Args {
-    command: String,
     status_file: Option<PathBuf>,
     config: PathBuf,
     root: PathBuf,
@@ -51,7 +50,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         return Err(format!("compare needs a status file\n{USAGE}"));
     }
     let config = config.ok_or_else(|| format!("--config is required\n{USAGE}"))?;
-    Ok(Args { command, status_file, config, root })
+    Ok(Args { status_file, config, root })
 }
 
 /// Runs one pass against the real sources. The token is read only once the
@@ -70,21 +69,19 @@ fn run_pass(args: &Args) -> Result<(Config, ShadowReport), String> {
 
 fn run(args: &[String]) -> Result<bool, String> {
     let args = parse(args)?;
+    // Read the saved table first, so a bad path fails before any network use.
+    let saved = match &args.status_file {
+        Some(path) => Some(std::fs::read_to_string(path).map_err(|e| format!("{} cannot be read: {e}", path.display()))?),
+        None => None,
+    };
     let (cfg, report) = run_pass(&args)?;
-    if args.command == "once" {
+    let Some(saved) = saved else {
         print!("{}", status::render_status(&report, &cfg));
         return Ok(true);
-    }
-    let path = args.status_file.as_ref().ok_or(USAGE)?;
-    let saved = std::fs::read_to_string(path).map_err(|e| format!("{} cannot be read: {e}", path.display()))?;
-    let found = status::compare(&report, &saved);
-    for d in &found {
-        println!("{}: Treadle says {}, the factory says {}", d.issue, status::loop_name(d.treadle), d.factory);
-    }
-    if found.is_empty() {
-        println!("No issue differs in its loop.");
-    }
-    Ok(found.is_empty())
+    };
+    let (text, ok) = status::render_comparison(&report, &status::compare(&report, &saved));
+    print!("{text}");
+    Ok(ok)
 }
 
 fn main() -> ExitCode {
@@ -110,7 +107,7 @@ mod tests {
     #[test]
     fn once_takes_a_config_and_defaults_the_root() {
         let a = parse(&v(&["shadow", "once", "--config", "t.toml"])).unwrap();
-        assert_eq!((a.command.as_str(), a.root), ("once", PathBuf::from(".")));
+        assert_eq!((a.status_file, a.root), (None, PathBuf::from(".")));
     }
 
     #[test]
