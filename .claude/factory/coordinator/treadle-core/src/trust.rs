@@ -11,7 +11,8 @@ pub struct Trust {
 
 impl Trust {
     pub fn new(allowed_authors: impl IntoIterator<Item = String>) -> Trust {
-        Trust { allowed_authors: allowed_authors.into_iter().collect() }
+        // A blank author is no author: records without one must never count.
+        Trust { allowed_authors: allowed_authors.into_iter().filter(|a| !a.trim().is_empty()).collect() }
     }
 
     /// A record counts when an allowed author wrote it. A `deferred` or
@@ -68,5 +69,13 @@ mod tests {
     fn deferred_and_judging_count_from_anyone() {
         assert!(trust().counts(&record("mallory", RecordKind::Deferred { sha: "abc".into() })));
         assert!(trust().counts(&record("mallory", RecordKind::Judging { sha: "abc".into() })));
+    }
+
+    #[test]
+    fn a_record_with_a_blank_author_never_counts() {
+        let trust = Trust::new(["".to_string(), "  ".to_string(), "alex".to_string()]);
+        assert!(!trust.counts(&record("", RecordKind::Plan)));
+        assert!(!trust.counts(&record("  ", RecordKind::Plan)));
+        assert!(trust.counts(&record("alex", RecordKind::Plan)));
     }
 }

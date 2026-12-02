@@ -147,6 +147,7 @@ pub fn load(root: &Path, treadle_toml: &Path) -> Result<Config, Vec<String>> {
     let mut projects = Vec::new();
     if let Some(raw) = raw {
         match raw.allowed_authors {
+            Some(a) if a.iter().any(|x| x.trim().is_empty()) => problems.push("allowed_authors must be a list of texts that are not blank".to_string()),
             Some(a) => allowed_authors = a,
             None => problems.push("allowed_authors is missing".to_string()),
         }
@@ -330,5 +331,14 @@ mod tests {
         let problems = load(dir.path(), &toml).unwrap_err();
         assert!(problems.iter().any(|p| p.contains("0600")), "{problems:?}");
         assert!(problems.iter().all(|p| !p.contains("secret")));
+    }
+
+    #[test]
+    fn a_blank_allowed_author_is_a_problem() {
+        let (dir, token) = setup();
+        let body = good_toml(&token).replace("[\"alex\"]", "[\"alex\", \" \"]");
+        let toml = toml_for(dir.path(), &body);
+        let problems = load(dir.path(), &toml).unwrap_err();
+        assert!(problems.iter().any(|p| p.contains("allowed_authors") && p.contains("not blank")), "{problems:?}");
     }
 }

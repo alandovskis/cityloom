@@ -10,6 +10,8 @@ use crate::source::{IssueSource, SecretString, SourceError};
 
 pub const LINEAR_URL: &str = "https://api.linear.app/graphql";
 const PAGE: u32 = 50;
+/// No listing is read past this many pages.
+const MAX_PAGES: usize = 1000;
 
 const COMMENT_FIELDS: &str = "nodes { id body createdAt user { name } } pageInfo { hasNextPage endCursor }";
 
@@ -53,15 +55,16 @@ impl LinearClient {
     /// The rest of an issue's comments after the first page.
     fn more_comments(&self, issue_id: &str, mut after: String, out: &mut Vec<Comment>) -> Result<(), SourceError> {
         let query = format!("query($id: String!, $after: String) {{ issue(id: $id) {{ comments(first: {PAGE}, after: $after) {{ {COMMENT_FIELDS} }} }} }}");
-        loop {
+        for pages in 2.. {
             let data = self.query(&query, json!({ "id": issue_id, "after": after }))?;
             let page = data.pointer("/issue/comments").ok_or_else(|| missing("issue.comments"))?;
             out.extend(comments_of(page)?);
-            match next_cursor(page)? {
+            match next_cursor(page, Some(&after), pages)? {
                 Some(c) => after = c,
-                None => return Ok(()),
+                None => break,
             }
         }
+        Ok(())
     }
 
     fn raw_issue(&self, node: &Value) -> Result<RawIssue, SourceError> {
@@ -70,7 +73,7 @@ impl LinearClient {
         let id = need("/id")?;
         let comments_page = node.pointer("/comments").ok_or_else(|| missing("comments"))?;
         let mut comments = comments_of(comments_page)?;
-        if let Some(cursor) = next_cursor(comments_page)? {
+        if let Some(cursor) = next_cursor(comments_page, None, 1)? {
             self.more_comments(&id, cursor, &mut comments)?;
         }
         Ok(RawIssue {
@@ -101,17 +104,18 @@ impl IssueSource for LinearClient {
         );
         let mut issues = Vec::new();
         let mut after: Option<String> = None;
-        loop {
+        for pages in 1.. {
             let data = self.query(&query, json!({ "project": linear_project_id, "states": states, "after": after }))?;
             let page = data.get("issues").ok_or_else(|| missing("issues"))?;
             for node in page.get("nodes").and_then(Value::as_array).ok_or_else(|| missing("issues.nodes"))? {
                 issues.push(self.raw_issue(node)?);
             }
-            match next_cursor(page)? {
+            match next_cursor(page, after.as_deref(), pages)? {
                 Some(c) => after = Some(c),
-                None => return Ok(issues),
+                None => break,
             }
         }
+        Ok(issues)
     }
 }
 
@@ -119,15 +123,24 @@ fn missing(what: &str) -> SourceError {
     SourceError::Malformed(format!("{what} is missing"))
 }
 
-/// The cursor of the next page; `None` on the last page.
-fn next_cursor(page: &Value) -> Result<Option<String>, SourceError> {
-    if page.pointer("/pageInfo/hasNextPage").and_then(Value::as_bool) != Some(true) {
-        return Ok(None);
+/// The cursor of the next page after `pages_read` pages, given the cursor
+/// that fetched the page just read; `None` on the last page. A cursor that
+/// does not advance, or too many pages, is an error: it would never end.
+fn next_cursor(page: &Value, previous: Option<&str>, pages_read: usize) -> Result<Option<String>, SourceError> {
+    match page.pointer("/pageInfo/hasNextPage").and_then(Value::as_bool) {
+        Some(false) => return Ok(None),
+        Some(true) => {}
+        None => return Err(SourceError::Malformed("hasNextPage is missing or not a boolean".to_string())),
     }
-    match page.pointer("/pageInfo/endCursor").and_then(Value::as_str) {
-        Some(c) => Ok(Some(c.to_string())),
-        None => Err(SourceError::Malformed("a next page without a cursor".to_string())),
+    let cursor =
+        page.pointer("/pageInfo/endCursor").and_then(Value::as_str).ok_or_else(|| SourceError::Malformed("a next page without a cursor".to_string()))?;
+    if previous == Some(cursor) {
+        return Err(SourceError::Malformed("the page cursor did not advance".to_string()));
     }
+    if pages_read >= MAX_PAGES {
+        return Err(SourceError::Malformed(format!("more than {MAX_PAGES} pages")));
+    }
+    Ok(Some(cursor.to_string()))
 }
 
 fn comments_of(page: &Value) -> Result<Vec<Comment>, SourceError> {
@@ -281,6 +294,48 @@ mod tests {
         assert!(!error.to_string().contains("lin_api_SECRET"));
         assert!(!format!("{error:?}").contains("lin_api_SECRET"));
         assert!(!format!("{c:?}").contains("lin_api_SECRET"));
+    }
+
+    fn stuck_issues_page() -> String {
+        json!({"data": {"issues": {"nodes": [], "pageInfo": {"hasNextPage": true, "endCursor": "same"}}}}).to_string()
+    }
+
+    #[test]
+    fn a_repeated_cursor_on_issues_is_an_error_not_a_loop() {
+        let url = serve(|_, _| (200, stuck_issues_page()));
+        assert!(matches!(client(url).issues("proj-1", &[]), Err(SourceError::Malformed(m)) if m.contains("cursor")));
+    }
+
+    #[test]
+    fn a_repeated_cursor_on_comments_is_an_error_not_a_loop() {
+        let url = serve(|_, req| {
+            let comments = json!({"nodes": [], "pageInfo": {"hasNextPage": true, "endCursor": "same"}});
+            let answer = if req["variables"]["id"].is_null() {
+                let node = json!({"id": "id-1", "identifier": "CLM-1", "title": "t", "state": {"name": "Todo"}, "labels": {"nodes": []},
+                    "project": null, "branchName": "b", "comments": comments});
+                json!({"data": {"issues": {"nodes": [node], "pageInfo": {"hasNextPage": false, "endCursor": null}}}})
+            } else {
+                json!({"data": {"issue": {"comments": comments}}})
+            };
+            (200, answer.to_string())
+        });
+        assert!(matches!(client(url).issues("proj-1", &[]), Err(SourceError::Malformed(m)) if m.contains("cursor")));
+    }
+
+    #[test]
+    fn a_cursor_that_always_advances_stops_at_the_page_cap() {
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let url = serve(move |_, _| {
+            let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (200, json!({"data": {"issues": {"nodes": [], "pageInfo": {"hasNextPage": true, "endCursor": format!("c{n}")}}}}).to_string())
+        });
+        assert!(matches!(client(url).issues("proj-1", &[]), Err(SourceError::Malformed(m)) if m.contains("pages")));
+    }
+
+    #[test]
+    fn a_has_next_page_that_is_not_a_boolean_is_an_error() {
+        let page = json!({"nodes": [], "pageInfo": {"hasNextPage": "yes", "endCursor": "x"}});
+        assert!(matches!(next_cursor(&page, None, 1), Err(SourceError::Malformed(_))));
     }
 
     #[test]
