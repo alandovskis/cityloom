@@ -1,0 +1,18 @@
+# Treadle's own settings. The factory's settings stay in .claude/factory/config.json.
+
+# GitHub logins whose comments count as a person's (besides the factory's own).
+allowed_authors = ["alandovskis"]
+
+# Where Treadle keeps its state.
+db_path = "/var/lib/treadle/treadle.db"
+
+# A read-only Linear API key, in a file with mode 0600 (chmod 600).
+linear_token_file = "/etc/treadle/linear-token"
+
+# One loop runs per Linear project; list each project once.
+[[projects]]
+name = "cityloom"
+linear_project_id = "00000000-0000-0000-0000-000000000000"
+team = "Cityloom"
+# true stops new steps; the project's issues are still listed.
+paused = false
