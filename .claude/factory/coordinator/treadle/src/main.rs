@@ -1,4 +1,4 @@
-// The modules are wired into `main` by later tasks.
+// Remove once main uses these modules (Task 8 wires them in).
 #![allow(dead_code)]
 
 mod config;
