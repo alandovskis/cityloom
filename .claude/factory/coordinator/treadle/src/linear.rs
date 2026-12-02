@@ -1,0 +1,292 @@
+//! Linear, read through its GraphQL API with a read-only key.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use treadle_core::facts::{IssueKey, RawIssue};
+use treadle_core::record::Comment;
+
+use crate::source::{IssueSource, SecretString, SourceError};
+
+pub const LINEAR_URL: &str = "https://api.linear.app/graphql";
+const PAGE: u32 = 50;
+
+const COMMENT_FIELDS: &str = "nodes { id body createdAt user { name } } pageInfo { hasNextPage endCursor }";
+
+#[derive(Debug)]
+pub struct LinearClient {
+    base_url: String,
+    token: SecretString,
+    repo: String,
+    agent: ureq::Agent,
+}
+
+impl LinearClient {
+    pub fn new(base_url: String, token: SecretString) -> LinearClient {
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).build().into();
+        LinearClient { base_url, token, repo: String::new(), agent }
+    }
+
+    /// The repository the issues belong to; it keys what is saved.
+    pub fn with_repo(mut self, repo: String) -> LinearClient {
+        self.repo = repo;
+        self
+    }
+
+    fn query(&self, query: &str, variables: Value) -> Result<Value, SourceError> {
+        // A personal API key is sent as it is, without `Bearer`.
+        let mut response =
+            self.agent.post(&self.base_url).header("Authorization", self.token.expose()).send_json(json!({ "query": query, "variables": variables })).map_err(
+                |e| match e {
+                    ureq::Error::StatusCode(code) => SourceError::Status(code),
+                    other => SourceError::Transport(other.to_string()),
+                },
+            )?;
+        let body: Value = response.body_mut().read_json().map_err(|e| SourceError::Malformed(e.to_string()))?;
+        if let Some(errors) = body.get("errors") {
+            let messages: Vec<&str> = errors.as_array().into_iter().flatten().filter_map(|e| e.get("message")?.as_str()).collect();
+            return Err(SourceError::Malformed(format!("GraphQL errors: {}", messages.join("; "))));
+        }
+        body.get("data").cloned().ok_or_else(|| SourceError::Malformed("no data in the answer".to_string()))
+    }
+
+    /// The rest of an issue's comments after the first page.
+    fn more_comments(&self, issue_id: &str, mut after: String, out: &mut Vec<Comment>) -> Result<(), SourceError> {
+        let query = format!("query($id: String!, $after: String) {{ issue(id: $id) {{ comments(first: {PAGE}, after: $after) {{ {COMMENT_FIELDS} }} }} }}");
+        loop {
+            let data = self.query(&query, json!({ "id": issue_id, "after": after }))?;
+            let page = data.pointer("/issue/comments").ok_or_else(|| missing("issue.comments"))?;
+            out.extend(comments_of(page)?);
+            match next_cursor(page)? {
+                Some(c) => after = c,
+                None => return Ok(()),
+            }
+        }
+    }
+
+    fn raw_issue(&self, node: &Value) -> Result<RawIssue, SourceError> {
+        let text = |p: &str| node.pointer(p).and_then(Value::as_str).map(str::to_string);
+        let need = |p: &str| text(p).ok_or_else(|| missing(p));
+        let id = need("/id")?;
+        let comments_page = node.pointer("/comments").ok_or_else(|| missing("comments"))?;
+        let mut comments = comments_of(comments_page)?;
+        if let Some(cursor) = next_cursor(comments_page)? {
+            self.more_comments(&id, cursor, &mut comments)?;
+        }
+        Ok(RawIssue {
+            key: IssueKey { repo: self.repo.clone(), identifier: need("/identifier")? },
+            title: need("/title")?,
+            state: need("/state/name")?,
+            labels: node
+                .pointer("/labels/nodes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l.get("name")?.as_str().map(str::to_string))
+                .collect(),
+            project_id: text("/project/id"),
+            branch: need("/branchName")?,
+            comments,
+        })
+    }
+}
+
+impl IssueSource for LinearClient {
+    fn issues(&self, linear_project_id: &str, states: &[String]) -> Result<Vec<RawIssue>, SourceError> {
+        let query = format!(
+            "query($project: ID!, $states: [String!], $after: String) {{ issues(first: {PAGE}, after: $after, \
+             filter: {{ project: {{ id: {{ eq: $project }} }}, state: {{ name: {{ in: $states }} }} }}) {{ \
+             nodes {{ id identifier title state {{ name }} labels {{ nodes {{ name }} }} project {{ id }} branchName \
+             comments(first: {PAGE}) {{ {COMMENT_FIELDS} }} }} pageInfo {{ hasNextPage endCursor }} }} }}"
+        );
+        let mut issues = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let data = self.query(&query, json!({ "project": linear_project_id, "states": states, "after": after }))?;
+            let page = data.get("issues").ok_or_else(|| missing("issues"))?;
+            for node in page.get("nodes").and_then(Value::as_array).ok_or_else(|| missing("issues.nodes"))? {
+                issues.push(self.raw_issue(node)?);
+            }
+            match next_cursor(page)? {
+                Some(c) => after = Some(c),
+                None => return Ok(issues),
+            }
+        }
+    }
+}
+
+fn missing(what: &str) -> SourceError {
+    SourceError::Malformed(format!("{what} is missing"))
+}
+
+/// The cursor of the next page; `None` on the last page.
+fn next_cursor(page: &Value) -> Result<Option<String>, SourceError> {
+    if page.pointer("/pageInfo/hasNextPage").and_then(Value::as_bool) != Some(true) {
+        return Ok(None);
+    }
+    match page.pointer("/pageInfo/endCursor").and_then(Value::as_str) {
+        Some(c) => Ok(Some(c.to_string())),
+        None => Err(SourceError::Malformed("a next page without a cursor".to_string())),
+    }
+}
+
+fn comments_of(page: &Value) -> Result<Vec<Comment>, SourceError> {
+    page.get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| missing("comments.nodes"))?
+        .iter()
+        .map(|c| {
+            let field = |k: &str| c.get(k).and_then(Value::as_str).ok_or_else(|| missing(&format!("comment {k}")));
+            Ok(Comment {
+                id: field("id")?.to_string(),
+                author: c.pointer("/user/name").and_then(Value::as_str).unwrap_or_default().to_string(),
+                created_at: parse_time(field("createdAt")?)?,
+                body: field("body")?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Seconds since the epoch of an RFC 3339 UTC time such as `2026-12-01T10:20:30.123Z`.
+fn parse_time(s: &str) -> Result<i64, SourceError> {
+    let bad = || SourceError::Malformed(format!("time {s:?} is not RFC 3339 UTC"));
+    let s = s.strip_suffix('Z').ok_or_else(bad)?;
+    let (date, time) = s.split_once('T').ok_or_else(bad)?;
+    let num = |t: &str| t.parse::<i64>().map_err(|_| bad());
+    let d: Vec<&str> = date.split('-').collect();
+    let t: Vec<&str> = time.split(':').collect();
+    if d.len() != 3 || t.len() != 3 {
+        return Err(bad());
+    }
+    let (y, m, day) = (num(d[0])?, num(d[1])?, num(d[2])?);
+    let seconds = num(t[2].split('.').next().unwrap_or_default())?;
+    // Days since 1970-01-01 (Howard Hinnant's days_from_civil).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Ok(days * 86400 + num(t[0])? * 3600 + num(t[1])? * 60 + seconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    /// A local server: `handler(authorization, request json)` gives (status, body).
+    fn serve(handler: impl Fn(&str, &Value) -> (u16, String) + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/graphql", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut length, mut auth) = (0usize, String::new());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    if lower.starts_with("authorization:") {
+                        auth = line["authorization:".len()..].trim().to_string();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let (status, answer) = handler(&auth, &request);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            }
+        });
+        url
+    }
+
+    fn client(url: String) -> LinearClient {
+        LinearClient::new(url, SecretString::new("lin_api_SECRET".into())).with_repo("o/r".into())
+    }
+
+    fn comment(n: usize) -> Value {
+        json!({"id": format!("c{n}"), "body": format!("comment {n}"), "createdAt": "2026-12-01T10:00:00.000Z", "user": {"name": "factory"}})
+    }
+
+    #[test]
+    fn issues_are_paged_to_the_end() {
+        let url = serve(|auth, req| {
+            assert_eq!(auth, "lin_api_SECRET", "sent as it is, without Bearer");
+            assert_eq!(req["variables"]["project"], "proj-1");
+            match req["variables"]["after"].as_str() {
+                None => (200, include_str!("../tests/fixtures/linear_issues_page1.json").to_string()),
+                Some("cursor-1") => (200, include_str!("../tests/fixtures/linear_issues_page2.json").to_string()),
+                other => panic!("unexpected cursor {other:?}"),
+            }
+        });
+        let issues = client(url).issues("proj-1", &["Todo".into(), "In Progress".into()]).unwrap();
+        let ids: Vec<&str> = issues.iter().map(|i| i.key.identifier.as_str()).collect();
+        assert_eq!(ids, ["CLM-12", "CLM-13"]);
+        assert_eq!(issues[0].key.repo, "o/r");
+        assert_eq!(issues[0].labels, ["feasible"]);
+        assert_eq!(issues[0].project_id.as_deref(), Some("proj-1"));
+        assert_eq!(issues[1].project_id, None);
+        assert_eq!(issues[0].branch, "alex/clm-12-show-the-bus-stops");
+        assert_eq!(issues[0].comments.len(), 2);
+        assert_eq!(issues[0].comments[0].created_at, 1_796_120_430);
+        assert_eq!(issues[0].comments[1].author, "");
+    }
+
+    #[test]
+    fn an_issue_with_more_than_one_page_of_comments_is_read_whole() {
+        // 120 comments: pages of 50, 50 and 20.
+        let url = serve(|_, req| {
+            let vars = &req["variables"];
+            let page = |from: usize, to: usize, next: Option<&str>| json!({"nodes": (from..to).map(comment).collect::<Vec<_>>(), "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next}});
+            let answer = if vars["id"].is_null() {
+                let node = json!({"id": "id-1", "identifier": "CLM-1", "title": "t", "state": {"name": "Todo"}, "labels": {"nodes": []},
+                    "project": {"id": "proj-1"}, "branchName": "b", "comments": page(0, 50, Some("k1"))});
+                json!({"data": {"issues": {"nodes": [node], "pageInfo": {"hasNextPage": false, "endCursor": null}}}})
+            } else {
+                assert_eq!(vars["id"], "id-1");
+                let comments = match vars["after"].as_str() {
+                    Some("k1") => page(50, 100, Some("k2")),
+                    Some("k2") => page(100, 120, None),
+                    other => panic!("unexpected cursor {other:?}"),
+                };
+                json!({"data": {"issue": {"comments": comments}}})
+            };
+            (200, answer.to_string())
+        });
+        let issues = client(url).issues("proj-1", &["Todo".into()]).unwrap();
+        let bodies: Vec<String> = issues[0].comments.iter().map(|c| c.body.clone()).collect();
+        assert_eq!(bodies.len(), 120);
+        assert_eq!(bodies[0], "comment 0");
+        assert_eq!(bodies[119], "comment 119");
+    }
+
+    #[test]
+    fn the_token_never_appears_in_an_error_or_debug_output() {
+        let url = serve(|_, _| (401, r#"{"errors":[{"message":"Authentication required"}]}"#.to_string()));
+        let c = client(url);
+        let error = c.issues("proj-1", &[]).unwrap_err();
+        assert_eq!(error, SourceError::Status(401));
+        assert!(!error.to_string().contains("lin_api_SECRET"));
+        assert!(!format!("{error:?}").contains("lin_api_SECRET"));
+        assert!(!format!("{c:?}").contains("lin_api_SECRET"));
+    }
+
+    #[test]
+    fn times_are_read_as_epoch_seconds() {
+        assert_eq!(parse_time("1970-01-01T00:00:00.000Z").unwrap(), 0);
+        assert_eq!(parse_time("2024-02-29T12:00:01Z").unwrap(), 1_709_208_001);
+        assert!(parse_time("yesterday").is_err());
+    }
+}
