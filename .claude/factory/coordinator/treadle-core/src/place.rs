@@ -215,7 +215,7 @@ fn open_pr_in_working(f: &IssueFacts, counted: &[&Record], head: &str) -> Place 
 mod tests {
     use super::*;
     use crate::facts::{IssueKey, PrFacts, WorktreeFacts};
-    use crate::record::Flow;
+    use crate::record::{Comment, Flow, parse_record};
 
     const HEAD: &str = "head1";
     const OLD: &str = "old1";
@@ -314,6 +314,24 @@ mod tests {
 
     fn at_head(f: &IssueFacts) -> Placement {
         at(f)
+    }
+
+    #[test]
+    fn a_deployed_record_with_trailing_words_still_counts() {
+        let body =
+            "**Factory \u{b7} deployed** https://github.com/alandovskis/cityloom/actions/runs/46292014168 (nothing to deploy)\n\n#344 merged as `3b9266b1`.";
+        let comment = Comment { id: "c1".into(), author: "alex".into(), created_at: 1, body: body.into() };
+        let record = parse_record(&comment).expect("the deployed record parses");
+        for state in ["Done", "In Review"] {
+            let mut f = facts(state);
+            f.merged_pr = true;
+            f.records = vec![record.clone()];
+            assert_ne!(at(&f).place, Place::WatchDeploy, "{state}");
+        }
+        let mut done = facts("Done");
+        done.merged_pr = true;
+        done.records = vec![record];
+        assert_eq!(at(&done), p(Place::Closed, Loop::None));
     }
 
     #[test]

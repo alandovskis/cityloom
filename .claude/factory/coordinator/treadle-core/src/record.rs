@@ -107,16 +107,17 @@ pub fn parse_record(c: &Comment) -> Option<Record> {
         "green" => RecordKind::Green { sha: sha(tail)?, fixes_rejection: fixes_rejection(lines) },
         "docs" => RecordKind::Docs { sha: sha(tail)? },
         "tests" => RecordKind::Tests { sha: sha(tail)? },
-        "PR" => RecordKind::Pr { url: word(tail)? },
+        "PR" => RecordKind::Pr { url: url_first(tail)?.0 },
         "judging" => RecordKind::Judging { sha: sha(tail).unwrap_or_default() },
         "judging void" => RecordKind::JudgingVoid { sha: sha(tail)? },
         "accepted" => RecordKind::Accepted { sha: sha(tail)? },
         "deferred" => RecordKind::Deferred { sha: sha(tail).unwrap_or_default() },
         "merged" => {
-            let (url, sha_part) = tail.split_once(' ')?;
-            RecordKind::Merged { url: word(url)?, sha: sha(sha_part.trim())? }
+            let (url, after) = url_first(tail)?;
+            let sha_word = after.split_whitespace().find(|w| w.starts_with('`'))?;
+            RecordKind::Merged { url, sha: sha(sha_word)? }
         }
-        "deployed" => RecordKind::Deployed { url: word(tail)? },
+        "deployed" => RecordKind::Deployed { url: url_first(tail)?.0 },
         "handed back" => {
             let station = tail.strip_prefix('(')?.strip_suffix(')')?;
             if station.is_empty() {
@@ -174,12 +175,16 @@ fn sha(s: &str) -> Option<String> {
     Some(inner.to_string())
 }
 
-/// One token with no whitespace (a URL).
-fn word(s: &str) -> Option<String> {
-    if s.is_empty() || s.contains(char::is_whitespace) {
+/// The first whitespace-delimited token, which must be an http(s) URL, and
+/// what follows it; the agents add trailing words after the URL.
+fn url_first(s: &str) -> Option<(String, &str)> {
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    let (url, after) = s.split_at(end);
+    let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    if host.is_empty() {
         return None;
     }
-    Some(s.to_string())
+    Some((url.to_string(), after))
 }
 
 #[cfg(test)]
@@ -224,6 +229,35 @@ mod tests {
             Some(RecordKind::Deployed { url: s("https://github.com/o/r/actions/runs/1") })
         );
         assert_eq!(parse("**Factory \u{b7} handed back** (build)\nwhy"), Some(RecordKind::HandedBack { station: s("build") }));
+    }
+
+    const CLM95_DEPLOYED: &str = "**Factory \u{b7} deployed** https://github.com/alandovskis/cityloom/actions/runs/46292014168 (nothing to deploy)\n\n#344 merged as `3b9266b1`; its Postsubmit run passed every check and skipped Build for deploy and Deploy to Railway, as nothing the site is built from changed (tests and the version only). https://cityloom.app/ answers 200, and `/api/me` answers 401 `{\"error\":\"signed-out\"}`.";
+
+    #[test]
+    fn deployed_reads_the_url_and_ignores_trailing_words() {
+        assert_eq!(parse(CLM95_DEPLOYED), Some(RecordKind::Deployed { url: s("https://github.com/alandovskis/cityloom/actions/runs/46292014168") }));
+        assert_eq!(parse("**Factory \u{b7} deployed** soon"), None);
+        assert_eq!(parse("**Factory \u{b7} deployed** ftp://x/y done"), None);
+        assert_eq!(parse("**Factory \u{b7} deployed**"), None);
+    }
+
+    #[test]
+    fn pr_and_merged_read_real_first_lines_and_ignore_trailing_words() {
+        let url = s("https://github.com/alandovskis/cityloom/pull/344");
+        assert_eq!(parse("**Factory \u{b7} PR** https://github.com/alandovskis/cityloom/pull/344"), Some(RecordKind::Pr { url: url.clone() }));
+        assert_eq!(parse("**Factory \u{b7} PR** https://github.com/alandovskis/cityloom/pull/344 (updated)"), Some(RecordKind::Pr { url: url.clone() }));
+        assert_eq!(parse("**Factory \u{b7} PR** soon"), None);
+        let sha = s("3b9266b1d6429be3d83e26d46adebbc7ea5345c1");
+        assert_eq!(
+            parse("**Factory \u{b7} merged** https://github.com/alandovskis/cityloom/pull/344 `3b9266b1d6429be3d83e26d46adebbc7ea5345c1`"),
+            Some(RecordKind::Merged { url: url.clone(), sha: sha.clone() })
+        );
+        let base = "**Factory \u{b7} merged** https://github.com/alandovskis/cityloom/pull/344";
+        assert_eq!(parse(&format!("{base} as `3b9266b1d6429be3d83e26d46adebbc7ea5345c1` (squash)")), Some(RecordKind::Merged { url, sha }));
+        assert_eq!(parse(base), None);
+        assert_eq!(parse(&format!("{base} 3b9266b1")), None);
+        assert_eq!(parse(&format!("{base} `zzz`")), None);
+        assert_eq!(parse("**Factory \u{b7} merged** soon `abc123`"), None);
     }
 
     #[test]
