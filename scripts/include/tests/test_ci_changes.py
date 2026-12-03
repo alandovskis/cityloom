@@ -761,6 +761,10 @@ class Pipelines(unittest.TestCase):
         self.assertIn("treadle == 'true'", jobs["treadle"])
         for command in ("cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"):
             self.assertIn(command, jobs["treadle"])
+        # The image has no git, and Treadle's tests make small repositories: git is installed before any cargo step.
+        self.assertIn("Install git", jobs["treadle"])
+        self.assertIn("apt-get install -y --no-install-recommends git", jobs["treadle"])
+        self.assertLess(jobs["treadle"].index("Install git"), jobs["treadle"].index("cargo test"))
         self.assertIn("treadle: ${{ steps.select.outputs.treadle }}", jobs["changes"])
         self.assertNotIn("treadle", self.jobs("postsubmit.yml"))
 
