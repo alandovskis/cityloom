@@ -279,15 +279,20 @@ class JudgeRed(unittest.TestCase):
         self.assertEqual(gate.judge_red({"s::old::ui", "s::skip::ui"}, red, "Playwright"), ([], ["s::new::ui"]))
 
 
-def git(cwd: Path, *args: str) -> str:
-    env = dict(
+def identified() -> dict[str, str]:
+    """The environment with a name and email for git: CI's runner has none of its own, so a merge would stop there."""
+    return dict(
         os.environ,
         GIT_AUTHOR_NAME="t",
         GIT_AUTHOR_EMAIL="t@example.invalid",
         GIT_COMMITTER_NAME="t",
         GIT_COMMITTER_EMAIL="t@example.invalid",
     )
-    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def git(cwd: Path, *args: str) -> str:
+    done = subprocess.run(["git", *args], cwd=cwd, env=identified(), check=True, capture_output=True, text=True)
+    return done.stdout.strip()
 
 
 def commit(cwd: Path, files: dict[str, str], message: str) -> str:
@@ -2489,7 +2494,7 @@ class ResolvedGate(unittest.TestCase):
 
         def markers():
             # git's own conflicted result, as `merge-file` writes it, committed as it is.
-            subprocess.run(["git", "cherry-pick", "-n", self.old], cwd=self.repo, capture_output=True)
+            subprocess.run(["git", "cherry-pick", "-n", self.old], cwd=self.repo, env=identified(), capture_output=True)
 
         self.assert_problem(self.problems(branch, main, markers), self.differs(GUARD))
 
@@ -2666,7 +2671,10 @@ class ResolvedGate(unittest.TestCase):
         theirs = {STREET: street(KEEPS, self.THEIRS)}
         early = self.side(self.old_base, theirs, "main")
         git(self.repo, "checkout", "-q", "--detach", first[-1])
-        subprocess.run(["git", "merge", "-q", "--no-ff", "--no-commit", early], cwd=self.repo, capture_output=True)
+        # It stops at the conflict, which the test resolves by hand: a merge that never started would leave no merge.
+        merge = ["git", "merge", "-q", "--no-ff", "--no-commit", early]
+        subprocess.run(merge, cwd=self.repo, env=identified(), capture_output=True)
+        git(self.repo, "rev-parse", "--verify", "-q", "MERGE_HEAD")
         (self.repo / STREET).write_text(street(KEEPS, self.THEIRS, self.MINE), encoding="utf-8")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "Merge main")
