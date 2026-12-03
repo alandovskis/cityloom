@@ -20,10 +20,8 @@ RUN sed -n 's/^wasm-bindgen = "\(.*\)"/\1/p' /Cargo.toml > /wasm-bindgen-version
 FROM rust:${RUST_VERSION}-slim
 # procps: two tests send a signal through an external `kill` (the server's SIGTERM, citymodel_builder's Ctrl-C),
 # which the slim image does not have.
-# git: Treadle's tests (.claude/factory/coordinator) make small git repositories to read their history, which the slim
-# image does not have either.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends procps git \
+    && apt-get install -y --no-install-recommends procps \
     && rm -rf /var/lib/apt/lists/*
 # The wasm target and the components the recipes use.
 RUN rustup target add wasm32-unknown-unknown \
