@@ -83,7 +83,8 @@ pub struct Reads<'a> {
 pub struct Writes<'a> {
     pub issues: &'a dyn IssueWriter,
     pub worktrees: &'a dyn Worktrees,
-    pub store: &'a Store,
+    /// `None` in a dry run, which must not create or touch the database.
+    pub store: Option<&'a Store>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -407,15 +408,18 @@ pub fn apply(actions: &[Action], cfg: &Config, w: &Writes, now: i64) -> Result<(
         }
         let row =
             DeployAction { repo: cfg.repo.clone(), identifier: identifier.clone(), merge_sha: merge_sha.clone(), action: kind.to_string(), detail, at: now };
-        if let Err(e) = w.store.record_deploy_action(&row) {
+        if let Some(store) = w.store
+            && let Err(e) = store.record_deploy_action(&row)
+        {
             failures.push(format!("{identifier}: the action could not be stored: {e}"));
         }
     }
     if failures.is_empty() { Ok(()) } else { Err(failures) }
 }
 
-/// Plans a pass and, unless `dry_run`, applies it. A dry run writes to
-/// neither Linear, git nor the store.
+/// Plans a pass and, unless `dry_run`, applies it. A dry run changes nothing in
+/// Linear, in the repository or in the Treadle database; it only fetches
+/// `origin/main`.
 pub fn deploy_once(r: &Reads, w: &Writes, dry_run: bool, now: i64) -> PassReport {
     let plan = plan_pass(r, now);
     let failures = if dry_run { Vec::new() } else { apply(&plan.actions, r.cfg, w, now).err().unwrap_or_default() };
@@ -614,7 +618,7 @@ mod tests {
         }
 
         fn writes(&self) -> Writes<'_> {
-            Writes { issues: &self.recorder, worktrees: &self.recorder, store: &self.store }
+            Writes { issues: &self.recorder, worktrees: &self.recorder, store: Some(&self.store) }
         }
 
         fn plan(&self) -> Plan {

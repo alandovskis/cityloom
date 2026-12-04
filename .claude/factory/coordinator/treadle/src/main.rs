@@ -140,9 +140,18 @@ fn render_pass(report: &PassReport, dry_run: bool) -> (String, bool) {
         out.push_str(&format!("error: {f}\n"));
     }
     if dry_run {
-        out.push_str("dry run: nothing was changed\n");
+        out.push_str("dry run: nothing was changed in Linear, in the repository or in the Treadle database (origin/main was fetched)\n");
     }
     (out, report.plan.errors.is_empty() && report.failures.is_empty())
+}
+
+/// The Treadle database, opened (and so created) only when applying: a dry run
+/// leaves no file or folder behind.
+fn open_store(path: &Path, dry_run: bool) -> Result<Option<store::Store>, String> {
+    if dry_run {
+        return Ok(None);
+    }
+    store::Store::open(path).map(Some).map_err(|e| e.to_string())
 }
 
 fn run_deploy(args: &Args) -> Result<bool, String> {
@@ -153,12 +162,12 @@ fn run_deploy(args: &Args) -> Result<bool, String> {
     let prs = github::GitHub::new(cfg.repo.clone(), github::Gh);
     let deploys = DeployReads::new(cfg.repo.clone(), github::Gh, LocalGit::new(cfg.main_checkout.clone()));
     let site = Site::new(SITE.to_string());
-    let store = store::Store::open(&cfg.db_path).map_err(|e| e.to_string())?;
+    let store = open_store(&cfg.db_path, dry_run)?;
     let worktrees = LocalWorktrees { main_checkout: cfg.main_checkout.clone(), worktrees: cfg.worktrees.clone() };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
     let now = i64::try_from(now).map_err(|e| e.to_string())?;
     let reads = Reads { cfg: &cfg, issues: &linear, prs: &prs, deploys: &deploys, site: &site };
-    let writes = Writes { issues: &linear, worktrees: &worktrees, store: &store };
+    let writes = Writes { issues: &linear, worktrees: &worktrees, store: store.as_ref() };
     let (text, ok) = render_pass(&deploy_once(&reads, &writes, dry_run, now), dry_run);
     print!("{text}");
     Ok(ok)
@@ -264,6 +273,16 @@ mod tests {
     }
 
     #[test]
+    fn a_dry_run_leaves_no_database_file_or_folder_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state").join("treadle.db");
+        assert!(open_store(&path, true).unwrap().is_none());
+        assert!(!dir.path().join("state").exists());
+        assert!(open_store(&path, false).unwrap().is_some());
+        assert!(path.exists());
+    }
+
+    #[test]
     fn apply_runs_when_owners_json_says_treadle() {
         let treadle = root_with_owner(Some("treadle"));
         assert_eq!(deploy_dry_run(treadle.path(), true), Ok(false));
@@ -294,7 +313,7 @@ mod tests {
         assert!(lines[1].starts_with("would hand back CLM-2"));
         assert!(lines[2].starts_with("would finish CLM-3"));
         assert_eq!(lines[3], "wait fed: the deploy is still running");
-        assert_eq!(lines[4], "dry run: nothing was changed");
+        assert!(lines[4].starts_with("dry run: nothing was changed in Linear, in the repository or in the Treadle database"));
 
         let (text, ok) = render_pass(&pass(actions, &["abc: the live site could not be reached (timed out)"], &[]), true);
         assert!(!ok);
