@@ -1,4 +1,5 @@
 mod config;
+mod deploy_github;
 mod gitfacts;
 mod github;
 mod linear;
