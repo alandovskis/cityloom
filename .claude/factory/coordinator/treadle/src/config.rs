@@ -223,6 +223,20 @@ pub fn load(root: &Path, treadle_toml: &Path) -> Result<Config, Vec<String>> {
     })
 }
 
+/// Who runs a loop, from `.claude/factory/owners.json` under `root`: `"skill"`
+/// (the session's skill) or `"treadle"`. A file that cannot be read, that is not
+/// JSON, or that gives the loop no such value is an error, never a default.
+pub fn owner(root: &Path, loop_name: &str) -> Result<String, String> {
+    let path = root.join(".claude").join("factory").join("owners.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{} cannot be read: {e}", path.display()))?;
+    let owners: Value = serde_json::from_str(&text).map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?;
+    match owners.get(loop_name) {
+        None => Err(format!("{} has no owner for the {loop_name} loop", path.display())),
+        Some(Value::String(s)) if s == "skill" || s == "treadle" => Ok(s.clone()),
+        Some(other) => Err(format!("{}: the owner of the {loop_name} loop must be \"skill\" or \"treadle\", not {other}", path.display())),
+    }
+}
+
 /// Checks that the token file exists and that only its owner can use it. The
 /// token itself is never read here.
 fn check_token_file(path: &Path, problems: &mut Vec<String>) {
@@ -292,6 +306,27 @@ mod tests {
              [[projects]]\nname = \"cityloom\"\nlinear_project_id = \"p1\"\nteam = \"Cityloom\"\npaused = false\n",
             token.display()
         )
+    }
+
+    #[test]
+    fn an_unreadable_or_unknown_owners_value_is_an_error() {
+        let (dir, _) = setup();
+        let root = dir.path();
+        // Missing file.
+        assert!(owner(root, "deploy").unwrap_err().contains("cannot be read"));
+        let write = |body: &str| fs::write(root.join(".claude/factory/owners.json"), body).unwrap();
+        write("not json");
+        assert!(owner(root, "deploy").unwrap_err().contains("not valid JSON"));
+        write(r#"{"deploy": "robot"}"#);
+        assert!(owner(root, "deploy").unwrap_err().contains("must be \"skill\" or \"treadle\""));
+        write(r#"{"deploy": 3}"#);
+        assert!(owner(root, "deploy").is_err());
+        write(r#"{"merge": "treadle"}"#);
+        assert!(owner(root, "deploy").unwrap_err().contains("no owner for the deploy loop"));
+        write(r#"{"deploy": "skill"}"#);
+        assert_eq!(owner(root, "deploy").unwrap(), "skill");
+        write(r#"{"deploy": "treadle"}"#);
+        assert_eq!(owner(root, "deploy").unwrap(), "treadle");
     }
 
     #[test]

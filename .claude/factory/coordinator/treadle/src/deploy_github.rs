@@ -24,16 +24,12 @@ pub trait GitDiff {
 }
 
 /// The real git, run in the main checkout.
-// The CLI that builds this arrives with Task 8.
-#[allow(dead_code)]
 pub struct LocalGit {
     pub dir: PathBuf,
     /// The wait between tries when git is locked by another process.
     pub pause: Duration,
 }
 
-// The CLI that builds this arrives with Task 8.
-#[allow(dead_code)]
 impl LocalGit {
     /// Git in `dir`, waiting a second between tries on a lock.
     pub fn new(dir: PathBuf) -> LocalGit {
@@ -63,26 +59,18 @@ fn check_sha(sha: &str) -> Result<(), SourceError> {
     }
 }
 
-// The CLI that builds LocalGit arrives with Task 8.
-#[allow(dead_code)]
 fn args(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|p| p.to_string()).collect()
 }
 
-// The CLI that builds LocalGit arrives with Task 8.
-#[allow(dead_code)]
 fn fetch_args() -> Vec<String> {
     args(&["fetch", "-q", "origin", "main"])
 }
 
-// The CLI that builds LocalGit arrives with Task 8.
-#[allow(dead_code)]
 fn parents_args(merge: &str) -> Vec<String> {
     args(&["rev-list", "--parents", "-n", "1", "--end-of-options", merge])
 }
 
-// The CLI that builds LocalGit arrives with Task 8.
-#[allow(dead_code)]
 fn diff_args(merge: &str) -> Vec<String> {
     args(&["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "--end-of-options", &format!("{merge}^1"), merge])
 }
@@ -122,8 +110,6 @@ pub struct DeployReads<R: GhRunner, G: GitDiff> {
 const BUILD: &str = "Build for deploy";
 
 impl<R: GhRunner, G: GitDiff> DeployReads<R, G> {
-    // The CLI that builds this arrives with Task 8.
-    #[allow(dead_code)]
     pub fn new(repo: String, runner: R, git: G) -> DeployReads<R, G> {
         DeployReads { repo, runner, git }
     }

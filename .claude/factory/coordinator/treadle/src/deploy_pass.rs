@@ -46,15 +46,11 @@ pub trait Worktrees {
 }
 
 /// The real worktrees, removed from the main checkout.
-// The CLI that calls this arrives with Task 8; everything else here is reached from it.
-#[allow(dead_code)]
 pub struct LocalWorktrees {
     pub main_checkout: PathBuf,
     pub worktrees: PathBuf,
 }
 
-// The CLI that calls this arrives with Task 8.
-#[allow(dead_code)]
 impl Worktrees for LocalWorktrees {
     fn remove(&self, identifier: &str, branch: &str) -> Result<(), SourceError> {
         crate::cleanup::remove_worktree(&self.main_checkout, &self.worktrees, identifier, branch)
@@ -420,8 +416,6 @@ pub fn apply(actions: &[Action], cfg: &Config, w: &Writes, now: i64) -> Result<(
 
 /// Plans a pass and, unless `dry_run`, applies it. A dry run writes to
 /// neither Linear, git nor the store.
-// The CLI that calls this arrives with Task 8; everything else here is reached from it.
-#[allow(dead_code)]
 pub fn deploy_once(r: &Reads, w: &Writes, dry_run: bool, now: i64) -> PassReport {
     let plan = plan_pass(r, now);
     let failures = if dry_run { Vec::new() } else { apply(&plan.actions, r.cfg, w, now).err().unwrap_or_default() };

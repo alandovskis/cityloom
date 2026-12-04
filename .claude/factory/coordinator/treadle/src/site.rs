@@ -13,16 +13,12 @@ pub trait SiteProbe {
     fn me(&self) -> Result<(u16, String), SourceError>;
 }
 
-// The CLI that builds this arrives with Task 8.
-#[allow(dead_code)]
 #[derive(Debug)]
 pub struct Site {
     base: String,
     agent: ureq::Agent,
 }
 
-// The CLI that builds this arrives with Task 8.
-#[allow(dead_code)]
 impl Site {
     /// `base` is the site's URL without a trailing slash.
     pub fn new(base: String) -> Site {
