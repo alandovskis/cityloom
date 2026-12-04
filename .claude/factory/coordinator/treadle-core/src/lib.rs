@@ -6,4 +6,5 @@ pub mod facts;
 pub mod place;
 pub mod provider;
 pub mod record;
+pub mod triage;
 pub mod trust;
