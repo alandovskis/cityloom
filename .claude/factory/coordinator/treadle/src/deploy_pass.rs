@@ -1,8 +1,6 @@
 //! One pass of the deploy loop (`factory-deploy`, sections 1 to 3): plan what
 //! the merged issues need, then apply it. Planning reads only; applying
 //! writes to Linear, to git and to Treadle's own store.
-// The CLI that calls this arrives with Task 8.
-#![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -16,7 +14,7 @@ use crate::config::Config;
 use crate::deploy_github::{DeployReads, GitDiff, MergedPr};
 use crate::github::GhRunner;
 use crate::projects::Projects;
-use crate::site::{self, SiteProbe};
+use crate::site::{self, SiteFailure, SiteProbe};
 use crate::source::{BranchPrs, IssueSource, PrSource, SourceError, to_facts};
 use crate::store::{DeployAction, Store};
 use crate::write::IssueWriter;
@@ -48,11 +46,15 @@ pub trait Worktrees {
 }
 
 /// The real worktrees, removed from the main checkout.
+// The CLI that calls this arrives with Task 8; everything else here is reached from it.
+#[allow(dead_code)]
 pub struct LocalWorktrees {
     pub main_checkout: PathBuf,
     pub worktrees: PathBuf,
 }
 
+// The CLI that calls this arrives with Task 8.
+#[allow(dead_code)]
 impl Worktrees for LocalWorktrees {
     fn remove(&self, identifier: &str, branch: &str) -> Result<(), SourceError> {
         crate::cleanup::remove_worktree(&self.main_checkout, &self.worktrees, identifier, branch)
@@ -61,7 +63,7 @@ impl Worktrees for LocalWorktrees {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    PostDeployed { identifier: String, branch: String, merge_sha: String, body: String },
+    PostDeployed { identifier: String, branch: String, merge_sha: String, body: String, nothing_to_deploy: bool },
     HandBack { identifier: String, merge_sha: String, body: String },
     Finish { identifier: String, branch: String, merge_sha: String },
     Wait { merge_sha: String, why: String },
@@ -125,6 +127,7 @@ fn pr_number(url: &str) -> Option<u64> {
 fn see(raw: &RawIssue, cfg: &Config, trust: &Trust, prs: &dyn PrSource) -> Result<Seeing, SourceError> {
     let BranchPrs { pr, merged } = prs.prs_for_branch(&raw.branch)?;
     let branch_pr = pr.as_ref().map(|p| p.number);
+    let open_pr = pr.as_ref().is_some_and(|p| p.open);
     let facts = to_facts(raw, pr, merged, None);
     let counted: Vec<&Record> = facts.records.iter().filter(|r| trust.counts(r)).collect();
     let merged_record = counted
@@ -156,7 +159,8 @@ fn see(raw: &RawIssue, cfg: &Config, trust: &Trust, prs: &dyn PrSource) -> Resul
         handed_back_deploy,
     };
     Ok(match (deployed, is_merged) {
-        (true, true) if !waiting && !cfg.place.closed.contains(&raw.state) => Seeing::Finish(seen),
+        // A new open PR on the branch is rework: its issue is not closed out.
+        (true, true) if !waiting && !open_pr && !cfg.place.closed.contains(&raw.state) => Seeing::Finish(seen),
         (false, true) => Seeing::Watch(seen),
         _ => Seeing::Skip,
     })
@@ -299,7 +303,12 @@ pub fn plan_pass(r: &Reads, now: i64) -> Plan {
                 };
                 match site::check(r.site) {
                     Ok(()) => Ok(deployed),
-                    Err(answer) => {
+                    // Nothing is known of a site that did not answer: try again next pass.
+                    Err(SiteFailure::Unreachable(why)) => {
+                        plan.errors.push(format!("{}: the live site could not be reached ({why})", group.merge_sha));
+                        continue;
+                    }
+                    Err(SiteFailure::Answered(answer)) => {
                         let quoted: Vec<String> = answer.lines().map(|l| format!("> {l}")).collect();
                         Err(format!("FAILED: the live site did not answer as it should after the deploy ({url}):\n{}", quoted.join("\n")))
                     }
@@ -309,7 +318,13 @@ pub fn plan_pass(r: &Reads, now: i64) -> Plan {
         for issue in issues {
             let (identifier, merge_sha) = (issue.key.identifier.clone(), group.merge_sha.clone());
             plan.actions.push(match &verdict {
-                Ok(deployed) => Action::PostDeployed { identifier, branch: issue.branch.clone(), merge_sha, body: deployed_body(deployed) },
+                Ok(deployed) => Action::PostDeployed {
+                    identifier,
+                    branch: issue.branch.clone(),
+                    merge_sha,
+                    body: deployed_body(deployed),
+                    nothing_to_deploy: matches!(deployed, Deployed::NothingToDeploy { .. }),
+                },
                 Err(reasons) => Action::HandBack { identifier, merge_sha, body: format!("{HANDED_BACK}\n{reasons}") },
             });
         }
@@ -374,8 +389,8 @@ pub fn apply(actions: &[Action], cfg: &Config, w: &Writes, now: i64) -> Result<(
         };
         let (identifier, merge_sha, kind, steps) = match action {
             Action::Wait { .. } => continue,
-            Action::PostDeployed { identifier, branch, merge_sha, body } => {
-                let kind = if body.lines().next().is_some_and(|l| l.ends_with("(nothing to deploy)")) { "nothing_to_deploy" } else { "deployed" };
+            Action::PostDeployed { identifier, branch, merge_sha, body, nothing_to_deploy } => {
+                let kind = if *nothing_to_deploy { "nothing_to_deploy" } else { "deployed" };
                 let mut steps: Vec<Step> = vec![("posted the record".to_string(), Box::new(|| w.issues.post_comment(identifier, body)))];
                 steps.extend(close(identifier, branch));
                 (identifier, merge_sha, kind, steps)
@@ -405,6 +420,8 @@ pub fn apply(actions: &[Action], cfg: &Config, w: &Writes, now: i64) -> Result<(
 
 /// Plans a pass and, unless `dry_run`, applies it. A dry run writes to
 /// neither Linear, git nor the store.
+// The CLI that calls this arrives with Task 8; everything else here is reached from it.
+#[allow(dead_code)]
 pub fn deploy_once(r: &Reads, w: &Writes, dry_run: bool, now: i64) -> PassReport {
     let plan = plan_pass(r, now);
     let failures = if dry_run { Vec::new() } else { apply(&plan.actions, r.cfg, w, now).err().unwrap_or_default() };
@@ -418,7 +435,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use treadle_core::deploy::{JobFacts, RunFacts, RunStatus};
-    use treadle_core::facts::RawIssue;
+    use treadle_core::facts::{PrFacts, RawIssue};
     use treadle_core::record::Comment;
 
     const MERGED_AT: i64 = 1_000_000;
@@ -695,6 +712,30 @@ mod tests {
         assert_eq!(report.plan.actions, [Action::Wait { merge_sha: SHA.into(), why: format!("running, {RUN}") }]);
         assert!(w.calls().is_empty());
         assert!(w.store.deploy_actions().is_empty());
+    }
+
+    #[test]
+    fn an_unreachable_site_is_a_read_error_and_plans_no_action() {
+        let mut w = batch_world(deployed_run());
+        w.site = FakeSite(Err(SourceError::Transport("timed out".into())));
+        let plan = w.plan();
+        assert!(plan.actions.is_empty(), "{plan:?}");
+        assert_eq!(plan.errors.len(), 1);
+        assert!(plan.errors[0].contains(SHA) && plan.errors[0].contains("timed out"), "{plan:?}");
+    }
+
+    #[test]
+    fn an_issue_with_a_deployed_record_and_a_new_open_pr_is_not_finished() {
+        struct OpenPr;
+        impl PrSource for OpenPr {
+            fn prs_for_branch(&self, _: &str) -> Result<BranchPrs, SourceError> {
+                Ok(BranchPrs { pr: Some(PrFacts { number: 99, open: true, head: "h".into() }), merged: true })
+            }
+        }
+        let raw = with_comment(merged_issue(11, SHA), &format!("**Factory \u{b7} deployed** {RUN}"));
+        let w = World::new(vec![raw], FakeDeploys::batch(facts(deployed_run())));
+        let reads = Reads { prs: &OpenPr, ..w.reads() };
+        assert_eq!(plan_pass(&reads, NOW), Plan::default());
     }
 
     #[test]

@@ -60,18 +60,29 @@ impl SiteProbe for Site {
     }
 }
 
-/// `Ok` when the site answers as it should; else a line with the answers as they were.
-pub fn check(p: &dyn SiteProbe) -> Result<(), String> {
-    let home = p.home().map_err(|e| e.to_string())?;
+/// Why the site check did not pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SiteFailure {
+    /// The site answered, and not as it should: the line gives the answers as they were.
+    Answered(String),
+    /// No answer was got (connection, timeout): nothing is known of the site.
+    Unreachable(String),
+}
+
+/// `Ok` when the site answers as it should.
+pub fn check(p: &dyn SiteProbe) -> Result<(), SiteFailure> {
+    let unreachable = |e: SourceError| SiteFailure::Unreachable(e.to_string());
+    let answered = |line: String| SiteFailure::Answered(line);
+    let home = p.home().map_err(unreachable)?;
     if home != 200 {
-        return Err(format!("site /: {home}"));
+        return Err(answered(format!("site /: {home}")));
     }
-    let (status, body) = p.me().map_err(|e| e.to_string())?;
+    let (status, body) = p.me().map_err(unreachable)?;
     match status {
         401 => Ok(()),
         503 if body.contains("account-unavailable") => Ok(()),
-        503 => Err("/api/me: 503 without account-unavailable".to_string()),
-        other => Err(format!("/api/me: {other}")),
+        503 => Err(answered("/api/me: 503 without account-unavailable".to_string())),
+        other => Err(answered(format!("/api/me: {other}"))),
     }
 }
 
@@ -113,19 +124,19 @@ mod tests {
     #[test]
     fn me_503_without_the_body_text_fails_with_the_answer() {
         let s = site(|path| if path == "/" { (200, "ok".into()) } else { (503, "bad gateway".into()) });
-        assert_eq!(check(&s), Err("/api/me: 503 without account-unavailable".to_string()));
+        assert_eq!(check(&s), Err(SiteFailure::Answered("/api/me: 503 without account-unavailable".to_string())));
     }
 
     #[test]
     fn home_500_fails_with_the_status() {
         let s = site(|_| (500, "boom".into()));
-        assert_eq!(check(&s), Err("site /: 500".to_string()));
+        assert_eq!(check(&s), Err(SiteFailure::Answered("site /: 500".to_string())));
     }
 
     #[test]
     fn me_other_status_fails_with_the_status() {
         let s = site(|path| if path == "/" { (200, "ok".into()) } else { (200, "{}".into()) });
-        assert_eq!(check(&s), Err("/api/me: 200".to_string()));
+        assert_eq!(check(&s), Err(SiteFailure::Answered("/api/me: 200".to_string())));
     }
 
     #[test]
@@ -135,13 +146,13 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_failure_is_an_error() {
+    fn a_connection_failure_is_unreachable_not_an_answer() {
         let url = {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}", listener.local_addr().unwrap())
         };
-        let message = check(&Site::new(url)).unwrap_err();
-        assert!(message.starts_with("request failed"), "{message}");
+        let failure = check(&Site::new(url)).unwrap_err();
+        assert!(matches!(&failure, SiteFailure::Unreachable(m) if m.starts_with("request failed")), "{failure:?}");
     }
 
     #[test]

@@ -129,9 +129,11 @@ pub fn load(root: &Path, treadle_toml: &Path) -> Result<Config, Vec<String>> {
             closed.push(extra.to_string());
         }
     }
-    let wait_labels: Vec<String> =
-        ["needsReview", "needsSetup", "deployFailed", "blocked"].iter().map(|k| text(f, &format!("linear.labels.{k}"), &mut problems)).collect();
-    let deploy_failed_label = wait_labels.get(2).cloned().unwrap_or_default();
+    let deploy_failed_label = text(f, "linear.labels.deployFailed", &mut problems);
+    let mut wait_labels = Vec::new();
+    for key in ["needsReview", "needsSetup", "deployFailed", "blocked"] {
+        wait_labels.push(if key == "deployFailed" { deploy_failed_label.clone() } else { text(f, &format!("linear.labels.{key}"), &mut problems) });
+    }
     let feasible_label = text(f, "linear.labels.feasible", &mut problems);
     let repo = text(f, "github.repo", &mut problems);
     let worktrees = text(f, "worktrees", &mut problems);
@@ -339,6 +341,16 @@ mod tests {
         let toml = toml_for(dir.path(), &good_toml(&token));
         let problems = load(dir.path(), &toml).unwrap_err();
         assert!(problems.iter().any(|p| p.contains("linear.labels.feasible")), "{problems:?}");
+    }
+
+    #[test]
+    fn a_missing_deploy_failed_label_is_one_problem_not_an_empty_name() {
+        let (dir, token) = setup();
+        let factory = dir.path().join(".claude/factory/config.json");
+        fs::write(&factory, FIXTURE.replace("\"deployFailed\": \"deploy-failed\",", "")).unwrap();
+        let toml = toml_for(dir.path(), &good_toml(&token));
+        let problems = load(dir.path(), &toml).unwrap_err();
+        assert_eq!(problems.iter().filter(|p| p.contains("linear.labels.deployFailed")).count(), 1, "{problems:?}");
     }
 
     #[test]
