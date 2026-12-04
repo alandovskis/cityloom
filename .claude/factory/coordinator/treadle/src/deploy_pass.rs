@@ -770,6 +770,26 @@ mod tests {
     }
 
     #[test]
+    fn every_deployed_body_reads_back_as_a_trusted_deployed_record_so_no_second_one_is_posted() {
+        let bodies = [
+            deployed_body(&Deployed::Deployed { url: RUN.into(), note: None }),
+            deployed_body(&Deployed::Deployed { url: RUN.into(), note: Some("deployed with the run https://runs/3 (own run https://runs/1: x)".into()) }),
+            deployed_body(&Deployed::NothingToDeploy { url: "https://commit/abc".into() }),
+        ];
+        let trust = Trust::new(["u1".to_string()]);
+        for body in bodies {
+            let comment = Comment { id: "c".into(), author: "u1".into(), created_at: 1, body: body.clone() };
+            let record = treadle_core::record::parse_record(&comment).unwrap_or_else(|| panic!("not a record: {body}"));
+            assert!(matches!(record.kind, RecordKind::Deployed { .. }), "{body}: {record:?}");
+            assert!(trust.counts(&record), "{body}");
+            // Through `see`, the issue is finished, never watched (and so never posted again).
+            let w = World::new(vec![with_comment(merged_issue(11, SHA), &body)], FakeDeploys::batch(facts(deployed_run())));
+            let plan = w.plan();
+            assert!(matches!(plan.actions.as_slice(), [Action::Finish { .. }]), "{body}: {plan:?}");
+        }
+    }
+
+    #[test]
     fn a_site_failure_is_a_failed_deploy_with_the_answer_quoted() {
         let mut w = batch_world(deployed_run());
         w.site = FakeSite(Ok((500, 401, String::new())));
