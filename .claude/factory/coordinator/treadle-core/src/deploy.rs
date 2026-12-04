@@ -1,5 +1,7 @@
 //! Whether a merge's deploy went out: the deploy runbook's steps 2 and 3.
 
+use crate::facts::IssueKey;
+
 /// How far a workflow run has got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
@@ -193,6 +195,56 @@ fn judge_later(later: &RunFacts, own: &RunFacts, why: &str, m: &MergeFacts, now:
         return DeployVerdict::Failed(format!("{reason} (own run {}: {why})", own.url));
     }
     DeployVerdict::Ready(Deployed::Deployed { url: later.url.clone(), note: Some(format!("deployed with the run {} (own run {}: {why})", later.url, own.url)) })
+}
+
+/// One issue merged and waiting for its deploy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub key: IssueKey,
+    pub labels: Vec<String>,
+    pub merge_sha: String,
+    /// The issue's own PR.
+    pub pr: u64,
+    /// The integration PR the issue was merged through, if any.
+    pub batch_pr: Option<u64>,
+    /// The issue has a `Factory · handed back` (deploy) record.
+    pub handed_back_deploy: bool,
+}
+
+/// The issues of one merge commit: one merge, one deploy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub merge_sha: String,
+    /// The integration PR, else the issue's own.
+    pub pr: u64,
+    pub issues: Vec<IssueKey>,
+    /// A person made `main` green again after the deploy failed.
+    pub after_cleared_failure: bool,
+}
+
+/// The groups to watch: candidates grouped by merge commit, in the order each
+/// sha first appears. A group with a `deploy_failed` issue waits, and so does
+/// one whose every issue carries a waiting label.
+pub fn groups(c: &[Candidate], deploy_failed: &str, wait_labels: &[String]) -> Vec<Group> {
+    let mut by_sha: Vec<(&str, Vec<&Candidate>)> = Vec::new();
+    for cand in c {
+        match by_sha.iter_mut().find(|(sha, _)| *sha == cand.merge_sha) {
+            Some((_, members)) => members.push(cand),
+            None => by_sha.push((&cand.merge_sha, vec![cand])),
+        }
+    }
+    let has = |cand: &Candidate, label: &str| cand.labels.iter().any(|l| l == label);
+    by_sha
+        .into_iter()
+        .filter(|(_, m)| !m.iter().any(|i| has(i, deploy_failed)))
+        .filter(|(_, m)| !m.iter().all(|i| wait_labels.iter().any(|w| has(i, w))))
+        .map(|(sha, m)| Group {
+            merge_sha: sha.to_string(),
+            pr: m[0].batch_pr.unwrap_or(m[0].pr),
+            issues: m.iter().map(|i| i.key.clone()).collect(),
+            after_cleared_failure: m.iter().any(|i| i.handed_back_deploy),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -407,5 +459,71 @@ mod tests {
         }
         m.after_cleared_failure = false;
         assert!(matches!(judge(&m, at(600)), DeployVerdict::Failed(_)));
+    }
+
+    fn key(n: u32) -> IssueKey {
+        IssueKey { repo: "cityloom".into(), identifier: format!("CLM-{n}") }
+    }
+
+    fn candidate(n: u32, sha: &str, pr: u64) -> Candidate {
+        Candidate { key: key(n), labels: vec![], merge_sha: sha.into(), pr, batch_pr: None, handed_back_deploy: false }
+    }
+
+    const WAITING: &str = "needs-human";
+
+    fn waits() -> Vec<String> {
+        vec![WAITING.to_string()]
+    }
+
+    #[test]
+    fn two_issues_of_one_batch_are_one_group_with_the_integration_pr() {
+        let mut a = candidate(1, "m1", 11);
+        let mut b = candidate(2, "m1", 12);
+        a.batch_pr = Some(99);
+        b.batch_pr = Some(99);
+        let other = candidate(3, "m2", 13);
+        let g = groups(&[a, other, b], "deploy-failed", &waits());
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0], Group { merge_sha: "m1".into(), pr: 99, issues: vec![key(1), key(2)], after_cleared_failure: false });
+        assert_eq!(g[1], Group { merge_sha: "m2".into(), pr: 13, issues: vec![key(3)], after_cleared_failure: false });
+    }
+
+    #[test]
+    fn a_group_with_a_deploy_failed_label_waits() {
+        let mut a = candidate(1, "m1", 11);
+        a.labels = vec!["deploy-failed".into()];
+        let b = candidate(2, "m1", 11);
+        assert!(groups(&[a, b], "deploy-failed", &waits()).is_empty());
+    }
+
+    #[test]
+    fn a_group_whose_every_issue_carries_a_waiting_label_waits() {
+        let mut a = candidate(1, "m1", 11);
+        let mut b = candidate(2, "m1", 11);
+        a.labels = vec![WAITING.into()];
+        b.labels = vec![WAITING.into()];
+        assert!(groups(&[a, b], "deploy-failed", &waits()).is_empty());
+    }
+
+    #[test]
+    fn a_group_with_one_waiting_label_and_one_free_issue_is_watched_with_both() {
+        let mut a = candidate(1, "m1", 11);
+        a.labels = vec![WAITING.into()];
+        let b = candidate(2, "m1", 11);
+        let g = groups(&[a, b], "deploy-failed", &waits());
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].issues, vec![key(1), key(2)]);
+    }
+
+    #[test]
+    fn a_handed_back_group_with_no_deploy_failed_label_left_is_after_a_cleared_failure() {
+        let mut a = candidate(1, "m1", 11);
+        a.handed_back_deploy = true;
+        let b = candidate(2, "m1", 11);
+        let g = groups(&[a, b], "deploy-failed", &waits());
+        assert_eq!(g.len(), 1);
+        assert!(g[0].after_cleared_failure);
+        let fresh = groups(&[candidate(3, "m2", 13)], "deploy-failed", &waits());
+        assert!(!fresh[0].after_cleared_failure);
     }
 }
