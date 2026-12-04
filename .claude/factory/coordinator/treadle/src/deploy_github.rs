@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use serde_json::Value;
-use treadle_core::deploy::{JobFacts, MergeFacts, RunFacts, RunStatus};
+use treadle_core::deploy::{BUILD, JobFacts, MergeFacts, RunFacts, RunStatus, is_healthy};
 
 use crate::github::GhRunner;
 use crate::source::{SourceError, with_retries};
@@ -106,8 +106,6 @@ pub struct DeployReads<R: GhRunner, G: GitDiff> {
     runner: R,
     git: G,
 }
-
-const BUILD: &str = "Build for deploy";
 
 impl<R: GhRunner, G: GitDiff> DeployReads<R, G> {
     pub fn new(repo: String, runner: R, git: G) -> DeployReads<R, G> {
@@ -307,17 +305,6 @@ impl RawRun {
             url: text("url")?.to_string(),
         })
     }
-}
-
-const DEPLOY: &str = "Deploy to Railway";
-
-/// Every job succeeded, or only the two deploy jobs were skipped.
-fn is_healthy(run: &RunFacts) -> bool {
-    let is = |j: &JobFacts, c: &str| j.conclusion.as_deref() == Some(c);
-    let deploys = |j: &JobFacts| j.name == BUILD || j.name == DEPLOY;
-    let succeeded = run.jobs.iter().all(|j| is(j, "success")) && [BUILD, DEPLOY].iter().all(|n| run.jobs.iter().any(|j| j.name == *n));
-    let nothing = run.jobs.iter().any(deploys) && run.jobs.iter().all(|j| is(j, if deploys(j) { "skipped" } else { "success" }));
-    succeeded || nothing
 }
 
 /// Documentation alone: `website/**`, `docs/**`, `*.md`, `LICENSE*`.

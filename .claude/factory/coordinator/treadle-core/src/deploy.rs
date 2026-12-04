@@ -67,8 +67,8 @@ pub enum DeployVerdict {
 /// How long after the merge a run may take to appear and finish: 120 minutes.
 pub const WINDOW_SECONDS: i64 = 7200;
 
-const BUILD: &str = "Build for deploy";
-const DEPLOY: &str = "Deploy to Railway";
+pub const BUILD: &str = "Build for deploy";
+pub const DEPLOY: &str = "Deploy to Railway";
 const DOCS_DEPLOY: &str = "Deploy the documentation";
 
 /// The result of one merge's deploy: the runbook's steps 2 and 3, in order.
@@ -126,6 +126,12 @@ fn watch(run: Option<&RunFacts>, since: i64, now: i64) -> Result<&RunFacts, Depl
         Some(r) if r.status != RunStatus::Completed => Err(DeployVerdict::Pending(format!("running, {}", r.url))),
         Some(r) => Ok(r),
     }
+}
+
+/// A completed Postsubmit run that deployed, or had nothing to deploy: no later
+/// run is needed to carry its merge.
+pub fn is_healthy(run: &RunFacts) -> bool {
+    is_success(run) || is_nothing_to_deploy(run)
 }
 
 fn conclusion_of(job: &JobFacts) -> Option<&str> {
