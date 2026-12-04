@@ -158,7 +158,8 @@ fn see(raw: &RawIssue, cfg: &Config, trust: &Trust, prs: &dyn PrSource) -> Resul
     Ok(match (deployed, is_merged) {
         // A new open PR on the branch is rework: its issue is not closed out.
         (true, true) if !waiting && !open_pr && !cfg.place.closed.contains(&raw.state) => Seeing::Finish(seen),
-        (false, true) => Seeing::Watch(seen),
+        // The same new open PR: rework, whose old merge is not this loop's to judge.
+        (false, true) if !open_pr => Seeing::Watch(seen),
         _ => Seeing::Skip,
     })
 }
@@ -740,6 +741,21 @@ mod tests {
         assert!(plan.actions.is_empty(), "{plan:?}");
         assert_eq!(plan.errors.len(), 1);
         assert!(plan.errors[0].contains(SHA) && plan.errors[0].contains("timed out"), "{plan:?}");
+    }
+
+    #[test]
+    fn an_old_merged_record_with_a_new_open_pr_on_the_branch_is_not_watched() {
+        struct OpenPr;
+        impl PrSource for OpenPr {
+            fn prs_for_branch(&self, _: &str) -> Result<BranchPrs, SourceError> {
+                Ok(BranchPrs { pr: Some(PrFacts { number: 99, open: true, head: "h".into() }), merged: true })
+            }
+        }
+        // No `deployed` record: the earlier merge was never closed out, and the branch has rework.
+        let w = World::new(vec![merged_issue(11, SHA)], FakeDeploys::batch(facts(deployed_run())));
+        let reads = Reads { prs: &OpenPr, ..w.reads() };
+        assert_eq!(plan_pass(&reads, NOW), Plan::default());
+        assert!(w.deploys.calls.borrow().is_empty(), "nothing is read for it");
     }
 
     #[test]
