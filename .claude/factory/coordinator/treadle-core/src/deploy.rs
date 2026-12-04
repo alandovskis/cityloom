@@ -71,6 +71,28 @@ pub const BUILD: &str = "Build for deploy";
 pub const DEPLOY: &str = "Deploy to Railway";
 const DOCS_DEPLOY: &str = "Deploy the documentation";
 
+/// When the deploy being judged began, in epoch seconds: the creation time of
+/// the run that carries this merge (the later run, in the cancelled and
+/// cleared-failure cases, else the merge's own), the latest if the docs run
+/// counts too; the merge time when there is no run.
+pub fn judged_at(m: &MergeFacts) -> i64 {
+    let own = if m.docs_only { None } else { m.postsubmit.as_ref() };
+    let postsubmit = own.map(|run| followed(run, m).unwrap_or(run).created_at);
+    let docs = if m.changes_website { m.docs.as_ref().map(|run| run.created_at) } else { None };
+    postsubmit.into_iter().chain(docs).max().unwrap_or(m.merged_at)
+}
+
+/// The later run that carries the merge in place of its own `run`: only when
+/// the own run did not succeed and its deploy was cancelled or a cleared
+/// failure follows.
+fn followed<'a>(run: &RunFacts, m: &'a MergeFacts) -> Option<&'a RunFacts> {
+    if is_healthy(run) {
+        return None;
+    }
+    let cancelled = job_conclusion(run, DEPLOY) == Some("cancelled");
+    if cancelled || m.after_cleared_failure { m.later_deploying.as_ref() } else { None }
+}
+
 /// The result of one merge's deploy: the runbook's steps 2 and 3, in order.
 /// `now` is in epoch seconds.
 pub fn judge(m: &MergeFacts, now: i64) -> DeployVerdict {
@@ -181,15 +203,13 @@ fn judge_postsubmit(run: &RunFacts, m: &MergeFacts, now: i64) -> DeployVerdict {
         return nothing(&run.url);
     }
     let cancelled = job_conclusion(run, DEPLOY) == Some("cancelled");
-    if cancelled || m.after_cleared_failure {
-        if let Some(later) = m.later_deploying.as_ref() {
-            let why = if cancelled { format!("{DEPLOY} cancelled") } else { bad_job(run, &[BUILD, DEPLOY]).unwrap_or_else(|| "did not succeed".into()) };
-            // A cancelled deploy's later run is timed from the merge; after a
-            // cleared failure the merge's 120 minutes are long gone, so the
-            // person's fix is timed from its own start.
-            let since = if cancelled { m.merged_at } else { later.created_at };
-            return judge_later(later, run, &why, since, now);
-        }
+    if let Some(later) = followed(run, m) {
+        let why = if cancelled { format!("{DEPLOY} cancelled") } else { bad_job(run, &[BUILD, DEPLOY]).unwrap_or_else(|| "did not succeed".into()) };
+        // A cancelled deploy's later run is timed from the merge; after a
+        // cleared failure the merge's 120 minutes are long gone, so the
+        // person's fix is timed from its own start.
+        let since = if cancelled { m.merged_at } else { later.created_at };
+        return judge_later(later, run, &why, since, now);
     }
     DeployVerdict::Failed(bad_job(run, &[BUILD, DEPLOY]).unwrap_or_else(|| format!("run: unsuccessful, {}", run.url)))
 }

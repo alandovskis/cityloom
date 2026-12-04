@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
-use treadle_core::deploy::{Candidate, DeployVerdict, Deployed, Group, MergeFacts, WINDOW_SECONDS, judge, partition};
+use treadle_core::deploy::{Candidate, DeployVerdict, Deployed, Group, MergeFacts, WINDOW_SECONDS, judge, judged_at, partition};
 use treadle_core::facts::{IssueKey, RawIssue};
 use treadle_core::record::{Record, RecordKind};
 use treadle_core::trust::Trust;
@@ -306,7 +306,7 @@ pub fn plan_pass(r: &Reads, now: i64) -> Plan {
                     Err(SiteFailure::Answered(answer)) => Some(answer),
                     // Nothing is known of a site that did not answer: try again next
                     // pass, until it has not answered for as long as a deploy may take.
-                    Err(SiteFailure::Unreachable(why)) if now >= facts.merged_at + WINDOW_SECONDS => Some(format!("no answer: {why}")),
+                    Err(SiteFailure::Unreachable(why)) if now >= judged_at(&facts) + WINDOW_SECONDS => Some(format!("no answer: {why}")),
                     Err(SiteFailure::Unreachable(why)) => {
                         plan.errors.push(format!("{}: the live site could not be reached ({why})", group.merge_sha));
                         continue;
@@ -758,20 +758,51 @@ mod tests {
         assert!(w.deploys.calls.borrow().is_empty(), "nothing is read for it");
     }
 
-    #[test]
-    fn a_site_that_stays_unreachable_for_120_minutes_is_a_failed_deploy_handed_back() {
-        let mut w = batch_world(deployed_run());
-        w.site = FakeSite(Err(SourceError::Transport("connection refused".into())));
-        // One second short of the window it is still a read error.
-        let plan = plan_pass(&w.reads(), MERGED_AT + 7200 - 1);
-        assert!(plan.actions.is_empty() && plan.errors.len() == 1, "{plan:?}");
-        // At the window it is a failed deploy with the error quoted.
-        let plan = plan_pass(&w.reads(), MERGED_AT + 7200);
+    fn unreachable() -> FakeSite {
+        FakeSite(Err(SourceError::Transport("connection refused".into())))
+    }
+
+    fn assert_handed_back(plan: &Plan) {
         assert!(plan.errors.is_empty(), "{plan:?}");
-        let [Action::HandBack { identifier, body, .. }, Action::HandBack { .. }] = plan.actions.as_slice() else { panic!("{plan:?}") };
+        let [Action::HandBack { identifier, body, .. }, ..] = plan.actions.as_slice() else { panic!("{plan:?}") };
         assert_eq!(identifier, "CLM-11");
         assert!(body.starts_with("**Factory \u{b7} handed back** (deploy)\nFAILED: "), "{body}");
-        assert!(body.contains("> ") && body.contains("connection refused") && body.contains(RUN), "{body}");
+        assert!(body.contains("> ") && body.contains("connection refused"), "{body}");
+    }
+
+    #[test]
+    fn a_site_that_stays_unreachable_for_120_minutes_after_the_deploy_run_is_a_failed_deploy_handed_back() {
+        let mut w = batch_world(deployed_run());
+        w.site = unreachable();
+        let began = deployed_run().created_at;
+        // Measured from the run, not the merge: one second short it is still a read error.
+        let plan = plan_pass(&w.reads(), began + 7200 - 1);
+        assert!(plan.actions.is_empty() && plan.errors.len() == 1, "{plan:?}");
+        let plan = plan_pass(&w.reads(), began + 7200);
+        assert_handed_back(&plan);
+        assert!(matches!(&plan.actions[0], Action::HandBack { body, .. } if body.contains(RUN)));
+    }
+
+    #[test]
+    fn after_a_cleared_failure_the_site_gets_120_minutes_from_the_fixs_run() {
+        let at = |id: u64, deploy: &str, created_at: i64| RunFacts {
+            id,
+            url: format!("https://runs/{id}"),
+            created_at,
+            ..run(RunStatus::Completed, vec![job("Build for deploy", "success"), job("Deploy to Railway", deploy)])
+        };
+        let fix_began = MERGED_AT + 5 * 7200;
+        let mut f = facts(at(1, "failure", MERGED_AT + 60));
+        f.later_deploying = Some(at(3, "success", fix_began));
+        let raw = with_comment(merged_issue(11, SHA), "**Factory \u{b7} handed back** (deploy)\nFAILED: x");
+        let mut w = World::new(vec![raw], FakeDeploys::batch(f));
+        w.site = unreachable();
+        // Long after the merge, but only just after the fix deployed: wait.
+        let plan = plan_pass(&w.reads(), fix_began + 600);
+        assert!(plan.actions.is_empty() && plan.errors.len() == 1, "{plan:?}");
+        let plan = plan_pass(&w.reads(), fix_began + 7200 - 1);
+        assert!(plan.actions.is_empty() && plan.errors.len() == 1, "{plan:?}");
+        assert_handed_back(&plan_pass(&w.reads(), fix_began + 7200));
     }
 
     #[test]
