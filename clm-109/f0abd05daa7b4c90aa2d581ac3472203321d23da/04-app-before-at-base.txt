@@ -1,0 +1,14 @@
+$ E2E_PORT=20109 npx playwright test tests/zz-capture-clm102.spec.ts
+
+Running 3 tests using 3 workers
+
+en: groups 0: 
+en: 14 inputs: standards-rename, standards-access-lane, standards-crossing-clearance, standards-door-buffer, standards-patio-walk, standards-stop-min, standards-speeds, standards-target-motorway, standards-target-arterial, standards-target-collector, standards-target-local, standards-target-pedestrian, standards-width-min, standards-width-max
+fr-CA: groups 0: 
+fr-CA: 14 inputs: standards-rename, standards-access-lane, standards-crossing-clearance, standards-door-buffer, standards-patio-walk, standards-stop-min, standards-speeds, standards-target-motorway, standards-target-arterial, standards-target-collector, standards-target-local, standards-target-pedestrian, standards-width-min, standards-width-max
+  ✓  1 [ui] › tests/zz-capture-clm102.spec.ts:16:3 › the profile's edit form (en) (2.4s)
+  ✓  2 [ui] › tests/zz-capture-clm102.spec.ts:16:3 › the profile's edit form (fr-CA) (2.4s)
+no #standards-table-min field: a profile cannot set the shortest raised table
+  ✓  3 [ui] › tests/zz-capture-clm102.spec.ts:32:1 › a calming figure set in its group changes the raised-element check (en) (2.7s)
+
+  3 passed (4.1s)
