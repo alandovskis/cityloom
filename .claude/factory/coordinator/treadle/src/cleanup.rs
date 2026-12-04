@@ -50,7 +50,7 @@ fn check_branch(branch: &str) -> Result<(), SourceError> {
 }
 
 /// The worktree's directory, or `None` when there is none. It must resolve to
-/// a direct child of the worktrees root, or it is refused.
+/// `<worktrees root>/<lowercase identifier>` itself, or it is refused.
 fn worktree_dir(worktrees: &Path, identifier: &str) -> Result<Option<PathBuf>, SourceError> {
     if identifier.is_empty() || identifier.contains(['/', '\\']) || identifier.starts_with('.') {
         return Err(SourceError::Malformed(format!("not one plain name: {identifier:?}")));
@@ -63,7 +63,8 @@ fn worktree_dir(worktrees: &Path, identifier: &str) -> Result<Option<PathBuf>, S
         return Ok(None);
     }
     let resolved = std::fs::canonicalize(&dir).map_err(|e| SourceError::Command(format!("{} cannot be resolved: {e}", dir.display())))?;
-    if resolved.parent() != Some(root.as_path()) {
+    // Exactly `<root>/<id>`: a link to a sibling worktree would remove the wrong one.
+    if resolved != dir {
         return Err(SourceError::Malformed(format!("{} is not inside {}", dir.display(), root.display())));
     }
     Ok(Some(resolved))
@@ -146,6 +147,16 @@ mod tests {
         }
         assert!(outside.is_dir());
         assert_eq!(branches(&main), "factory/clm-12", "nothing was deleted");
+    }
+
+    #[test]
+    fn a_symlink_to_another_worktree_is_refused() {
+        let (_tmp, main, worktrees) = setup();
+        std::os::unix::fs::symlink(worktrees.join("clm-12"), worktrees.join("clm-13")).unwrap();
+        let err = remove_worktree(&main, &worktrees, "CLM-13", "factory/clm-13").unwrap_err();
+        assert!(matches!(err, SourceError::Malformed(_)), "{err:?}");
+        assert!(worktrees.join("clm-12").is_dir(), "the other issue's worktree is untouched");
+        assert_eq!(branches(&main), "factory/clm-12");
     }
 
     #[test]
