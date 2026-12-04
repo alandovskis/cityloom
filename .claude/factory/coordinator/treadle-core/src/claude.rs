@@ -66,7 +66,8 @@ pub fn parse_stream(output: &str) -> Result<StreamResult, String> {
 
     Ok(StreamResult {
         result,
-        is_error: event.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+        // Fail closed: a result that does not say is not a success.
+        is_error: event.get("is_error").and_then(Value::as_bool).unwrap_or(true),
         permission_denials,
         rate_limit_utilization: utilization,
         model,
@@ -89,21 +90,30 @@ fn max_utilization(event: &Value) -> Option<f64> {
 /// `api_error` "no_credential" (captures/claude-signed-out-*.json). No usage
 /// or rate-limit error has been captured, so `LimitReached` is never returned
 /// and text that merely mentions a limit is a plain `Failed`.
+///
+/// `Succeeded` does NOT mean there were no permission denials: a denied write
+/// exits 0. The runner must check `StreamResult::permission_denials` itself.
 pub fn classify(exit_code: i32, output: &str) -> Outcome {
+    classify_redacting(exit_code, output, &[])
+}
+
+/// Like `classify`, also redacting each of `secrets` (exact match) from any
+/// failure reason, for values the runner knows it handed to Claude.
+pub fn classify_redacting(exit_code: i32, output: &str, secrets: &[String]) -> Outcome {
     let parsed = match parse_stream(output) {
         Ok(p) => p,
         Err(e) => {
-            return failed(format!("{e} (exit {exit_code}): {}", first_line(output)));
+            return failed(format!("{e} (exit {exit_code}): {}", first_line(output)), secrets);
         }
     };
     if parsed.is_error && result_event_api_error(output).as_deref() == Some("no_credential") {
         return Outcome::LoginError;
     }
     if parsed.is_error {
-        return failed(format!("Claude reported an error (exit {exit_code}): {}", result_event_text(output)));
+        return failed(format!("Claude reported an error (exit {exit_code}): {}", result_event_text(output)), secrets);
     }
     if exit_code != 0 {
-        return failed(format!("Claude exited with code {exit_code}"));
+        return failed(format!("Claude exited with code {exit_code}"), secrets);
     }
     Outcome::Succeeded
 }
@@ -124,26 +134,66 @@ fn first_line(output: &str) -> &str {
     output.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
 }
 
-fn failed(reason: String) -> Outcome {
-    Outcome::Failed { reason: sanitise(&reason) }
+fn failed(reason: String, secrets: &[String]) -> Outcome {
+    Outcome::Failed { reason: sanitise(&reason, secrets) }
 }
 
-/// Redacts anything that looks like a bearer token or an `sk-` key, then
-/// trims to the reason limit.
-fn sanitise(text: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let mut after_bearer = false;
-    for word in text.split_whitespace() {
-        let core = word.trim_start_matches(|c: char| !c.is_alphanumeric());
-        if after_bearer || core.starts_with("sk-") {
-            out.push("[redacted]");
-            after_bearer = false;
+const REDACTED: &str = "[redacted]";
+
+/// Words that announce a secret value right after them.
+const SECRET_KEYWORDS: [&str; 8] = ["bearer", "basic", "token", "api_key", "apikey", "api-key", "x-api-key", "authorization"];
+
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
+}
+
+/// Characters allowed between a keyword and its value.
+fn is_separator(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\'')
+}
+
+/// Whether a run of token characters looks like a secret by itself: an `sk-`
+/// key anywhere in it, or a long mix of letters and digits.
+fn looks_secret(run: &str) -> bool {
+    let sk_key = run.find("sk-").is_some_and(|i| run.len() - i - 3 >= 8);
+    let long_mixed = run.len() >= 32 && run.chars().any(|c| c.is_ascii_alphabetic()) && run.chars().any(|c| c.is_ascii_digit());
+    sk_key || long_mixed
+}
+
+/// Redacts secrets, then trims to the reason limit. Known secret values are
+/// replaced exactly; then `sk-` keys, long letter-and-digit runs, and the
+/// value following a keyword such as `Bearer`, `token=` or `x-api-key:`.
+fn sanitise(text: &str, secrets: &[String]) -> String {
+    let mut text = text.to_string();
+    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+        text = text.replace(secret.as_str(), REDACTED);
+    }
+
+    let mut out = String::new();
+    let mut pending = false;
+    let mut chars = text.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        let token = is_token_char(c);
+        let mut run = String::new();
+        while let Some(&n) = chars.peek() {
+            if is_token_char(n) != token {
+                break;
+            }
+            run.push(n);
+            chars.next();
+        }
+        if !token {
+            pending = pending && run.chars().all(is_separator);
+            out.push_str(&run);
+        } else if pending || looks_secret(&run) {
+            out.push_str(REDACTED);
+            pending = SECRET_KEYWORDS.iter().any(|k| run.eq_ignore_ascii_case(k));
         } else {
-            after_bearer = core.eq_ignore_ascii_case("bearer");
-            out.push(word);
+            pending = SECRET_KEYWORDS.iter().any(|k| run.eq_ignore_ascii_case(k));
+            out.push_str(&run);
         }
     }
-    out.join(" ").chars().take(REASON_MAX_CHARS).collect()
+    out.chars().take(REASON_MAX_CHARS).collect()
 }
 
 #[cfg(test)]
@@ -246,5 +296,51 @@ mod tests {
         assert_eq!(r.rate_limit_utilization, Some(0.49));
         let none = parse_stream(r#"{"type":"result","is_error":false}"#).unwrap();
         assert_eq!(none.rate_limit_utilization, None);
+    }
+
+    #[test]
+    fn a_result_without_is_error_fails_closed() {
+        let out = r#"{"type":"result","result":"fine"}"#;
+        assert!(parse_stream(out).unwrap().is_error);
+        assert!(matches!(classify(0, out), Outcome::Failed { .. }));
+    }
+
+    fn reason_of(text: &str) -> String {
+        failed_reason(classify(1, text))
+    }
+
+    #[test]
+    fn other_secret_shapes_are_redacted() {
+        let cases = [
+            (r#"{"token":"AAAA-secret-1"}"#, "AAAA-secret-1"),
+            ("api_key=hunter2value", "hunter2value"),
+            (r#"{"apiKey":"zzz-secret-2"}"#, "zzz-secret-2"),
+            ("Authorization:Bearer nospace-secret-3", "nospace-secret-3"),
+            ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("x-api-key: header-secret-4", "header-secret-4"),
+            ("token plainsecret5", "plainsecret5"),
+            ("failed:sk-ant-oat01-MIDWORD6 end", "MIDWORD6"),
+            ("xsk-abcdefghij7", "abcdefghij7"),
+            ("leaked 0123456789abcdefghijklmnopqrstuvwxyz0123 here", "0123456789abcdefghijklmnopqrstuvwxyz0123"),
+        ];
+        for (text, secret) in cases {
+            assert!(!reason_of(text).contains(secret), "{text}");
+            let wrapped = format!(r#"{{"type":"result","is_error":true,"result":{text:?}}}"#);
+            assert!(!reason_of(&wrapped).contains(secret), "{wrapped}");
+        }
+    }
+
+    #[test]
+    fn exact_secrets_are_redacted() {
+        let out = r#"{"type":"result","is_error":true,"result":"bad value hunter2 here"}"#;
+        let o = classify_redacting(1, out, &["hunter2".to_string(), String::new()]);
+        let reason = failed_reason(o);
+        assert!(!reason.contains("hunter2") && reason.contains("here"));
+    }
+
+    #[test]
+    fn a_normal_sentence_is_left_intact() {
+        let out = r#"{"type":"result","is_error":true,"result":"The build failed on step 3 of 7."}"#;
+        assert_eq!(reason_of(out), "Claude reported an error (exit 1): The build failed on step 3 of 7.");
     }
 }
