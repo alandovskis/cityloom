@@ -18,6 +18,8 @@ use crate::source::SourceError;
 /// Reads a merge commit's parents and, for a two-parent merge, its files. A
 /// trait so tests need no repository.
 pub trait GitDiff {
+    /// Brings `origin/main` up to date (`git fetch -q origin main`).
+    fn fetch(&self) -> Result<(), SourceError>;
     /// How many parents the commit has (`git rev-list --parents -n 1`).
     fn parents(&self, merge: &str) -> Result<usize, SourceError>;
     /// `git -c core.quotePath=false diff --no-renames --name-only <merge>^1 <merge>`.
@@ -55,11 +57,11 @@ impl LocalGit {
         LocalGit { dir, pause: Duration::from_secs(1) }
     }
 
-    fn git(&self, args: &[&str]) -> Result<String, SourceError> {
+    fn git(&self, args: &[String]) -> Result<String, SourceError> {
         with_retries(self.pause, || self.git_once(args))
     }
 
-    fn git_once(&self, args: &[&str]) -> Result<String, SourceError> {
+    fn git_once(&self, args: &[String]) -> Result<String, SourceError> {
         let output = Command::new("git").arg("-C").arg(&self.dir).args(args).output().map_err(|e| SourceError::Command(format!("git cannot be run: {e}")))?;
         if !output.status.success() {
             return Err(SourceError::Command(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim())));
@@ -68,17 +70,47 @@ impl LocalGit {
     }
 }
 
+/// A merge sha is 40 lowercase hex characters; anything else (a leading `-`
+/// included) never reaches git.
+fn check_sha(sha: &str) -> Result<(), SourceError> {
+    if sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(())
+    } else {
+        Err(SourceError::Malformed(format!("not a full commit sha: {sha}")))
+    }
+}
+
+fn args(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|p| p.to_string()).collect()
+}
+
+fn fetch_args() -> Vec<String> {
+    args(&["fetch", "-q", "origin", "main"])
+}
+
+fn parents_args(merge: &str) -> Vec<String> {
+    args(&["rev-list", "--parents", "-n", "1", "--end-of-options", merge])
+}
+
+fn diff_args(merge: &str) -> Vec<String> {
+    args(&["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "--end-of-options", &format!("{merge}^1"), merge])
+}
+
 impl GitDiff for LocalGit {
+    fn fetch(&self) -> Result<(), SourceError> {
+        self.git(&fetch_args()).map(|_| ())
+    }
+
     fn parents(&self, merge: &str) -> Result<usize, SourceError> {
-        self.git(&["fetch", "-q", "origin", "main"])?;
-        let line = self.git(&["rev-list", "--parents", "-n", "1", merge])?;
+        check_sha(merge)?;
+        let line = self.git(&parents_args(merge))?;
         // The commit, then each parent.
         Ok(line.split_whitespace().count().saturating_sub(1))
     }
 
     fn changed_files(&self, merge: &str) -> Result<Vec<String>, SourceError> {
-        let first_parent = format!("{merge}^1");
-        let out = self.git(&["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", &first_parent, merge])?;
+        check_sha(merge)?;
+        let out = self.git(&diff_args(merge))?;
         Ok(out.lines().map(str::to_string).collect())
     }
 }
@@ -165,6 +197,8 @@ impl<R: GhRunner, G: GitDiff> DeployReads<R, G> {
 
     /// The facts of the merge of PR `pr`, whose merge commit is `merge_sha`.
     pub fn merge_facts(&self, pr: u64, merge_sha: &str, merged_at: i64) -> Result<MergeFacts, SourceError> {
+        check_sha(merge_sha)?;
+        self.git.fetch()?;
         let files = self.files(pr, merge_sha)?;
         if files.is_empty() {
             return Err(SourceError::Malformed(format!("the file list of {merge_sha} is empty")));
@@ -177,10 +211,14 @@ impl<R: GhRunner, G: GitDiff> DeployReads<R, G> {
             if !docs_only {
                 let runs = self.runs("postsubmit.yml")?;
                 if let Some(own) = runs.iter().find(|r| r.head_sha == merge_sha) {
-                    postsubmit = Some(self.run_facts(own)?);
+                    let own_facts = self.run_facts(own)?;
+                    // Only a completed run that did not deploy and is not a
+                    // nothing-to-deploy run can have gone out with a later one.
+                    let needs_later = own_facts.status == RunStatus::Completed && !is_healthy(&own_facts);
+                    postsubmit = Some(own_facts);
                     let mut later: Vec<&RawRun> = runs.iter().filter(|r| r.created_at > own.created_at).collect();
                     later.sort_by_key(|r| r.created_at);
-                    for candidate in later {
+                    for candidate in later.into_iter().filter(|_| needs_later) {
                         let run = self.run_facts(candidate)?;
                         if run.jobs.iter().any(|j| j.name == BUILD && j.conclusion.as_deref() == Some("skipped")) {
                             continue;
@@ -279,6 +317,17 @@ impl RawRun {
     }
 }
 
+const DEPLOY: &str = "Deploy to Railway";
+
+/// Every job succeeded, or only the two deploy jobs were skipped.
+fn is_healthy(run: &RunFacts) -> bool {
+    let is = |j: &JobFacts, c: &str| j.conclusion.as_deref() == Some(c);
+    let deploys = |j: &JobFacts| j.name == BUILD || j.name == DEPLOY;
+    let succeeded = run.jobs.iter().all(|j| is(j, "success")) && [BUILD, DEPLOY].iter().all(|n| run.jobs.iter().any(|j| j.name == *n));
+    let nothing = run.jobs.iter().any(deploys) && run.jobs.iter().all(|j| is(j, if deploys(j) { "skipped" } else { "success" }));
+    succeeded || nothing
+}
+
 /// Documentation alone: `website/**`, `docs/**`, `*.md`, `LICENSE*`.
 fn is_documentation(path: &str) -> bool {
     path.starts_with("website/") || path.starts_with("docs/") || path.ends_with(".md") || (!path.contains('/') && path.starts_with("LICENSE"))
@@ -311,18 +360,25 @@ mod tests {
     use std::rc::Rc;
 
     const REPO: &str = "o/r";
-    const MERGE: &str = "m3rge";
+    const MERGE: &str = "1234567890abcdef1234567890abcdef12345678";
 
     struct FakeGit {
         parents: usize,
         files: Vec<String>,
+        calls: Rc<RefCell<Vec<String>>>,
     }
 
     impl GitDiff for FakeGit {
-        fn parents(&self, _: &str) -> Result<usize, SourceError> {
+        fn fetch(&self) -> Result<(), SourceError> {
+            self.calls.borrow_mut().push("fetch".into());
+            Ok(())
+        }
+        fn parents(&self, merge: &str) -> Result<usize, SourceError> {
+            self.calls.borrow_mut().push(format!("parents {merge}"));
             Ok(self.parents)
         }
-        fn changed_files(&self, _: &str) -> Result<Vec<String>, SourceError> {
+        fn changed_files(&self, merge: &str) -> Result<Vec<String>, SourceError> {
+            self.calls.borrow_mut().push(format!("files {merge}"));
             Ok(self.files.clone())
         }
     }
@@ -339,7 +395,7 @@ mod tests {
             log.borrow_mut().push(key.clone());
             canned.get(&key).cloned().ok_or(SourceError::Command(format!("unexpected: {key}")))
         };
-        let git = FakeGit { parents, files: files.iter().map(|f| f.to_string()).collect() };
+        let git = FakeGit { parents, files: files.iter().map(|f| f.to_string()).collect(), calls: Default::default() };
         (DeployReads::new(REPO.into(), runner, git), asked)
     }
 
@@ -365,7 +421,7 @@ mod tests {
         let facts = r.merge_facts(7, MERGE, 100).unwrap();
         assert!(!facts.docs_only && !facts.changes_website);
         assert!(!asked.borrow().iter().any(|a| a.contains("/files")));
-        assert_eq!(facts.commit_url, "https://github.com/o/r/commit/m3rge");
+        assert_eq!(facts.commit_url, format!("https://github.com/o/r/commit/{MERGE}"));
     }
 
     #[test]
@@ -512,5 +568,97 @@ mod tests {
         });
         assert!(out.is_err());
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn a_sha_that_is_not_forty_lowercase_hex_runs_nothing() {
+        for bad in ["--output=/tmp/x", "-1234567890abcdef1234567890abcdef1234567", "abc1234", "1234567890ABCDEF1234567890abcdef12345678", &format!("{MERGE}0")]
+        {
+            let (r, asked) = reads(2, &["src/a.rs"], &[]);
+            let err = r.merge_facts(7, bad, 100).unwrap_err();
+            assert!(format!("{err:?}").contains(bad), "{err:?}");
+            assert!(asked.borrow().is_empty());
+            assert!(r.git.calls.borrow().is_empty());
+            let git = LocalGit::new(PathBuf::from("/does/not/exist"));
+            for e in [git.parents(bad).unwrap_err(), git.changed_files(bad).unwrap_err()] {
+                assert!(format!("{e:?}").contains(bad), "{e:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_git_commands_are_pinned() {
+        assert_eq!(fetch_args(), ["fetch", "-q", "origin", "main"]);
+        assert_eq!(parents_args(MERGE), ["rev-list", "--parents", "-n", "1", "--end-of-options", MERGE]);
+        assert_eq!(diff_args(MERGE), ["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "--end-of-options", &format!("{MERGE}^1"), MERGE]);
+    }
+
+    #[test]
+    fn the_pinned_git_commands_run_in_a_real_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(dir.path()).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "a"]);
+        run(&["checkout", "-q", "-b", "side"]);
+        std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "b"]);
+        run(&["checkout", "-q", "main"]);
+        run(&["merge", "-q", "--no-ff", "-m", "m", "side"]);
+        let sha = run(&["rev-parse", "HEAD"]);
+        let git = LocalGit::new(dir.path().to_path_buf());
+        assert_eq!(git.parents(&sha).unwrap(), 2);
+        assert_eq!(git.changed_files(&sha).unwrap(), ["b.txt"]);
+    }
+
+    #[test]
+    fn fetch_comes_first_and_parents_only_reads_parents() {
+        let (r, _) = reads(2, &["src/a.rs"], &[(RUN_LIST, "[]")]);
+        r.merge_facts(7, MERGE, 100).unwrap();
+        assert_eq!(*r.git.calls.borrow(), ["fetch".to_string(), format!("parents {MERGE}"), format!("files {MERGE}")]);
+    }
+
+    #[test]
+    fn an_empty_file_list_is_an_error() {
+        let (r, _) = reads(2, &[], &[]);
+        assert!(r.merge_facts(7, MERGE, 100).is_err());
+        let (r, _) = reads(1, &[], &[(FILES_API, "")]);
+        assert!(r.merge_facts(7, MERGE, 100).is_err());
+    }
+
+    #[test]
+    fn a_gh_failure_in_merge_facts_is_an_error() {
+        let (r, _) = reads(2, &["src/a.rs"], &[]);
+        assert!(r.merge_facts(7, MERGE, 100).is_err());
+        let list = format!("[{}]", run_json(1, MERGE, "2026-12-01T10:00:00Z"));
+        let (r, _) = reads(2, &["src/a.rs"], &[(RUN_LIST, &list)]);
+        assert!(r.merge_facts(7, MERGE, 100).is_err());
+    }
+
+    #[test]
+    fn a_merged_pr_without_a_sha_is_an_error() {
+        let key = "pr view 7 --repo o/r --json state,mergeCommit,mergedAt --jq {state, sha: .mergeCommit.oid, mergedAt}";
+        let (r, _) = reads(2, &[], &[(key, r#"{"state":"MERGED","sha":null,"mergedAt":"2026-12-01T10:00:00Z"}"#)]);
+        assert!(r.merged_pr_commit(7).is_err());
+    }
+
+    #[test]
+    fn a_healthy_own_run_reads_no_later_run() {
+        let list = format!("[{},{}]", run_json(2, "other", "2026-12-01T11:00:00Z"), run_json(1, MERGE, "2026-12-01T10:00:00Z"));
+        let j1 = jobs_key(1);
+        let (r, asked) = reads(2, &["src/a.rs"], &[(RUN_LIST, &list), (&j1, "Build for deploy: success\nDeploy to Railway: success\n")]);
+        let facts = r.merge_facts(7, MERGE, 100).unwrap();
+        assert!(facts.later_deploying.is_none());
+        assert!(!asked.borrow().contains(&jobs_key(2)));
+        // The nothing-to-deploy shape needs no later run either.
+        let (r, asked) = reads(2, &["src/a.rs"], &[(RUN_LIST, &list), (&j1, "Changes: success\nBuild for deploy: skipped\nDeploy to Railway: skipped\n")]);
+        assert!(r.merge_facts(7, MERGE, 100).unwrap().later_deploying.is_none());
+        assert!(!asked.borrow().contains(&jobs_key(2)));
     }
 }
