@@ -13,7 +13,7 @@ use serde_json::Value;
 use treadle_core::deploy::{JobFacts, MergeFacts, RunFacts, RunStatus};
 
 use crate::github::GhRunner;
-use crate::source::SourceError;
+use crate::source::{SourceError, with_retries};
 
 /// Reads a merge commit's parents and, for a two-parent merge, its files. A
 /// trait so tests need no repository.
@@ -31,24 +31,6 @@ pub struct LocalGit {
     pub dir: PathBuf,
     /// The wait between tries when git is locked by another process.
     pub pause: Duration,
-}
-
-/// Tries a git command takes when the main checkout is locked.
-const TRIES: usize = 5;
-
-/// Runs the command again, `pause` apart, while it fails on a lock (`cannot
-/// lock ref`, `index.lock`), up to five tries; any other error returns at once.
-fn with_retries(pause: Duration, mut attempt: impl FnMut() -> Result<String, SourceError>) -> Result<String, SourceError> {
-    let mut tries = 1;
-    loop {
-        match attempt() {
-            Err(SourceError::Command(text)) if tries < TRIES && (text.contains("cannot lock ref") || text.contains("index.lock")) => {
-                tries += 1;
-                std::thread::sleep(pause);
-            }
-            other => return other,
-        }
-    }
 }
 
 impl LocalGit {
