@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
-use treadle_core::deploy::{Candidate, DeployVerdict, Deployed, Group, MergeFacts, WINDOW_SECONDS, groups, judge};
+use treadle_core::deploy::{Candidate, DeployVerdict, Deployed, Group, MergeFacts, WINDOW_SECONDS, judge, partition};
 use treadle_core::facts::{IssueKey, RawIssue};
 use treadle_core::record::{Record, RecordKind};
 use treadle_core::trust::Trust;
@@ -271,7 +271,10 @@ pub fn plan_pass(r: &Reads, now: i64) -> Plan {
     }
 
     // 4. Judge each group, once.
-    for group in groups(&candidates, &cfg.deploy_failed_label, &cfg.place.wait_labels) {
+    let (watched, held) = partition(&candidates, &cfg.deploy_failed_label, &cfg.place.wait_labels);
+    // Held groups are named in the plan (a dry run shows them) and written nowhere.
+    plan.actions.extend(held.into_iter().map(|h| Action::Wait { merge_sha: h.merge_sha, why: h.why }));
+    for group in watched {
         let issues: Vec<&Seen> = group.issues.iter().filter_map(|k| members.get(k)).collect();
         let merged_at = match group_merged_at(&group, &issues, batches.is_some(), &mut prs) {
             Ok(at) => at,
@@ -899,8 +902,26 @@ mod tests {
         let mut labelled = merged_issue(12, SHA);
         labelled.labels.push("S-deploy-failed".into());
         let w = World::new(vec![merged_issue(11, SHA), labelled], FakeDeploys::batch(facts(deployed_run())));
-        assert_eq!(w.plan(), Plan::default());
+        let plan = w.plan();
+        let [Action::Wait { merge_sha, why }] = plan.actions.as_slice() else { panic!("{plan:?}") };
+        assert_eq!(merge_sha, SHA);
+        assert!(why.contains("S-deploy-failed"), "{why}");
+        assert!(plan.errors.is_empty());
         assert!(!w.deploys.calls.borrow().iter().any(|c| c.starts_with("merge_facts")));
+        // Visible, but it writes nothing.
+        deploy_once(&w.reads(), &w.writes(), false, NOW);
+        assert!(w.calls().is_empty() && w.store.deploy_actions().is_empty());
+    }
+
+    #[test]
+    fn a_group_whose_every_issue_waits_on_a_label_is_a_visible_wait() {
+        let mut waiting = merged_issue(11, SHA);
+        waiting.labels.push("S-needs-review".into());
+        let w = World::new(vec![waiting], FakeDeploys::batch(facts(deployed_run())));
+        let plan = w.plan();
+        let [Action::Wait { merge_sha, why }] = plan.actions.as_slice() else { panic!("{plan:?}") };
+        assert_eq!(merge_sha, SHA);
+        assert!(why.contains("S-needs-review"), "{why}");
     }
 
     #[test]

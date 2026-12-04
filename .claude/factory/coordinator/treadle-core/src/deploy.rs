@@ -226,10 +226,17 @@ pub struct Group {
     pub after_cleared_failure: bool,
 }
 
-/// The groups to watch: candidates grouped by merge commit, in the order each
-/// sha first appears. A group with a `deploy_failed` issue waits, and so does
-/// one whose every issue carries a waiting label.
-pub fn groups(c: &[Candidate], deploy_failed: &str, wait_labels: &[String]) -> Vec<Group> {
+/// A group that is not watched, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub merge_sha: String,
+    pub why: String,
+}
+
+/// The groups to watch and the groups held back: candidates grouped by merge
+/// commit, in the order each sha first appears. A group with a `deploy_failed`
+/// issue waits, and so does one whose every issue carries a waiting label.
+pub fn partition(c: &[Candidate], deploy_failed: &str, wait_labels: &[String]) -> (Vec<Group>, Vec<Held>) {
     let mut by_sha: Vec<(&str, Vec<&Candidate>)> = Vec::new();
     for cand in c {
         match by_sha.iter_mut().find(|(sha, _)| *sha == cand.merge_sha) {
@@ -238,17 +245,31 @@ pub fn groups(c: &[Candidate], deploy_failed: &str, wait_labels: &[String]) -> V
         }
     }
     let has = |cand: &Candidate, label: &str| cand.labels.iter().any(|l| l == label);
-    by_sha
-        .into_iter()
-        .filter(|(_, m)| !m.iter().any(|i| has(i, deploy_failed)))
-        .filter(|(_, m)| !m.iter().all(|i| wait_labels.iter().any(|w| has(i, w))))
-        .map(|(sha, m)| Group {
-            merge_sha: sha.to_string(),
-            pr: m[0].batch_pr.unwrap_or(m[0].pr),
-            issues: m.iter().map(|i| i.key.clone()).collect(),
-            after_cleared_failure: m.iter().any(|i| i.handed_back_deploy),
-        })
-        .collect()
+    let (mut watch, mut held) = (Vec::new(), Vec::new());
+    for (sha, m) in by_sha {
+        let why = if m.iter().any(|i| has(i, deploy_failed)) {
+            Some(format!("held by the label {deploy_failed}"))
+        } else if m.iter().all(|i| wait_labels.iter().any(|w| has(i, w))) {
+            Some(format!("held by a waiting label ({})", wait_labels.join(", ")))
+        } else {
+            None
+        };
+        match why {
+            Some(why) => held.push(Held { merge_sha: sha.to_string(), why }),
+            None => watch.push(Group {
+                merge_sha: sha.to_string(),
+                pr: m[0].batch_pr.unwrap_or(m[0].pr),
+                issues: m.iter().map(|i| i.key.clone()).collect(),
+                after_cleared_failure: m.iter().any(|i| i.handed_back_deploy),
+            }),
+        }
+    }
+    (watch, held)
+}
+
+/// The groups to watch; see `partition`.
+pub fn groups(c: &[Candidate], deploy_failed: &str, wait_labels: &[String]) -> Vec<Group> {
+    partition(c, deploy_failed, wait_labels).0
 }
 
 #[cfg(test)]
@@ -514,6 +535,22 @@ mod tests {
         assert_eq!(g.len(), 2);
         assert_eq!(g[0], Group { merge_sha: "m1".into(), pr: 99, issues: vec![key(1), key(2)], after_cleared_failure: false });
         assert_eq!(g[1], Group { merge_sha: "m2".into(), pr: 13, issues: vec![key(3)], after_cleared_failure: false });
+    }
+
+    #[test]
+    fn held_groups_are_reported_with_the_reason() {
+        let mut a = candidate(1, "m1", 11);
+        a.labels = vec!["deploy-failed".into()];
+        let mut b = candidate(2, "m2", 12);
+        b.labels = vec![WAITING.into()];
+        let free = candidate(3, "m3", 13);
+        let (watch, held) = partition(&[a, b, free], "deploy-failed", &waits());
+        assert_eq!(watch.iter().map(|g| g.merge_sha.as_str()).collect::<Vec<_>>(), ["m3"]);
+        assert_eq!(held.len(), 2);
+        assert_eq!(held[0].merge_sha, "m1");
+        assert!(held[0].why.contains("deploy-failed"), "{held:?}");
+        assert_eq!(held[1].merge_sha, "m2");
+        assert!(held[1].why.contains(WAITING), "{held:?}");
     }
 
     #[test]
