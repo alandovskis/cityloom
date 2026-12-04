@@ -25,6 +25,7 @@ use deploy_pass::{Action, LocalWorktrees, PassReport, Reads, Writes, deploy_once
 use shadow::ShadowReport;
 use site::Site;
 use source::SecretString;
+use treadle_core::trust::Trust;
 
 const USAGE: &str = "usage:
   treadle shadow once --config <treadle.toml> [--root <repository>]
@@ -156,11 +157,24 @@ fn open_store(path: &Path, dry_run: bool) -> Result<Option<store::Store>, String
     store::Store::open(path).map(Some).map_err(|e| e.to_string())
 }
 
+/// Whether the key may write: its user must be an allowed author, or Treadle's
+/// own `deployed` records would not be trusted and every pass would post another.
+fn require_allowed_writer(linear: &linear::LinearClient, allowed_authors: &[String]) -> Result<(), String> {
+    let viewer = linear.viewer_id().map_err(|e| format!("the Linear key's user could not be read: {e}"))?;
+    if Trust::new(allowed_authors.iter().cloned()).allows(&viewer) {
+        return Ok(());
+    }
+    Err(format!("--apply is refused: the Linear key belongs to user {viewer}, who is not in allowed_authors; Treadle's own records would not be trusted"))
+}
+
 fn run_deploy(args: &Args) -> Result<bool, String> {
     let dry_run = deploy_dry_run(&args.root, args.apply)?;
     let cfg = config::load(&args.root, &args.config).map_err(|problems| problems.join("\n"))?;
     let token = SecretString::from_file(&cfg.linear_token_file).map_err(|e| e.to_string())?;
     let linear = linear::LinearClient::new(linear::LINEAR_URL.to_string(), token).with_repo(cfg.repo.clone());
+    if !dry_run {
+        require_allowed_writer(&linear, &cfg.allowed_authors)?;
+    }
     let prs = github::GitHub::new(cfg.repo.clone(), github::Gh);
     let deploys = DeployReads::new(cfg.repo.clone(), github::Gh, LocalGit::new(cfg.main_checkout.clone()));
     let site = Site::new(SITE.to_string());
@@ -248,6 +262,18 @@ mod tests {
             std::fs::write(dir.path().join(".claude/factory/owners.json"), format!(r#"{{"deploy": "{owner}"}}"#)).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn a_key_whose_user_is_not_an_allowed_author_may_not_write() {
+        let url = testutil::serve(|_, req| {
+            assert!(req["query"].as_str().unwrap().contains("viewer"));
+            (200, serde_json::json!({"data": {"viewer": {"id": "u-9"}}}).to_string())
+        });
+        let client = || linear::LinearClient::new(url.clone(), SecretString::new("k".into()));
+        assert_eq!(require_allowed_writer(&client(), &v(&["u-1", "u-9"])), Ok(()));
+        let refused = require_allowed_writer(&client(), &v(&["u-1"])).unwrap_err();
+        assert!(refused.contains("u-9") && refused.contains("allowed_authors"), "{refused}");
     }
 
     #[test]

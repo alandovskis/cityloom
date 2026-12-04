@@ -53,6 +53,12 @@ impl LinearClient {
         body.get("data").cloned().ok_or_else(|| SourceError::Malformed("no data in the answer".to_string()))
     }
 
+    /// The Linear user id the key belongs to.
+    pub fn viewer_id(&self) -> Result<String, SourceError> {
+        let data = self.query("query { viewer { id } }", json!({}))?;
+        data.pointer("/viewer/id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string).ok_or_else(|| missing("the key's user"))
+    }
+
     /// The rest of an issue's comments after the first page.
     fn more_comments(&self, issue_id: &str, mut after: String, out: &mut Vec<Comment>) -> Result<(), SourceError> {
         let query = format!("query($id: String!, $after: String) {{ issue(id: $id) {{ comments(first: {PAGE}, after: $after) {{ {COMMENT_FIELDS} }} }} }}");
@@ -258,6 +264,18 @@ mod tests {
         assert_eq!(issues[0].comments[1].created_at, 1_796_120_700_500, "milliseconds are kept");
         assert_eq!(issues[0].comments[0].author, "user-1", "the author is the Linear user id");
         assert_eq!(issues[0].comments[1].author, "", "no user: no author");
+    }
+
+    #[test]
+    fn the_viewer_is_the_user_the_key_belongs_to() {
+        let url = serve(|auth, req| {
+            assert_eq!(auth, "lin_api_SECRET");
+            assert!(req["query"].as_str().unwrap().contains("viewer"));
+            (200, json!({"data": {"viewer": {"id": "u-9"}}}).to_string())
+        });
+        assert_eq!(client(url).viewer_id().unwrap(), "u-9");
+        let url = serve(|_, _| (200, json!({"data": {"viewer": null}}).to_string()));
+        assert!(client(url).viewer_id().is_err());
     }
 
     #[test]
