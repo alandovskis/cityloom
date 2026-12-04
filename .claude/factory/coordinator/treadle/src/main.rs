@@ -140,7 +140,9 @@ fn render_pass(report: &PassReport, dry_run: bool) -> (String, bool) {
         out.push_str(&format!("error: {f}\n"));
     }
     if dry_run {
-        out.push_str("dry run: nothing was changed in Linear, in the repository or in the Treadle database (origin/main was fetched)\n");
+        out.push_str(
+            "dry run: nothing was changed in Linear, the worktrees or the Treadle database (origin/main was fetched: its remote-tracking ref is updated)\n",
+        );
     }
     (out, report.plan.errors.is_empty() && report.failures.is_empty())
 }
@@ -313,7 +315,7 @@ mod tests {
         assert!(lines[1].starts_with("would hand back CLM-2"));
         assert!(lines[2].starts_with("would finish CLM-3"));
         assert_eq!(lines[3], "wait fed: the deploy is still running");
-        assert!(lines[4].starts_with("dry run: nothing was changed in Linear, in the repository or in the Treadle database"));
+        assert!(lines[4].starts_with("dry run: nothing was changed in Linear, the worktrees or the Treadle database"));
 
         let (text, ok) = render_pass(&pass(actions, &["abc: the live site could not be reached (timed out)"], &[]), true);
         assert!(!ok);

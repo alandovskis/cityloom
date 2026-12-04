@@ -368,6 +368,10 @@ fn run_steps(steps: Vec<Step>) -> (String, Option<String>) {
 /// that issue only. Every action is also stored. `Err` lists the failures, each
 /// naming its issue.
 pub fn apply(actions: &[Action], cfg: &Config, w: &Writes, now: i64) -> Result<(), Vec<String>> {
+    // Without a store the actions could not be recorded: write nothing.
+    let Some(store) = w.store else {
+        return Err(vec!["no store to record the actions in".to_string()]);
+    };
     let mut failures = Vec::new();
     for action in actions {
         let close = |identifier: &str, branch: &str| -> Vec<Step> {
@@ -408,9 +412,7 @@ pub fn apply(actions: &[Action], cfg: &Config, w: &Writes, now: i64) -> Result<(
         }
         let row =
             DeployAction { repo: cfg.repo.clone(), identifier: identifier.clone(), merge_sha: merge_sha.clone(), action: kind.to_string(), detail, at: now };
-        if let Some(store) = w.store
-            && let Err(e) = store.record_deploy_action(&row)
-        {
+        if let Err(e) = store.record_deploy_action(&row) {
             failures.push(format!("{identifier}: the action could not be stored: {e}"));
         }
     }
@@ -418,8 +420,8 @@ pub fn apply(actions: &[Action], cfg: &Config, w: &Writes, now: i64) -> Result<(
 }
 
 /// Plans a pass and, unless `dry_run`, applies it. A dry run changes nothing in
-/// Linear, in the repository or in the Treadle database; it only fetches
-/// `origin/main`.
+/// Linear, the worktrees or the Treadle database; `origin/main` is fetched (its
+/// remote-tracking ref is updated).
 pub fn deploy_once(r: &Reads, w: &Writes, dry_run: bool, now: i64) -> PassReport {
     let plan = plan_pass(r, now);
     let failures = if dry_run { Vec::new() } else { apply(&plan.actions, r.cfg, w, now).err().unwrap_or_default() };
@@ -701,6 +703,16 @@ mod tests {
             body: calls[1]["post CLM-11 ".len()..].to_string(),
         });
         assert!(matches!(record.map(|r| r.kind), Some(treadle_core::record::RecordKind::HandedBack { station }) if station == "deploy"));
+    }
+
+    #[test]
+    fn apply_without_a_store_refuses_before_any_write() {
+        let w = batch_world(deployed_run());
+        let report = deploy_once(&w.reads(), &Writes { store: None, ..w.writes() }, false, NOW);
+        assert!(!report.plan.actions.is_empty());
+        assert_eq!(report.failures, ["no store to record the actions in".to_string()]);
+        assert!(w.calls().is_empty(), "{:?}", w.calls());
+        assert!(w.store.deploy_actions().is_empty());
     }
 
     #[test]
