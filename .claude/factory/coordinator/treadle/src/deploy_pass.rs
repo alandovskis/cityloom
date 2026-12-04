@@ -25,7 +25,7 @@ pub trait DeployReader {
     fn merged_pr(&self, pr: u64) -> Result<Option<MergedPr>, SourceError>;
     /// PR number to the integration PR that merged it.
     fn batches(&self) -> Result<BTreeMap<u64, u64>, SourceError>;
-    fn merge_facts(&self, pr: u64, merge_sha: &str, merged_at: i64) -> Result<MergeFacts, SourceError>;
+    fn merge_facts(&self, pr: u64, merge_sha: &str, merged_at: i64, after_cleared_failure: bool) -> Result<MergeFacts, SourceError>;
 }
 
 impl<R: GhRunner, G: GitDiff> DeployReader for DeployReads<R, G> {
@@ -35,8 +35,8 @@ impl<R: GhRunner, G: GitDiff> DeployReader for DeployReads<R, G> {
     fn batches(&self) -> Result<BTreeMap<u64, u64>, SourceError> {
         DeployReads::batches(self)
     }
-    fn merge_facts(&self, pr: u64, merge_sha: &str, merged_at: i64) -> Result<MergeFacts, SourceError> {
-        DeployReads::merge_facts(self, pr, merge_sha, merged_at)
+    fn merge_facts(&self, pr: u64, merge_sha: &str, merged_at: i64, after_cleared_failure: bool) -> Result<MergeFacts, SourceError> {
+        DeployReads::merge_facts(self, pr, merge_sha, merged_at, after_cleared_failure)
     }
 }
 
@@ -280,14 +280,13 @@ pub fn plan_pass(r: &Reads, now: i64) -> Plan {
                 continue;
             }
         };
-        let mut facts = match r.deploys.merge_facts(group.pr, &group.merge_sha, merged_at) {
+        let facts = match r.deploys.merge_facts(group.pr, &group.merge_sha, merged_at, group.after_cleared_failure) {
             Ok(facts) => facts,
             Err(e) => {
                 plan.errors.push(format!("{}: {e}", group.merge_sha));
                 continue;
             }
         };
-        facts.after_cleared_failure = group.after_cleared_failure;
         let verdict = match judge(&facts, now) {
             DeployVerdict::Pending(why) => {
                 plan.actions.push(Action::Wait { merge_sha: group.merge_sha.clone(), why });
@@ -530,9 +529,9 @@ mod tests {
             self.calls.borrow_mut().push("batches".into());
             self.batches.clone()
         }
-        fn merge_facts(&self, pr: u64, merge_sha: &str, merged_at: i64) -> Result<MergeFacts, SourceError> {
+        fn merge_facts(&self, pr: u64, merge_sha: &str, merged_at: i64, after_cleared_failure: bool) -> Result<MergeFacts, SourceError> {
             self.calls.borrow_mut().push(format!("merge_facts {pr} {merge_sha} {merged_at}"));
-            self.facts.get(merge_sha).cloned().ok_or_else(|| SourceError::Command("no facts".into()))
+            self.facts.get(merge_sha).cloned().map(|f| MergeFacts { after_cleared_failure, ..f }).ok_or_else(|| SourceError::Command("no facts".into()))
         }
     }
 
@@ -872,15 +871,28 @@ mod tests {
 
     #[test]
     fn a_handed_back_deploy_record_makes_the_group_a_cleared_failure() {
+        let at = |id: u64, deploy: &str| RunFacts {
+            id,
+            url: format!("https://runs/{id}"),
+            ..run(RunStatus::Completed, vec![job("Build for deploy", "success"), job("Deploy to Railway", deploy)])
+        };
+        let facts_with = || {
+            let mut f = facts(at(1, "failure"));
+            f.later_deploying = Some(at(3, "success"));
+            f
+        };
+        // With the hand-back record the person's fix, run 3, carries the merge.
         let raw = with_comment(merged_issue(11, SHA), "**Factory \u{b7} handed back** (deploy)\nFAILED: x");
-        let mut f = facts(deployed_run());
-        f.postsubmit = Some(run(RunStatus::Completed, vec![job("Build for deploy", "success"), job("Deploy to Railway", "cancelled")]));
-        f.later_deploying = Some(run(RunStatus::Completed, vec![job("Build for deploy", "success"), job("Deploy to Railway", "success")]));
-        let w = World::new(vec![raw], FakeDeploys::batch(f));
-        // Only a group with a cleared failure follows the later run.
+        let w = World::new(vec![raw], FakeDeploys::batch(facts_with()));
         let plan = w.plan();
-        let [Action::PostDeployed { body, .. }] = plan.actions.as_slice() else { panic!() };
-        assert!(body.starts_with(&format!("**Factory \u{b7} deployed** {RUN}")));
+        let [Action::PostDeployed { body, .. }] = plan.actions.as_slice() else { panic!("{plan:?}") };
+        assert!(body.starts_with("**Factory \u{b7} deployed** https://runs/3\n"), "{body}");
+        assert!(body.contains("own run https://runs/1"), "{body}");
+        // Without it the own run's failure stands and is handed back.
+        let w = World::new(vec![merged_issue(11, SHA)], FakeDeploys::batch(facts_with()));
+        let plan = w.plan();
+        let [Action::HandBack { body, .. }] = plan.actions.as_slice() else { panic!("{plan:?}") };
+        assert!(body.contains("Deploy to Railway: failure, https://runs/1"), "{body}");
     }
 
     #[test]

@@ -184,7 +184,7 @@ impl<R: GhRunner, G: GitDiff> DeployReads<R, G> {
     }
 
     /// The facts of the merge of PR `pr`, whose merge commit is `merge_sha`.
-    pub fn merge_facts(&self, pr: u64, merge_sha: &str, merged_at: i64) -> Result<MergeFacts, SourceError> {
+    pub fn merge_facts(&self, pr: u64, merge_sha: &str, merged_at: i64, after_cleared_failure: bool) -> Result<MergeFacts, SourceError> {
         check_sha(merge_sha)?;
         self.git.fetch()?;
         let files = self.files(pr, merge_sha)?;
@@ -206,6 +206,10 @@ impl<R: GhRunner, G: GitDiff> DeployReads<R, G> {
                     postsubmit = Some(own_facts);
                     let mut later: Vec<&RawRun> = runs.iter().filter(|r| r.created_at > own.created_at).collect();
                     later.sort_by_key(|r| r.created_at);
+                    // After a cleared failure the newest deploying run carries this merge; else the next one.
+                    if after_cleared_failure {
+                        later.reverse();
+                    }
                     for candidate in later.into_iter().filter(|_| needs_later) {
                         let run = self.run_facts(candidate)?;
                         if run.jobs.iter().any(|j| j.name == BUILD && j.conclusion.as_deref() == Some("skipped")) {
@@ -228,7 +232,7 @@ impl<R: GhRunner, G: GitDiff> DeployReads<R, G> {
             postsubmit,
             docs,
             later_deploying,
-            after_cleared_failure: false,
+            after_cleared_failure,
             commit_url: format!("https://github.com/{}/commit/{merge_sha}", self.repo),
         })
     }
@@ -406,7 +410,7 @@ mod tests {
         let list = format!("[{}]", run_json(1, MERGE, "2026-12-01T10:00:00Z"));
         let jobs = jobs_key(1);
         let (r, asked) = reads(2, &["src/a.rs", "docs/b.md"], &[(RUN_LIST, &list), (&jobs, "Build for deploy: success\nDeploy to Railway: success\n")]);
-        let facts = r.merge_facts(7, MERGE, 100).unwrap();
+        let facts = r.merge_facts(7, MERGE, 100, false).unwrap();
         assert!(!facts.docs_only && !facts.changes_website);
         assert!(!asked.borrow().iter().any(|a| a.contains("/files")));
         assert_eq!(facts.commit_url, format!("https://github.com/o/r/commit/{MERGE}"));
@@ -415,7 +419,7 @@ mod tests {
     #[test]
     fn a_one_parent_merge_lists_files_from_the_pr_files_api_with_previous_filename() {
         let (r, asked) = reads(1, &[], &[(FILES_API, "docs/new.md\ndocs/old.md\n")]);
-        let facts = r.merge_facts(7, MERGE, 100).unwrap();
+        let facts = r.merge_facts(7, MERGE, 100, false).unwrap();
         assert!(facts.docs_only && !facts.changes_website);
         assert!(asked.borrow().contains(&FILES_API.to_string()));
         assert!(asked.borrow().iter().all(|a| !a.starts_with("run ")));
@@ -450,7 +454,7 @@ mod tests {
             &["src/a.rs"],
             &[(RUN_LIST, &list), (&j1, "Build for deploy: success\nDeploy to Railway: in_progress\nTests: \n"), (&j2, "Build for deploy: skipped\n")],
         );
-        let run = r.merge_facts(7, MERGE, 100).unwrap().postsubmit.unwrap();
+        let run = r.merge_facts(7, MERGE, 100, false).unwrap().postsubmit.unwrap();
         assert_eq!(run.id, 1);
         assert_eq!(run.created_at, 1_796_119_200);
         assert_eq!(run.status, RunStatus::Completed);
@@ -461,7 +465,7 @@ mod tests {
     #[test]
     fn docs_alone_outside_website_has_no_run_requested() {
         let (r, asked) = reads(2, &["docs/a.md", "README.md", "LICENSE"], &[]);
-        let facts = r.merge_facts(7, MERGE, 100).unwrap();
+        let facts = r.merge_facts(7, MERGE, 100, false).unwrap();
         assert!(facts.docs_only && !facts.changes_website && facts.postsubmit.is_none() && facts.docs.is_none());
         assert!(asked.borrow().is_empty());
     }
@@ -486,9 +490,38 @@ mod tests {
                 (&j3, "Build for deploy: success\n"),
             ],
         );
-        let later = r.merge_facts(7, MERGE, 100).unwrap().later_deploying.unwrap();
+        let later = r.merge_facts(7, MERGE, 100, false).unwrap().later_deploying.unwrap();
         assert_eq!(later.id, 3);
         assert!(!asked.borrow().contains(&jobs_key(4)));
+    }
+
+    #[test]
+    fn after_a_cleared_failure_the_later_run_is_the_newest_not_skipped_one() {
+        let list = format!(
+            "[{},{},{},{}]",
+            run_json(4, "d", "2026-12-01T13:00:00Z"),
+            run_json(3, "c", "2026-12-01T12:00:00Z"),
+            run_json(2, "b", "2026-12-01T11:00:00Z"),
+            run_json(1, MERGE, "2026-12-01T10:00:00Z")
+        );
+        let (j1, j2, j3, j4) = (jobs_key(1), jobs_key(2), jobs_key(3), jobs_key(4));
+        let canned = [
+            (RUN_LIST, list.as_str()),
+            (j1.as_str(), "Build for deploy: success\nDeploy to Railway: failure\n"),
+            (j2.as_str(), "Build for deploy: success\nDeploy to Railway: failure\n"),
+            (j3.as_str(), "Build for deploy: success\nDeploy to Railway: success\n"),
+            (j4.as_str(), "Build for deploy: skipped\nDeploy to Railway: skipped\n"),
+        ];
+        let (r, _) = reads(2, &["src/a.rs"], &canned);
+        let facts = r.merge_facts(7, MERGE, 100, true).unwrap();
+        assert!(facts.after_cleared_failure);
+        // Run 4 deploys nothing; run 3 is the newest that did, and run 2 (the first fix, which failed) is passed over.
+        assert_eq!(facts.later_deploying.unwrap().id, 3);
+        // Without a cleared failure the next run after the own one is still taken.
+        let (r, _) = reads(2, &["src/a.rs"], &canned);
+        let facts = r.merge_facts(7, MERGE, 100, false).unwrap();
+        assert!(!facts.after_cleared_failure);
+        assert_eq!(facts.later_deploying.unwrap().id, 2);
     }
 
     #[test]
@@ -496,7 +529,7 @@ mod tests {
         let docs = format!("[{}]", run_json(9, MERGE, "2026-12-01T10:00:00Z"));
         let j9 = jobs_key(9);
         let (r, _) = reads(2, &["website/x.md"], &[(DOCS_LIST, &docs), (&j9, "Deploy the documentation: success\n")]);
-        let facts = r.merge_facts(7, MERGE, 100).unwrap();
+        let facts = r.merge_facts(7, MERGE, 100, false).unwrap();
         assert!(facts.changes_website && facts.docs_only && facts.postsubmit.is_none());
         assert_eq!(facts.docs.unwrap().id, 9);
     }
@@ -563,7 +596,7 @@ mod tests {
         for bad in ["--output=/tmp/x", "-1234567890abcdef1234567890abcdef1234567", "abc1234", "1234567890ABCDEF1234567890abcdef12345678", &format!("{MERGE}0")]
         {
             let (r, asked) = reads(2, &["src/a.rs"], &[]);
-            let err = r.merge_facts(7, bad, 100).unwrap_err();
+            let err = r.merge_facts(7, bad, 100, false).unwrap_err();
             assert!(format!("{err:?}").contains(bad), "{err:?}");
             assert!(asked.borrow().is_empty());
             assert!(r.git.calls.borrow().is_empty());
@@ -608,25 +641,25 @@ mod tests {
     #[test]
     fn fetch_comes_first_and_parents_only_reads_parents() {
         let (r, _) = reads(2, &["src/a.rs"], &[(RUN_LIST, "[]")]);
-        r.merge_facts(7, MERGE, 100).unwrap();
+        r.merge_facts(7, MERGE, 100, false).unwrap();
         assert_eq!(*r.git.calls.borrow(), ["fetch".to_string(), format!("parents {MERGE}"), format!("files {MERGE}")]);
     }
 
     #[test]
     fn an_empty_file_list_is_an_error() {
         let (r, _) = reads(2, &[], &[]);
-        assert!(r.merge_facts(7, MERGE, 100).is_err());
+        assert!(r.merge_facts(7, MERGE, 100, false).is_err());
         let (r, _) = reads(1, &[], &[(FILES_API, "")]);
-        assert!(r.merge_facts(7, MERGE, 100).is_err());
+        assert!(r.merge_facts(7, MERGE, 100, false).is_err());
     }
 
     #[test]
     fn a_gh_failure_in_merge_facts_is_an_error() {
         let (r, _) = reads(2, &["src/a.rs"], &[]);
-        assert!(r.merge_facts(7, MERGE, 100).is_err());
+        assert!(r.merge_facts(7, MERGE, 100, false).is_err());
         let list = format!("[{}]", run_json(1, MERGE, "2026-12-01T10:00:00Z"));
         let (r, _) = reads(2, &["src/a.rs"], &[(RUN_LIST, &list)]);
-        assert!(r.merge_facts(7, MERGE, 100).is_err());
+        assert!(r.merge_facts(7, MERGE, 100, false).is_err());
     }
 
     #[test]
@@ -648,12 +681,12 @@ mod tests {
         let list = format!("[{},{}]", run_json(2, "other", "2026-12-01T11:00:00Z"), run_json(1, MERGE, "2026-12-01T10:00:00Z"));
         let j1 = jobs_key(1);
         let (r, asked) = reads(2, &["src/a.rs"], &[(RUN_LIST, &list), (&j1, "Build for deploy: success\nDeploy to Railway: success\n")]);
-        let facts = r.merge_facts(7, MERGE, 100).unwrap();
+        let facts = r.merge_facts(7, MERGE, 100, false).unwrap();
         assert!(facts.later_deploying.is_none());
         assert!(!asked.borrow().contains(&jobs_key(2)));
         // The nothing-to-deploy shape needs no later run either.
         let (r, asked) = reads(2, &["src/a.rs"], &[(RUN_LIST, &list), (&j1, "Changes: success\nBuild for deploy: skipped\nDeploy to Railway: skipped\n")]);
-        assert!(r.merge_facts(7, MERGE, 100).unwrap().later_deploying.is_none());
+        assert!(r.merge_facts(7, MERGE, 100, false).unwrap().later_deploying.is_none());
         assert!(!asked.borrow().contains(&jobs_key(2)));
     }
 }

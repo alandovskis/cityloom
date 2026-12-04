@@ -42,8 +42,8 @@ pub struct MergeFacts {
     pub postsubmit: Option<RunFacts>,
     /// The Documentation run whose head is the merge commit.
     pub docs: Option<RunFacts>,
-    /// The next Postsubmit run on `main` after this one whose `Build for
-    /// deploy` was not skipped.
+    /// The Postsubmit run on `main` after this one whose `Build for deploy`
+    /// was not skipped: the next one, or after a cleared failure the newest.
     pub later_deploying: Option<RunFacts>,
     /// A person made `main` green again after this merge's own deploy failed.
     pub after_cleared_failure: bool,
@@ -82,7 +82,7 @@ pub fn judge(m: &MergeFacts, now: i64) -> DeployVerdict {
     // A website-only merge starts no Postsubmit run; the docs run is its deploy.
     let mut result = None;
     if !m.docs_only {
-        match watch(m.postsubmit.as_ref(), m, now) {
+        match watch(m.postsubmit.as_ref(), m.merged_at, now) {
             Ok(run) => match judge_postsubmit(run, m, now) {
                 DeployVerdict::Ready(d) => result = Some(d),
                 other => return other,
@@ -92,7 +92,7 @@ pub fn judge(m: &MergeFacts, now: i64) -> DeployVerdict {
     }
 
     if m.changes_website {
-        let run = match watch(m.docs.as_ref(), m, now) {
+        let run = match watch(m.docs.as_ref(), m.merged_at, now) {
             Ok(run) => run,
             Err(verdict) => return verdict,
         };
@@ -116,9 +116,9 @@ fn nothing(url: &str) -> DeployVerdict {
 }
 
 /// The run once it is completed; `Pending` or `Failed` while it is missing or
-/// going, until 120 minutes after the merge.
-fn watch<'a>(run: Option<&'a RunFacts>, m: &MergeFacts, now: i64) -> Result<&'a RunFacts, DeployVerdict> {
-    let expired = now >= m.merged_at + WINDOW_SECONDS;
+/// going, until 120 minutes after `since`.
+fn watch(run: Option<&RunFacts>, since: i64, now: i64) -> Result<&RunFacts, DeployVerdict> {
+    let expired = now >= since + WINDOW_SECONDS;
     match run {
         None if expired => Err(DeployVerdict::Failed("no run".into())),
         None => Err(DeployVerdict::Pending("no run yet".into())),
@@ -178,7 +178,11 @@ fn judge_postsubmit(run: &RunFacts, m: &MergeFacts, now: i64) -> DeployVerdict {
     if cancelled || m.after_cleared_failure {
         if let Some(later) = m.later_deploying.as_ref() {
             let why = if cancelled { format!("{DEPLOY} cancelled") } else { bad_job(run, &[BUILD, DEPLOY]).unwrap_or_else(|| "did not succeed".into()) };
-            return judge_later(later, run, &why, m, now);
+            // A cancelled deploy's later run is timed from the merge; after a
+            // cleared failure the merge's 120 minutes are long gone, so the
+            // person's fix is timed from its own start.
+            let since = if cancelled { m.merged_at } else { later.created_at };
+            return judge_later(later, run, &why, since, now);
         }
     }
     DeployVerdict::Failed(bad_job(run, &[BUILD, DEPLOY]).unwrap_or_else(|| format!("run: unsuccessful, {}", run.url)))
@@ -186,8 +190,8 @@ fn judge_postsubmit(run: &RunFacts, m: &MergeFacts, now: i64) -> DeployVerdict {
 
 /// A later run that carries this merge too: its result is the merge's, naming
 /// both runs.
-fn judge_later(later: &RunFacts, own: &RunFacts, why: &str, m: &MergeFacts, now: i64) -> DeployVerdict {
-    let later = match watch(Some(later), m, now) {
+fn judge_later(later: &RunFacts, own: &RunFacts, why: &str, since: i64, now: i64) -> DeployVerdict {
+    let later = match watch(Some(later), since, now) {
         Ok(run) => run,
         Err(verdict) => return verdict,
     };
@@ -459,6 +463,30 @@ mod tests {
         }
         m.after_cleared_failure = false;
         assert!(matches!(judge(&m, at(600)), DeployVerdict::Failed(_)));
+    }
+
+    #[test]
+    fn after_a_cleared_failure_a_later_run_still_going_is_pending_though_the_merge_window_has_passed() {
+        let mut m = merge();
+        m.postsubmit = Some(deploying(1, "failure"));
+        let started = MERGED + 3 * WINDOW;
+        m.later_deploying = Some(RunFacts { created_at: started, ..running(3) });
+        m.after_cleared_failure = true;
+        // Long after the merge's own 120 minutes, but the fix's run has only just begun.
+        assert!(matches!(judge(&m, started + 600), DeployVerdict::Pending(_)));
+        assert!(matches!(judge(&m, started + WINDOW - 1), DeployVerdict::Pending(_)));
+        // Its own 120 minutes, from its own start.
+        let reason = failed_reason(judge(&m, started + WINDOW));
+        assert!(reason.contains("timed out") && reason.contains("https://runs/3"), "{reason}");
+    }
+
+    #[test]
+    fn a_cancelled_deploys_later_run_is_still_timed_from_the_merge() {
+        let mut m = merge();
+        m.postsubmit = Some(deploying(1, "cancelled"));
+        m.later_deploying = Some(RunFacts { created_at: MERGED + WINDOW + 50, ..running(3) });
+        let reason = failed_reason(judge(&m, at(WINDOW + 100)));
+        assert!(reason.contains("timed out"), "{reason}");
     }
 
     fn key(n: u32) -> IssueKey {
