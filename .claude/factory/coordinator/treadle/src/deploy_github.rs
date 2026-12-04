@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 use serde_json::Value;
 use treadle_core::deploy::{JobFacts, MergeFacts, RunFacts, RunStatus};
@@ -26,10 +27,39 @@ pub trait GitDiff {
 /// The real git, run in the main checkout.
 pub struct LocalGit {
     pub dir: PathBuf,
+    /// The wait between tries when git is locked by another process.
+    pub pause: Duration,
+}
+
+/// Tries a git command takes when the main checkout is locked.
+const TRIES: usize = 5;
+
+/// Runs the command again, `pause` apart, while it fails on a lock (`cannot
+/// lock ref`, `index.lock`), up to five tries; any other error returns at once.
+fn with_retries(pause: Duration, mut attempt: impl FnMut() -> Result<String, SourceError>) -> Result<String, SourceError> {
+    let mut tries = 1;
+    loop {
+        match attempt() {
+            Err(SourceError::Command(text)) if tries < TRIES && (text.contains("cannot lock ref") || text.contains("index.lock")) => {
+                tries += 1;
+                std::thread::sleep(pause);
+            }
+            other => return other,
+        }
+    }
 }
 
 impl LocalGit {
+    /// Git in `dir`, waiting a second between tries on a lock.
+    pub fn new(dir: PathBuf) -> LocalGit {
+        LocalGit { dir, pause: Duration::from_secs(1) }
+    }
+
     fn git(&self, args: &[&str]) -> Result<String, SourceError> {
+        with_retries(self.pause, || self.git_once(args))
+    }
+
+    fn git_once(&self, args: &[&str]) -> Result<String, SourceError> {
         let output = Command::new("git").arg("-C").arg(&self.dir).args(args).output().map_err(|e| SourceError::Command(format!("git cannot be run: {e}")))?;
         if !output.status.success() {
             return Err(SourceError::Command(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim())));
@@ -434,5 +464,53 @@ mod tests {
         assert_eq!(r.merged_pr_commit(7).unwrap(), Some("abc".into()));
         let (r, _) = reads(2, &[], &[(key, r#"{"state":"OPEN","sha":null,"mergedAt":null}"#)]);
         assert_eq!(r.merged_pr_commit(7).unwrap(), None);
+    }
+
+    fn lock() -> SourceError {
+        SourceError::Command("git fetch failed: fatal: cannot lock ref 'refs/remotes/origin/main'".into())
+    }
+
+    #[test]
+    fn a_lock_error_is_retried_until_it_succeeds() {
+        let mut calls = 0;
+        let out = with_retries(Duration::ZERO, || {
+            calls += 1;
+            if calls <= 2 { Err(lock()) } else { Ok("done".to_string()) }
+        });
+        assert_eq!(out.unwrap(), "done");
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn an_index_lock_error_is_retried_too() {
+        let mut calls = 0;
+        let out = with_retries(Duration::ZERO, || {
+            calls += 1;
+            if calls == 1 { Err(SourceError::Command("Unable to create '.git/index.lock': File exists".into())) } else { Ok(String::new()) }
+        });
+        assert!(out.is_ok());
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn a_lock_error_that_never_clears_is_returned_after_five_tries() {
+        let mut calls = 0;
+        let out = with_retries(Duration::ZERO, || {
+            calls += 1;
+            Err(lock())
+        });
+        assert_eq!(out, Err(lock()));
+        assert_eq!(calls, 5);
+    }
+
+    #[test]
+    fn another_error_is_returned_at_once() {
+        let mut calls = 0;
+        let out = with_retries(Duration::ZERO, || {
+            calls += 1;
+            Err(SourceError::Command("fatal: bad revision".into()))
+        });
+        assert!(out.is_err());
+        assert_eq!(calls, 1);
     }
 }
