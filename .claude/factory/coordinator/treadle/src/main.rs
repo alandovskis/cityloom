@@ -5,6 +5,7 @@ mod github;
 mod linear;
 mod projects;
 mod shadow;
+mod site;
 mod source;
 mod status;
 mod store;
