@@ -65,7 +65,7 @@ pub enum DeployVerdict {
 }
 
 /// How long after the merge a run may take to appear and finish: 120 minutes.
-const WINDOW_SECONDS: i64 = 7200;
+pub const WINDOW_SECONDS: i64 = 7200;
 
 const BUILD: &str = "Build for deploy";
 const DEPLOY: &str = "Deploy to Railway";

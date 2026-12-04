@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
-use treadle_core::deploy::{Candidate, DeployVerdict, Deployed, Group, MergeFacts, groups, judge};
+use treadle_core::deploy::{Candidate, DeployVerdict, Deployed, Group, MergeFacts, WINDOW_SECONDS, groups, judge};
 use treadle_core::facts::{IssueKey, RawIssue};
 use treadle_core::record::{Record, RecordKind};
 use treadle_core::trust::Trust;
@@ -297,14 +297,20 @@ pub fn plan_pass(r: &Reads, now: i64) -> Plan {
                 let url = match &deployed {
                     Deployed::Deployed { url, .. } | Deployed::NothingToDeploy { url } => url,
                 };
-                match site::check(r.site) {
-                    Ok(()) => Ok(deployed),
-                    // Nothing is known of a site that did not answer: try again next pass.
+                let answer = match site::check(r.site) {
+                    Ok(()) => None,
+                    Err(SiteFailure::Answered(answer)) => Some(answer),
+                    // Nothing is known of a site that did not answer: try again next
+                    // pass, until it has not answered for as long as a deploy may take.
+                    Err(SiteFailure::Unreachable(why)) if now >= facts.merged_at + WINDOW_SECONDS => Some(format!("no answer: {why}")),
                     Err(SiteFailure::Unreachable(why)) => {
                         plan.errors.push(format!("{}: the live site could not be reached ({why})", group.merge_sha));
                         continue;
                     }
-                    Err(SiteFailure::Answered(answer)) => {
+                };
+                match answer {
+                    None => Ok(deployed),
+                    Some(answer) => {
                         let quoted: Vec<String> = answer.lines().map(|l| format!("> {l}")).collect();
                         Err(format!("FAILED: the live site did not answer as it should after the deploy ({url}):\n{}", quoted.join("\n")))
                     }
@@ -731,6 +737,22 @@ mod tests {
         assert!(plan.actions.is_empty(), "{plan:?}");
         assert_eq!(plan.errors.len(), 1);
         assert!(plan.errors[0].contains(SHA) && plan.errors[0].contains("timed out"), "{plan:?}");
+    }
+
+    #[test]
+    fn a_site_that_stays_unreachable_for_120_minutes_is_a_failed_deploy_handed_back() {
+        let mut w = batch_world(deployed_run());
+        w.site = FakeSite(Err(SourceError::Transport("connection refused".into())));
+        // One second short of the window it is still a read error.
+        let plan = plan_pass(&w.reads(), MERGED_AT + 7200 - 1);
+        assert!(plan.actions.is_empty() && plan.errors.len() == 1, "{plan:?}");
+        // At the window it is a failed deploy with the error quoted.
+        let plan = plan_pass(&w.reads(), MERGED_AT + 7200);
+        assert!(plan.errors.is_empty(), "{plan:?}");
+        let [Action::HandBack { identifier, body, .. }, Action::HandBack { .. }] = plan.actions.as_slice() else { panic!("{plan:?}") };
+        assert_eq!(identifier, "CLM-11");
+        assert!(body.starts_with("**Factory \u{b7} handed back** (deploy)\nFAILED: "), "{body}");
+        assert!(body.contains("> ") && body.contains("connection refused") && body.contains(RUN), "{body}");
     }
 
     #[test]
