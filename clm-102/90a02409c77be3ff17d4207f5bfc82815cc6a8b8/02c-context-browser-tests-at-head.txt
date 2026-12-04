@@ -1,0 +1,10 @@
+$ E2E_PORT=20102 npx playwright test tests/map.spec.ts -g "the roads around the place" --project=ui
+
+Running 4 tests using 4 workers
+
+  ✓  3 [ui] › tests/map.spec.ts:569:3 › the roads around the place › the roads of the tiles the place touches are drawn as context, outside the place's box (4.3s)
+  ✓  4 [ui] › tests/map.spec.ts:590:3 › the roads around the place › the context lies under every place layer and follows the theme (5.2s)
+  ✓  2 [ui] › tests/map.spec.ts:615:3 › the roads around the place › a press on a context road is a press on nothing (5.5s)
+  ✓  1 [ui] › tests/map.spec.ts:670:3 › the roads around the place › a tile that cannot be had leaves the map without context and its places as today (6.2s)
+
+  4 passed (10.0s)

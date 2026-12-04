@@ -1,0 +1,57 @@
+$ cargo test -p cityloom_model --lib cut::tests::lines_outside
+test cut::tests::lines_outside_makes_two_lines_of_a_road_that_runs_across_the_box ... ok
+test cut::tests::lines_outside_keeps_a_road_outside_whole_in_degrees_and_gives_nothing_of_one_inside ... ok
+test cut::tests::lines_outside_cuts_a_road_crossing_the_edge_there_and_keeps_only_what_lies_outside ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 80 filtered out; finished in 0.00s
+$ cargo test -p cityloom_editor --lib map::vm::overlay::tests::no_context
+test map::vm::overlay::tests::no_context_lines_make_no_features ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4083 filtered out; finished in 0.00s
+$ cargo test -p cityloom_editor --lib map::vm::overlay::tests::the_context
+test map::vm::overlay::tests::the_context_is_plain_lines_with_no_hot_id ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4083 filtered out; finished in 0.00s
+$ cargo test -p cityloom_editor --lib map::vm::style::tests::the_context
+test map::vm::style::tests::the_context_colours_are_none_of_the_places_and_quieter_than_a_place_on_each_ground ... ok
+test map::vm::style::tests::the_context_is_a_plain_line_per_theme_on_its_own_source ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 4082 filtered out; finished in 0.00s
+$ cargo test -p cityloom_editor --lib map::vm::tests::a_press_on_nothing_with_the_context
+test map::vm::tests::a_press_on_nothing_with_the_context_shown_goes_back_to_the_city_and_opens_nothing ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4083 filtered out; finished in 0.03s
+$ cargo test -p cityloom_editor --lib map::vm::tests::context_that_arrives
+test map::vm::tests::context_that_arrives_before_the_map_is_ready_is_sent_just_after_the_places ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4083 filtered out; finished in 0.02s
+$ cargo test -p cityloom_editor --lib map::vm::tests::no_context_sends
+test map::vm::tests::no_context_sends_nothing ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4083 filtered out; finished in 0.02s
+$ cargo test -p cityloom_editor --lib map::vm::tests::the_context_changes
+test map::vm::tests::the_context_changes_neither_the_city_its_checks_its_report_its_selection_nor_storage ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4083 filtered out; finished in 0.02s
+$ cargo test -p cityloom_editor --lib map::vm::tests::the_context_is_not_sent
+test map::vm::tests::the_context_is_not_sent_again_with_the_places ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4083 filtered out; finished in 0.02s
+$ cargo test -p cityloom_editor --lib map::vm::tests::the_places_are_sent_without
+test map::vm::tests::the_places_are_sent_without_waiting_for_the_context_and_the_context_when_it_arrives ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4083 filtered out; finished in 0.02s
+$ cargo test -p cityloom_editor --lib place::loader::tests::
+test place::loader::tests::a_place_not_covered_or_an_index_not_had_gives_no_context_and_asks_nothing_more ... ok
+test place::loader::tests::the_context_asks_the_index_then_every_tile_the_box_touches_and_nothing_else ... ok
+test place::loader::tests::a_tile_that_fails_or_cannot_be_read_is_left_out_of_the_context ... ok
+test place::loader::tests::an_area_made_by_an_earlier_importer_or_before_checksums_were_is_read_again_once ... ok
+test place::loader::tests::the_context_is_given_once_every_tile_has_answered ... ok
+test place::loader::tests::the_context_is_the_roads_outside_the_box_merged_by_id_and_nothing_inside ... ok
+test place::loader::tests::an_area_is_kept_as_it_is_when_nothing_says_its_data_changed_or_it_cannot_be_checked ... ok
+test place::loader::tests::the_context_writes_nothing_and_does_not_care_whether_the_roads_are_kept ... ok
+test place::loader::tests::an_index_that_is_not_one_is_said ... ok
+test place::loader::tests::blocked_storage_is_said_and_not_taken_for_success ... ok
+test place::loader::tests::an_area_whose_tile_has_changed_is_read_again_and_keeps_the_new_checksum ... ok
+test place::loader::tests::the_default_area_is_read_like_any_other_from_its_tile ... ok
+test place::loader::tests::an_area_already_kept_is_not_read_again_while_its_tile_is_the_same ... ok
+test place::loader::tests::a_place_whose_tile_has_no_roads_in_its_box_is_said_and_not_kept ... ok
+test place::loader::tests::a_place_whose_box_reaches_another_tile_is_read_from_both_with_each_road_once ... ok
+test place::loader::tests::a_refresh_that_fails_leaves_the_roads_that_are_kept ... ok
+test place::loader::tests::a_place_in_a_tile_is_cut_out_of_that_tile_and_kept_with_its_checksum ... ok
+test place::loader::tests::a_place_no_tile_holds_is_not_covered_and_nothing_else_is_asked ... ok
+test place::loader::tests::each_thing_that_goes_wrong_with_a_tile_is_said_and_nothing_is_kept ... ok
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 4065 filtered out; finished in 0.08s
+$ cargo test -p cityloom_editor --lib shared::ports::map_tests::the_fake_mapper_records_the_context
+test shared::ports::map_tests::the_fake_mapper_records_the_context ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4083 filtered out; finished in 0.00s

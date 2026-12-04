@@ -1,0 +1,25 @@
+PASS red gate
+  new test: cityloom_editor unittests src/lib.rs::map::vm::overlay::tests::no_context_lines_make_no_features
+  new test: cityloom_editor unittests src/lib.rs::map::vm::overlay::tests::the_context_is_plain_lines_with_no_hot_id
+  new test: cityloom_editor unittests src/lib.rs::map::vm::style::tests::the_context_colours_are_none_of_the_places_and_quieter_than_a_place_on_each_ground
+  new test: cityloom_editor unittests src/lib.rs::map::vm::style::tests::the_context_is_a_plain_line_per_theme_on_its_own_source
+  new test: cityloom_editor unittests src/lib.rs::map::vm::tests::a_press_on_nothing_with_the_context_shown_goes_back_to_the_city_and_opens_nothing
+  new test: cityloom_editor unittests src/lib.rs::map::vm::tests::context_that_arrives_before_the_map_is_ready_is_sent_just_after_the_places
+  new test: cityloom_editor unittests src/lib.rs::map::vm::tests::no_context_sends_nothing
+  new test: cityloom_editor unittests src/lib.rs::map::vm::tests::the_context_changes_neither_the_city_its_checks_its_report_its_selection_nor_storage
+  new test: cityloom_editor unittests src/lib.rs::map::vm::tests::the_context_is_not_sent_again_with_the_places
+  new test: cityloom_editor unittests src/lib.rs::map::vm::tests::the_places_are_sent_without_waiting_for_the_context_and_the_context_when_it_arrives
+  new test: cityloom_editor unittests src/lib.rs::place::loader::tests::a_place_not_covered_or_an_index_not_had_gives_no_context_and_asks_nothing_more
+  new test: cityloom_editor unittests src/lib.rs::place::loader::tests::a_tile_that_fails_or_cannot_be_read_is_left_out_of_the_context
+  new test: cityloom_editor unittests src/lib.rs::place::loader::tests::the_context_asks_the_index_then_every_tile_the_box_touches_and_nothing_else
+  new test: cityloom_editor unittests src/lib.rs::place::loader::tests::the_context_is_given_once_every_tile_has_answered
+  new test: cityloom_editor unittests src/lib.rs::place::loader::tests::the_context_is_the_roads_outside_the_box_merged_by_id_and_nothing_inside
+  new test: cityloom_editor unittests src/lib.rs::place::loader::tests::the_context_writes_nothing_and_does_not_care_whether_the_roads_are_kept
+  new test: cityloom_editor unittests src/lib.rs::shared::ports::map_tests::the_fake_mapper_records_the_context
+  new test: cityloom_model unittests src/lib.rs::cut::tests::lines_outside_cuts_a_road_crossing_the_edge_there_and_keeps_only_what_lies_outside
+  new test: cityloom_model unittests src/lib.rs::cut::tests::lines_outside_keeps_a_road_outside_whole_in_degrees_and_gives_nothing_of_one_inside
+  new test: cityloom_model unittests src/lib.rs::cut::tests::lines_outside_makes_two_lines_of_a_road_that_runs_across_the_box
+  new test: map.spec.ts::the roads around the place > a press on a context road is a press on nothing::ui
+  new test: map.spec.ts::the roads around the place > a tile that cannot be had leaves the map without context and its places as today::ui
+  new test: map.spec.ts::the roads around the place > the context lies under every place layer and follows the theme::ui
+  new test: map.spec.ts::the roads around the place > the roads of the tiles the place touches are drawn as context, outside the place's box::ui
