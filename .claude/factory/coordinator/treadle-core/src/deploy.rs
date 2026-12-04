@@ -1,0 +1,350 @@
+//! Whether a merge's deploy went out: the deploy runbook's steps 2 and 3.
+
+/// How far a workflow run has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStatus {
+    Queued,
+    InProgress,
+    Completed,
+}
+
+/// One job of a run and how it ended (`None` while it has not).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobFacts {
+    pub name: String,
+    pub conclusion: Option<String>,
+}
+
+/// One workflow run. `created_at` is in epoch seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFacts {
+    pub id: u64,
+    pub url: String,
+    pub status: RunStatus,
+    pub conclusion: Option<String>,
+    pub created_at: i64,
+    pub jobs: Vec<JobFacts>,
+}
+
+/// What is known of one merge to `main`. Times are in epoch seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeFacts {
+    pub merge_sha: String,
+    pub merged_at: i64,
+    /// The merge changes `website/**`, so the Documentation workflow runs.
+    pub changes_website: bool,
+    /// The merge is documentation alone (`website/**`, `docs/**`, `*.md`,
+    /// `LICENSE*`), so no Postsubmit run starts.
+    pub docs_only: bool,
+    /// The Postsubmit run whose head is the merge commit.
+    pub postsubmit: Option<RunFacts>,
+    /// The Documentation run whose head is the merge commit.
+    pub docs: Option<RunFacts>,
+    /// The next Postsubmit run on `main` after this one whose `Build for
+    /// deploy` was not skipped.
+    pub later_deploying: Option<RunFacts>,
+    /// A person made `main` green again after this merge's own deploy failed.
+    pub after_cleared_failure: bool,
+    pub commit_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Deployed {
+    Deployed { url: String, note: Option<String> },
+    NothingToDeploy { url: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeployVerdict {
+    Pending(String),
+    /// Gone out; the live site still has to be checked.
+    Ready(Deployed),
+    Failed(String),
+}
+
+/// How long after the merge a run may take to appear and finish: 120 minutes.
+const WINDOW_SECONDS: i64 = 7200;
+
+const BUILD: &str = "Build for deploy";
+const DEPLOY: &str = "Deploy to Railway";
+const DOCS_DEPLOY: &str = "Deploy the documentation";
+
+/// The result of one merge's deploy: the runbook's steps 2 and 3, in order.
+/// `now` is in epoch seconds.
+pub fn judge(m: &MergeFacts, now: i64) -> DeployVerdict {
+    // Documentation alone outside `website/` starts no run.
+    if m.docs_only && !m.changes_website {
+        return nothing(&m.commit_url);
+    }
+
+    // A website-only merge starts no Postsubmit run; the docs run is its deploy.
+    let mut result = None;
+    if !m.docs_only {
+        match watch(m.postsubmit.as_ref(), m, now) {
+            Ok(run) => match judge_postsubmit(run, m, now) {
+                DeployVerdict::Ready(d) => result = Some(d),
+                other => return other,
+            },
+            Err(verdict) => return verdict,
+        }
+    }
+
+    if m.changes_website {
+        let run = match watch(m.docs.as_ref(), m, now) {
+            Ok(run) => run,
+            Err(verdict) => return verdict,
+        };
+        if let Some(reason) = bad_job(run, &[DOCS_DEPLOY]) {
+            return DeployVerdict::Failed(reason);
+        }
+        if !matches!(result, Some(Deployed::Deployed { .. })) {
+            // Nothing deployed from Postsubmit, but the documentation went out.
+            result = Some(Deployed::Deployed { url: run.url.clone(), note: None });
+        }
+    }
+
+    match result {
+        Some(d) => DeployVerdict::Ready(d),
+        None => nothing(&m.commit_url),
+    }
+}
+
+fn nothing(url: &str) -> DeployVerdict {
+    DeployVerdict::Ready(Deployed::NothingToDeploy { url: url.to_string() })
+}
+
+/// The run once it is completed; `Pending` or `Failed` while it is missing or
+/// going, until 120 minutes after the merge.
+fn watch<'a>(run: Option<&'a RunFacts>, m: &MergeFacts, now: i64) -> Result<&'a RunFacts, DeployVerdict> {
+    let expired = now >= m.merged_at + WINDOW_SECONDS;
+    match run {
+        None if expired => Err(DeployVerdict::Failed("no run".into())),
+        None => Err(DeployVerdict::Pending("no run yet".into())),
+        Some(r) if r.status != RunStatus::Completed && expired => Err(DeployVerdict::Failed(format!("timed out, {}", r.url))),
+        Some(r) if r.status != RunStatus::Completed => Err(DeployVerdict::Pending(format!("running, {}", r.url))),
+        Some(r) => Ok(r),
+    }
+}
+
+fn conclusion_of(job: &JobFacts) -> Option<&str> {
+    job.conclusion.as_deref()
+}
+
+fn is_success(run: &RunFacts) -> bool {
+    run.jobs.iter().all(|j| conclusion_of(j) == Some("success"))
+}
+
+/// Only `Build for deploy` and `Deploy to Railway` skipped, the rest `success`.
+fn is_nothing_to_deploy(run: &RunFacts) -> bool {
+    let skipped = |j: &JobFacts| j.name == BUILD || j.name == DEPLOY;
+    run.jobs.iter().any(skipped) && run.jobs.iter().all(|j| conclusion_of(j) == Some(if skipped(j) { "skipped" } else { "success" }))
+}
+
+fn job_conclusion<'a>(run: &'a RunFacts, name: &str) -> Option<&'a str> {
+    run.jobs.iter().find(|j| j.name == name).and_then(conclusion_of)
+}
+
+/// The reason a completed run is not a success: its first job that did not
+/// succeed (a `skipped` one only when it is among `required`).
+fn bad_job(run: &RunFacts, required: &[&str]) -> Option<String> {
+    let bad = run.jobs.iter().find(|j| match conclusion_of(j) {
+        Some("success") => false,
+        Some("skipped") => required.contains(&j.name.as_str()),
+        _ => true,
+    });
+    if let Some(j) = bad {
+        return Some(format!("{}: {}, {}", j.name, conclusion_of(j).unwrap_or("no conclusion"), run.url));
+    }
+    if required.iter().any(|name| job_conclusion(run, name).is_none()) {
+        return Some(format!("{}: not run, {}", required[0], run.url));
+    }
+    None
+}
+
+fn judge_postsubmit(run: &RunFacts, m: &MergeFacts, now: i64) -> DeployVerdict {
+    if is_success(run) {
+        return DeployVerdict::Ready(Deployed::Deployed { url: run.url.clone(), note: None });
+    }
+    if is_nothing_to_deploy(run) {
+        return nothing(&run.url);
+    }
+    let cancelled = job_conclusion(run, DEPLOY) == Some("cancelled");
+    if cancelled || m.after_cleared_failure {
+        if let Some(later) = m.later_deploying.as_ref() {
+            let why = if cancelled { format!("{DEPLOY} cancelled") } else { bad_job(run, &[]).unwrap_or_else(|| "did not succeed".into()) };
+            return judge_later(later, run, &why, m, now);
+        }
+    }
+    DeployVerdict::Failed(bad_job(run, &[]).unwrap_or_else(|| format!("run: unsuccessful, {}", run.url)))
+}
+
+/// A later run that carries this merge too: its result is the merge's, naming
+/// both runs.
+fn judge_later(later: &RunFacts, own: &RunFacts, why: &str, m: &MergeFacts, now: i64) -> DeployVerdict {
+    let later = match watch(Some(later), m, now) {
+        Ok(run) => run,
+        Err(verdict) => return verdict,
+    };
+    if let Some(reason) = bad_job(later, &[BUILD, DEPLOY]) {
+        return DeployVerdict::Failed(format!("{reason} (own run {}: {why})", own.url));
+    }
+    DeployVerdict::Ready(Deployed::Deployed { url: later.url.clone(), note: Some(format!("deployed with the run {} (own run {}: {why})", later.url, own.url)) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MERGED: i64 = 1_000_000;
+    const WINDOW: i64 = 7200;
+
+    fn job(name: &str, conclusion: &str) -> JobFacts {
+        JobFacts { name: name.into(), conclusion: Some(conclusion.into()) }
+    }
+
+    fn run(id: u64, jobs: Vec<JobFacts>) -> RunFacts {
+        let ok = jobs.iter().all(|j| j.conclusion.as_deref() != Some("failure"));
+        RunFacts {
+            id,
+            url: format!("https://runs/{id}"),
+            status: RunStatus::Completed,
+            conclusion: Some(if ok { "success" } else { "failure" }.into()),
+            created_at: MERGED + 60,
+            jobs,
+        }
+    }
+
+    fn deploying(id: u64, deploy: &str) -> RunFacts {
+        run(id, vec![job("Changes", "success"), job("Build for deploy", "success"), job("Deploy to Railway", deploy)])
+    }
+
+    fn running(id: u64) -> RunFacts {
+        RunFacts { status: RunStatus::InProgress, conclusion: None, jobs: vec![], ..run(id, vec![]) }
+    }
+
+    fn merge() -> MergeFacts {
+        MergeFacts {
+            merge_sha: "abc".into(),
+            merged_at: MERGED,
+            changes_website: false,
+            docs_only: false,
+            postsubmit: Some(deploying(1, "success")),
+            docs: None,
+            later_deploying: None,
+            after_cleared_failure: false,
+            commit_url: "https://commit/abc".into(),
+        }
+    }
+
+    fn at(offset: i64) -> i64 {
+        MERGED + offset
+    }
+
+    fn failed_reason(v: DeployVerdict) -> String {
+        match v {
+            DeployVerdict::Failed(r) => r,
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn all_jobs_success_is_deployed() {
+        assert_eq!(judge(&merge(), at(600)), DeployVerdict::Ready(Deployed::Deployed { url: "https://runs/1".into(), note: None }));
+    }
+
+    #[test]
+    fn build_and_deploy_skipped_is_nothing_to_deploy() {
+        let mut m = merge();
+        m.postsubmit = Some(run(1, vec![job("Changes", "success"), job("Build for deploy", "skipped"), job("Deploy to Railway", "skipped")]));
+        assert_eq!(judge(&m, at(600)), DeployVerdict::Ready(Deployed::NothingToDeploy { url: "https://runs/1".into() }));
+    }
+
+    #[test]
+    fn a_failed_job_names_the_job_and_the_run_url() {
+        let mut m = merge();
+        m.postsubmit = Some(deploying(1, "failure"));
+        let reason = failed_reason(judge(&m, at(600)));
+        assert_eq!(reason, "Deploy to Railway: failure, https://runs/1");
+    }
+
+    #[test]
+    fn a_cancelled_deploy_follows_the_later_run_and_names_both() {
+        let mut m = merge();
+        m.postsubmit = Some(deploying(1, "cancelled"));
+        m.later_deploying = Some(deploying(2, "success"));
+        match judge(&m, at(600)) {
+            DeployVerdict::Ready(Deployed::Deployed { url, note: Some(note) }) => {
+                assert_eq!(url, "https://runs/2");
+                assert!(note.contains("https://runs/1") && note.contains("https://runs/2"), "{note}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failed_later_run_is_a_failed_deploy() {
+        let mut m = merge();
+        m.postsubmit = Some(deploying(1, "cancelled"));
+        m.later_deploying = Some(deploying(2, "failure"));
+        let reason = failed_reason(judge(&m, at(600)));
+        assert!(reason.contains("Deploy to Railway") && reason.contains("https://runs/2"), "{reason}");
+    }
+
+    #[test]
+    fn no_run_within_120_minutes_is_pending_and_after_is_no_run() {
+        let mut m = merge();
+        m.postsubmit = None;
+        assert!(matches!(judge(&m, at(WINDOW - 1)), DeployVerdict::Pending(_)));
+        let reason = failed_reason(judge(&m, at(WINDOW)));
+        assert!(reason.contains("no run"), "{reason}");
+    }
+
+    #[test]
+    fn a_run_still_going_is_pending_until_120_minutes_then_timed_out() {
+        let mut m = merge();
+        m.postsubmit = Some(running(1));
+        assert!(matches!(judge(&m, at(WINDOW - 1)), DeployVerdict::Pending(_)));
+        let reason = failed_reason(judge(&m, at(WINDOW)));
+        assert!(reason.contains("timed out") && reason.contains("https://runs/1"), "{reason}");
+    }
+
+    #[test]
+    fn docs_alone_outside_website_has_no_run_and_is_nothing_to_deploy_at_the_commit_url() {
+        let mut m = merge();
+        m.docs_only = true;
+        m.postsubmit = None;
+        assert_eq!(judge(&m, at(10)), DeployVerdict::Ready(Deployed::NothingToDeploy { url: "https://commit/abc".into() }));
+    }
+
+    #[test]
+    fn a_website_change_also_needs_the_docs_deploy_job_to_succeed() {
+        let mut m = merge();
+        m.changes_website = true;
+        m.docs = None;
+        assert!(matches!(judge(&m, at(600)), DeployVerdict::Pending(_)));
+        m.docs = Some(running(5));
+        assert!(matches!(judge(&m, at(600)), DeployVerdict::Pending(_)));
+        m.docs = Some(run(5, vec![job("Deploy the documentation", "failure")]));
+        let reason = failed_reason(judge(&m, at(600)));
+        assert!(reason.contains("Deploy the documentation") && reason.contains("https://runs/5"), "{reason}");
+        m.docs = Some(run(5, vec![job("Deploy the documentation", "success")]));
+        assert_eq!(judge(&m, at(600)), DeployVerdict::Ready(Deployed::Deployed { url: "https://runs/1".into(), note: None }));
+    }
+
+    #[test]
+    fn after_a_cleared_failure_the_newest_later_run_is_taken_when_this_runs_failed() {
+        let mut m = merge();
+        m.postsubmit = Some(deploying(1, "failure"));
+        m.later_deploying = Some(deploying(3, "success"));
+        m.after_cleared_failure = true;
+        match judge(&m, at(600)) {
+            DeployVerdict::Ready(Deployed::Deployed { url, note: Some(note) }) => {
+                assert_eq!(url, "https://runs/3");
+                assert!(note.contains("https://runs/1") && note.contains("https://runs/3"), "{note}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        m.after_cleared_failure = false;
+        assert!(matches!(judge(&m, at(600)), DeployVerdict::Failed(_)));
+    }
+}
