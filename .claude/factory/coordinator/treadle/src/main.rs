@@ -11,6 +11,7 @@ mod status;
 mod store;
 #[cfg(test)]
 mod testutil;
+mod write;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

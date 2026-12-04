@@ -1,4 +1,5 @@
-//! Linear, read through its GraphQL API with a read-only key.
+//! Linear, through its GraphQL API. The read methods use a read-only key; the
+//! write methods (see `write.rs`) need a key with write access.
 
 use std::time::Duration;
 
@@ -35,7 +36,7 @@ impl LinearClient {
         self
     }
 
-    fn query(&self, query: &str, variables: Value) -> Result<Value, SourceError> {
+    pub(crate) fn query(&self, query: &str, variables: Value) -> Result<Value, SourceError> {
         // A personal API key is sent as it is, without `Bearer`.
         let mut response =
             self.agent.post(&self.base_url).header("Authorization", self.token.expose()).send_json(json!({ "query": query, "variables": variables })).map_err(
