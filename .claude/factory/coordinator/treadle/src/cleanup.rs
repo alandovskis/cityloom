@@ -3,9 +3,6 @@
 //! repository's refs and worktrees, so they take git's turn: a lock error is
 //! waited out and retried, not handed back.
 
-// The deploy loop that uses this arrives with a later task.
-#![allow(dead_code)]
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;

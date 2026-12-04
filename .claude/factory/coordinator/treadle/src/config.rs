@@ -21,6 +21,14 @@ pub struct Config {
     pub caps_awaiting_approval: u32,
     pub rounds_accept: u32,
     pub worktrees: PathBuf,
+    /// The repository's main checkout (the `--root`), where git's worktrees and branches are managed.
+    pub main_checkout: PathBuf,
+    /// `linear.states.done`.
+    pub done_state: String,
+    /// `linear.labels.feasible`.
+    pub feasible_label: String,
+    /// `linear.labels.deployFailed`.
+    pub deploy_failed_label: String,
     pub projects: Vec<ProjectConfig>,
     pub db_path: PathBuf,
     pub linear_token_file: PathBuf,
@@ -114,13 +122,17 @@ pub fn load(root: &Path, treadle_toml: &Path) -> Result<Config, Vec<String>> {
     let working = text(f, "linear.states.working", &mut problems);
     let review = text(f, "linear.states.review", &mut problems);
     let done = text(f, "linear.states.done", &mut problems);
+    let done_state = done.clone();
     let mut closed = vec![done];
     for extra in ["Canceled", "Duplicate"] {
         if !closed.iter().any(|c| c == extra) {
             closed.push(extra.to_string());
         }
     }
-    let wait_labels = ["needsReview", "needsSetup", "deployFailed", "blocked"].iter().map(|k| text(f, &format!("linear.labels.{k}"), &mut problems)).collect();
+    let wait_labels: Vec<String> =
+        ["needsReview", "needsSetup", "deployFailed", "blocked"].iter().map(|k| text(f, &format!("linear.labels.{k}"), &mut problems)).collect();
+    let deploy_failed_label = wait_labels.get(2).cloned().unwrap_or_default();
+    let feasible_label = text(f, "linear.labels.feasible", &mut problems);
     let repo = text(f, "github.repo", &mut problems);
     let worktrees = text(f, "worktrees", &mut problems);
     let caps_in_flight = count(f, "caps.inFlight", &mut problems);
@@ -199,6 +211,10 @@ pub fn load(root: &Path, treadle_toml: &Path) -> Result<Config, Vec<String>> {
         caps_awaiting_approval,
         rounds_accept,
         worktrees: root.join(worktrees),
+        main_checkout: root.to_path_buf(),
+        done_state,
+        feasible_label,
+        deploy_failed_label,
         projects,
         db_path,
         linear_token_file,
@@ -301,6 +317,28 @@ mod tests {
         assert_eq!(cfg.place.wait_labels.len(), 4);
         assert_eq!(cfg.allowed_authors, ["alex"]);
         assert_eq!(cfg.projects[0].linear_project_id, "p1");
+    }
+
+    #[test]
+    fn the_deploy_loops_names_come_from_the_factory_config() {
+        let (dir, token) = setup();
+        let toml = toml_for(dir.path(), &good_toml(&token));
+        let cfg = load(dir.path(), &toml).expect("loads");
+        assert_eq!(cfg.done_state, "Done");
+        assert_eq!(cfg.place.working, "In Progress");
+        assert_eq!(cfg.feasible_label, "feasible");
+        assert_eq!(cfg.deploy_failed_label, "deploy-failed");
+        assert_eq!(cfg.main_checkout, dir.path());
+    }
+
+    #[test]
+    fn a_missing_feasible_label_is_a_problem() {
+        let (dir, token) = setup();
+        let factory = dir.path().join(".claude/factory/config.json");
+        fs::write(&factory, FIXTURE.replace("\"feasible\": \"feasible\",", "")).unwrap();
+        let toml = toml_for(dir.path(), &good_toml(&token));
+        let problems = load(dir.path(), &toml).unwrap_err();
+        assert!(problems.iter().any(|p| p.contains("linear.labels.feasible")), "{problems:?}");
     }
 
     #[test]

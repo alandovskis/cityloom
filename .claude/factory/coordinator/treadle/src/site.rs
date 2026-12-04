@@ -1,7 +1,6 @@
 //! The live site, probed after a deploy: `/` answers 200, `/api/me` answers
 //! 401 (accounts on, nobody signed in) or 503 with `account-unavailable`
 //! (accounts off).
-#![allow(dead_code)]
 
 use std::time::Duration;
 
@@ -14,12 +13,16 @@ pub trait SiteProbe {
     fn me(&self) -> Result<(u16, String), SourceError>;
 }
 
+// The CLI that builds this arrives with Task 8.
+#[allow(dead_code)]
 #[derive(Debug)]
 pub struct Site {
     base: String,
     agent: ureq::Agent,
 }
 
+// The CLI that builds this arrives with Task 8.
+#[allow(dead_code)]
 impl Site {
     /// `base` is the site's URL without a trailing slash.
     pub fn new(base: String) -> Site {

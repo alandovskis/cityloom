@@ -1,9 +1,6 @@
 //! A merge's facts read from GitHub and git: the deploy runbook's steps 1 to 3
 //! (`.claude/agents/deploy.md`) and `factory-deploy` section 1 step 3.
 
-// The deploy loop that uses these arrives with a later task.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -27,12 +24,16 @@ pub trait GitDiff {
 }
 
 /// The real git, run in the main checkout.
+// The CLI that builds this arrives with Task 8.
+#[allow(dead_code)]
 pub struct LocalGit {
     pub dir: PathBuf,
     /// The wait between tries when git is locked by another process.
     pub pause: Duration,
 }
 
+// The CLI that builds this arrives with Task 8.
+#[allow(dead_code)]
 impl LocalGit {
     /// Git in `dir`, waiting a second between tries on a lock.
     pub fn new(dir: PathBuf) -> LocalGit {
@@ -62,18 +63,26 @@ fn check_sha(sha: &str) -> Result<(), SourceError> {
     }
 }
 
+// The CLI that builds LocalGit arrives with Task 8.
+#[allow(dead_code)]
 fn args(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|p| p.to_string()).collect()
 }
 
+// The CLI that builds LocalGit arrives with Task 8.
+#[allow(dead_code)]
 fn fetch_args() -> Vec<String> {
     args(&["fetch", "-q", "origin", "main"])
 }
 
+// The CLI that builds LocalGit arrives with Task 8.
+#[allow(dead_code)]
 fn parents_args(merge: &str) -> Vec<String> {
     args(&["rev-list", "--parents", "-n", "1", "--end-of-options", merge])
 }
 
+// The CLI that builds LocalGit arrives with Task 8.
+#[allow(dead_code)]
 fn diff_args(merge: &str) -> Vec<String> {
     args(&["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "--end-of-options", &format!("{merge}^1"), merge])
 }
@@ -97,6 +106,13 @@ impl GitDiff for LocalGit {
     }
 }
 
+/// A merged PR's merge commit and merge time (epoch seconds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedPr {
+    pub sha: String,
+    pub merged_at: i64,
+}
+
 pub struct DeployReads<R: GhRunner, G: GitDiff> {
     repo: String,
     runner: R,
@@ -106,6 +122,8 @@ pub struct DeployReads<R: GhRunner, G: GitDiff> {
 const BUILD: &str = "Build for deploy";
 
 impl<R: GhRunner, G: GitDiff> DeployReads<R, G> {
+    // The CLI that builds this arrives with Task 8.
+    #[allow(dead_code)]
     pub fn new(repo: String, runner: R, git: G) -> DeployReads<R, G> {
         DeployReads { repo, runner, git }
     }
@@ -115,8 +133,8 @@ impl<R: GhRunner, G: GitDiff> DeployReads<R, G> {
         self.runner.run(&args)
     }
 
-    /// The merge commit of the PR, `None` unless it is `MERGED`.
-    pub fn merged_pr_commit(&self, pr: u64) -> Result<Option<String>, SourceError> {
+    /// The merge commit and merge time of the PR, `None` unless it is `MERGED`.
+    pub fn merged_pr(&self, pr: u64) -> Result<Option<MergedPr>, SourceError> {
         let text = self.gh(&[
             "pr",
             "view",
@@ -132,10 +150,12 @@ impl<R: GhRunner, G: GitDiff> DeployReads<R, G> {
         if v.get("state").and_then(Value::as_str) != Some("MERGED") {
             return Ok(None);
         }
-        match v.get("sha").and_then(Value::as_str) {
-            Some(sha) if !sha.is_empty() => Ok(Some(sha.to_string())),
-            _ => Err(SourceError::Malformed(format!("merged PR #{pr} has no merge commit"))),
-        }
+        let sha = match v.get("sha").and_then(Value::as_str) {
+            Some(sha) if !sha.is_empty() => sha.to_string(),
+            _ => return Err(SourceError::Malformed(format!("merged PR #{pr} has no merge commit"))),
+        };
+        let merged_at = v.get("mergedAt").and_then(Value::as_str).ok_or_else(|| SourceError::Malformed(format!("merged PR #{pr} has no merge time")))?;
+        Ok(Some(MergedPr { sha, merged_at: parse_time(merged_at)? }))
     }
 
     /// For each PR an integration PR lists: that integration PR. Only a PR
@@ -496,12 +516,12 @@ mod tests {
     }
 
     #[test]
-    fn a_merged_pr_gives_its_commit_and_an_open_one_none() {
+    fn a_merged_pr_gives_its_commit_and_time_and_an_open_one_none() {
         let key = "pr view 7 --repo o/r --json state,mergeCommit,mergedAt --jq {state, sha: .mergeCommit.oid, mergedAt}";
         let (r, _) = reads(2, &[], &[(key, r#"{"state":"MERGED","sha":"abc","mergedAt":"2026-12-01T10:00:00Z"}"#)]);
-        assert_eq!(r.merged_pr_commit(7).unwrap(), Some("abc".into()));
+        assert_eq!(r.merged_pr(7).unwrap(), Some(MergedPr { sha: "abc".into(), merged_at: 1_796_119_200 }));
         let (r, _) = reads(2, &[], &[(key, r#"{"state":"OPEN","sha":null,"mergedAt":null}"#)]);
-        assert_eq!(r.merged_pr_commit(7).unwrap(), None);
+        assert_eq!(r.merged_pr(7).unwrap(), None);
     }
 
     fn lock() -> SourceError {
@@ -627,7 +647,14 @@ mod tests {
     fn a_merged_pr_without_a_sha_is_an_error() {
         let key = "pr view 7 --repo o/r --json state,mergeCommit,mergedAt --jq {state, sha: .mergeCommit.oid, mergedAt}";
         let (r, _) = reads(2, &[], &[(key, r#"{"state":"MERGED","sha":null,"mergedAt":"2026-12-01T10:00:00Z"}"#)]);
-        assert!(r.merged_pr_commit(7).is_err());
+        assert!(r.merged_pr(7).is_err());
+    }
+
+    #[test]
+    fn a_merged_pr_without_a_merge_time_is_an_error() {
+        let key = "pr view 7 --repo o/r --json state,mergeCommit,mergedAt --jq {state, sha: .mergeCommit.oid, mergedAt}";
+        let (r, _) = reads(2, &[], &[(key, r#"{"state":"MERGED","sha":"abc","mergedAt":null}"#)]);
+        assert!(r.merged_pr(7).is_err());
     }
 
     #[test]

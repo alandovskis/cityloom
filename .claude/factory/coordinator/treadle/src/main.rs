@@ -1,6 +1,7 @@
 mod cleanup;
 mod config;
 mod deploy_github;
+mod deploy_pass;
 mod gitfacts;
 mod github;
 mod linear;

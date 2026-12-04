@@ -1,7 +1,5 @@
 //! Treadle's write path to Linear: comments, states and labels.
 
-#![allow(dead_code)] // Used from Task 7.
-
 use serde_json::{Value, json};
 
 use crate::linear::LinearClient;
