@@ -75,36 +75,20 @@ pub fn check(p: &dyn SiteProbe) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
+    use crate::testutil::serve_http;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
     /// A local server: `handler(path)` gives (status, body); every request's
     /// `User-Agent` is pushed to `agents`. Returns the base URL.
     fn serve(agents: Arc<Mutex<Vec<String>>>, handler: impl Fn(&str) -> (u16, String) + Send + 'static) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut first = String::new();
-                reader.read_line(&mut first).unwrap_or(0);
-                let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-                        break;
-                    }
-                    if line.to_ascii_lowercase().starts_with("user-agent:") {
-                        agents.lock().unwrap().push(line["user-agent:".len()..].trim().to_string());
-                    }
-                }
-                let (status, answer) = handler(&path);
-                let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+        serve_http(move |r| {
+            let agent = r.header("user-agent");
+            if !agent.is_empty() {
+                agents.lock().unwrap().push(agent.to_string());
             }
-        });
-        url
+            handler(&r.path)
+        })
     }
 
     fn site(handler: impl Fn(&str) -> (u16, String) + Send + 'static) -> Site {
