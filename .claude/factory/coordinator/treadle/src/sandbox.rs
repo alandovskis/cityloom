@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -107,24 +108,50 @@ impl CommandRunner for Process {
             let _ = child.wait();
             return Err(SandboxError::TimedOut);
         };
-        if let Some(writer) = writer {
-            let _ = writer.join();
+        // The program is gone, but a child of it may still hold a pipe open. Wait a
+        // little for the ends, then keep what was read and stop the leftovers.
+        let drain_deadline = Instant::now() + DRAIN_GRACE;
+        let (stdout, out_done) = (stdout.bytes, stdout.done);
+        let (stderr, err_done) = (stderr.bytes, stderr.done);
+        let finished = [out_done, err_done].iter().all(|done| done.recv_timeout(drain_deadline.saturating_duration_since(Instant::now())).is_ok());
+        if !finished {
+            // SAFETY: kill(2) on the group this call created; no memory is touched.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
-        let text = |reader: thread::JoinHandle<Vec<u8>>| String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
+        drop(writer);
+        let text = |bytes: Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&bytes.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
         // A signal gives no code; -1 keeps it distinct from a command's own statuses.
         Ok(ExecOutput { status: status.code().unwrap_or(-1), stdout: text(stdout), stderr: text(stderr) })
     }
 }
 
+/// How long after the program exits its output pipes may stay open.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// A pipe being read on a thread: what has arrived so far, and a signal at its end.
+struct Drain {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
 /// Reads a pipe to its end on a thread.
-fn drain<T: Read + Send + 'static>(pipe: Option<T>) -> thread::JoinHandle<Vec<u8>> {
+fn drain<T: Read + Send + 'static>(pipe: Option<T>) -> Drain {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let (sender, done) = mpsc::channel();
+    let shared = Arc::clone(&bytes);
     thread::spawn(move || {
-        let mut bytes = Vec::new();
         if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                shared.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+            }
         }
-        bytes
-    })
+        let _ = sender.send(());
+    });
+    Drain { bytes, done }
 }
 
 /// The longest `sbx create` may take (it may pull an image); `ls` and `rm` are quick.
@@ -133,6 +160,12 @@ const QUICK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `sbx` exits 125 when it could not run the command, for example no such sandbox.
 const SBX_COULD_NOT_RUN: i32 = 125;
+
+/// What a failed `sbx` verb says: the verb, its status and (trimmed) stderr.
+fn failure(verb: &str, output: &ExecOutput) -> String {
+    let stderr = output.stderr.trim();
+    if stderr.is_empty() { format!("sbx {verb} exited {}", output.status) } else { format!("sbx {verb} exited {}: {stderr}", output.status) }
+}
 
 pub struct Sbx<R: CommandRunner> {
     runner: R,
@@ -151,7 +184,7 @@ impl<R: CommandRunner> Sbx<R> {
     /// Runs an `sbx` verb that has no answer but success.
     fn succeeds(&self, args: &[&str], timeout: Duration) -> Result<(), SandboxError> {
         let output = self.sbx(args, timeout)?;
-        if output.status == 0 { Ok(()) } else { Err(SandboxError::Failed(output.stderr.trim().to_string())) }
+        if output.status == 0 { Ok(()) } else { Err(SandboxError::Failed(failure(args[0], &output))) }
     }
 }
 
@@ -211,17 +244,29 @@ impl<R: CommandRunner> Sandbox for Sbx<R> {
     }
 
     fn remove(&self, name: &str) -> Result<(), SandboxError> {
-        let Err(SandboxError::Failed(why)) = self.succeeds(&["rm", "--force", name], QUICK_TIMEOUT) else { return Ok(()) };
+        let error = match self.succeeds(&["rm", "--force", name], QUICK_TIMEOUT) {
+            Ok(()) => return Ok(()),
+            Err(error @ (SandboxError::Failed(_) | SandboxError::TimedOut)) => error,
+            Err(other) => return Err(other),
+        };
         // sbx has no stable "not found" text; ask the listing instead of guessing at it.
-        if self.list_named(name)?.iter().any(|n| n == name) { Err(SandboxError::Failed(why)) } else { Ok(()) }
+        // A removal that failed or hung is a removal only if the sandbox is gone.
+        if self.list_named(name)?.iter().any(|n| n == name) { Err(error) } else { Ok(()) }
     }
 
     fn list_named(&self, prefix: &str) -> Result<Vec<String>, SandboxError> {
         let output = self.sbx(&["ls", "--format", "json"], QUICK_TIMEOUT)?;
         if output.status != 0 {
-            return Err(SandboxError::Failed(output.stderr.trim().to_string()));
+            return Err(SandboxError::Failed(failure("ls", &output)));
         }
-        let listing: Vec<serde_json::Value> = serde_json::from_str(&output.stdout).map_err(|e| SandboxError::Failed(format!("sbx ls gave no listing: {e}")))?;
+        // No sandboxes may print nothing or `null` rather than `[]`.
+        let listing: Vec<serde_json::Value> = if output.stdout.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str::<Option<Vec<_>>>(&output.stdout)
+                .map_err(|e| SandboxError::Failed(format!("sbx ls gave no listing: {e}")))?
+                .unwrap_or_default()
+        };
         Ok(listing.iter().filter_map(|s| s["name"].as_str()).filter(|n| n.starts_with(prefix)).map(str::to_string).collect())
     }
 }
@@ -305,7 +350,7 @@ mod tests {
     fn a_failing_create_is_failed_with_the_error_text() {
         let fake = Fake::new(vec![out(1, "", "no space\n")]);
         let spec = SandboxSpec { name: "n".into(), source_repo: "/r".into(), cpus: 1, memory: "1g".into() };
-        assert_eq!(Sbx::new(&fake).create(&spec), Err(SandboxError::Failed("no space".into())));
+        assert_eq!(Sbx::new(&fake).create(&spec), Err(SandboxError::Failed("sbx create exited 1: no space".into())));
     }
 
     #[test]
@@ -358,7 +403,30 @@ mod tests {
     #[test]
     fn remove_that_fails_while_the_sandbox_exists_is_failed() {
         let fake = Fake::new(vec![out(1, "", "in use"), out(0, LISTING, "")]);
-        assert_eq!(Sbx::new(&fake).remove("p0-claude"), Err(SandboxError::Failed("in use".into())));
+        assert_eq!(Sbx::new(&fake).remove("p0-claude"), Err(SandboxError::Failed("sbx rm exited 1: in use".into())));
+    }
+
+    #[test]
+    fn remove_that_times_out_is_ok_only_if_the_sandbox_is_gone() {
+        let fake = Fake::new(vec![Err(SandboxError::TimedOut), out(0, LISTING, "")]);
+        assert_eq!(Sbx::new(&fake).remove("p0-claude"), Err(SandboxError::TimedOut));
+        let fake = Fake::new(vec![Err(SandboxError::TimedOut), out(0, "[]", "")]);
+        assert_eq!(Sbx::new(&fake).remove("p0-claude"), Ok(()));
+    }
+
+    #[test]
+    fn list_named_takes_null_or_nothing_as_an_empty_list() {
+        for text in ["null", "", "  \n"] {
+            let fake = Fake::new(vec![out(0, text, "")]);
+            assert_eq!(Sbx::new(&fake).list_named("t").unwrap(), Vec::<String>::new(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_failure_names_the_verb_and_status_even_without_stderr() {
+        let spec = SandboxSpec { name: "n".into(), source_repo: "/r".into(), cpus: 1, memory: "1g".into() };
+        assert_eq!(Sbx::new(&Fake::new(vec![out(2, "", "")])).create(&spec), Err(SandboxError::Failed("sbx create exited 2".into())));
+        assert_eq!(Sbx::new(&Fake::new(vec![out(2, "", " bad\n")])).create(&spec), Err(SandboxError::Failed("sbx create exited 2: bad".into())));
     }
 
     #[test]
@@ -394,6 +462,14 @@ mod tests {
         // The shell's child holds the pipes open; the group kill must reach it.
         let result = Process.run("sh", &strings(&["-c", "sleep 30 & sleep 30"]), None, Duration::from_millis(300));
         assert_eq!(result, Err(SandboxError::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn process_returns_when_a_child_keeps_the_pipes_open_after_the_program_exits() {
+        let started = Instant::now();
+        let result = Process.run("sh", &strings(&["-c", "sleep 30 & echo hi"]), None, Duration::from_secs(20)).unwrap();
+        assert_eq!((result.status, result.stdout.as_str()), (0, "hi\n"));
         assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
     }
 
