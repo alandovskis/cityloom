@@ -95,14 +95,24 @@ fn station_name(station: Station) -> String {
     format!("{station:?}").to_lowercase()
 }
 
-/// `treadle-<station>-<id>-<nonce fragment>`, all `[a-z0-9-]`; two runs never share one because the nonce is random.
-fn sandbox_name(station: Station, identifier: &str, nonce: &str) -> Result<String, String> {
-    let name = format!("{SANDBOX_PREFIX}{}-{}-{}", station_name(station), identifier.to_lowercase(), &nonce[..nonce.len().min(8)]);
-    if name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-        Ok(name)
-    } else {
-        Err(format!("the issue identifier {identifier:?} cannot be part of a sandbox name"))
+/// `treadle-<station>-<startEpochSecs>-<fragment>`, all `[a-z0-9-]`. The start time lets a later sweep tell an old
+/// sandbox from a live one; `fragment` comes from its own random draw (not the run's marker nonce, which must stay
+/// unguessable) and keeps two runs that start in the same second apart.
+fn sandbox_name(station: Station, started_at: i64, fragment: &str) -> Result<String, String> {
+    if started_at < 0 || fragment.is_empty() || !fragment.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("a sandbox name needs a non-negative start time and a hex fragment".to_string());
     }
+    Ok(format!("{SANDBOX_PREFIX}{}-{started_at}-{}", station_name(station), &fragment[..fragment.len().min(8)]))
+}
+
+/// The start time inside a name made by `sandbox_name`; `None` for any other `treadle-` name.
+fn started_at_of(name: &str) -> Option<i64> {
+    let mut parts = name.strip_prefix(SANDBOX_PREFIX)?.splitn(3, '-');
+    let (_station, epoch, fragment) = (parts.next()?, parts.next()?, parts.next()?);
+    if fragment.is_empty() || !epoch.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    epoch.parse().ok()
 }
 
 type Validator = fn(&Value) -> Result<(), String>;
@@ -157,13 +167,16 @@ struct Body {
     result: Option<Value>,
     model: Option<String>,
     denials: Vec<String>,
-    /// Things that happened on the way and are worth a line in `detail` (a stop signal, a removal error).
+    /// The attempt row's `detail`: a fixed phrase and small facts only, never text a model or the sandbox wrote. The
+    /// outcome's reason (redacted, clipped) goes to the caller, not to the database.
+    detail: String,
+    /// More fixed phrases (a stop signal, a removal error).
     notes: Vec<String>,
 }
 
 impl Body {
-    fn failed(reason: impl Into<String>) -> Body {
-        Body { outcome: Outcome::Failed { reason: reason.into() }, result: None, model: None, denials: Vec::new(), notes: Vec::new() }
+    fn failed(reason: impl Into<String>, detail: impl Into<String>) -> Body {
+        Body { outcome: Outcome::Failed { reason: reason.into() }, result: None, model: None, denials: Vec::new(), detail: detail.into(), notes: Vec::new() }
     }
 }
 
@@ -183,17 +196,16 @@ fn run_with(
 ) -> StationRun {
     let started_at = now();
     // Everything that can fail before a sandbox exists is checked first, so a bad request costs no sandbox.
-    let prepared = prepare(cfg, job);
-    let (name, body) = match prepared {
-        Err(reason) => (String::new(), Body::failed(reason)),
+    let (name, body) = match prepare(cfg, job, started_at) {
+        Err(reason) => (String::new(), Body::failed(reason, "the run could not be prepared")),
         Ok((name, command, check)) => {
             // Armed before `create`: a create that failed half-way may have left a sandbox behind.
             let mut guard = Guard { sandbox, name: name.clone(), armed: true };
             let mut body = catch_unwind(AssertUnwindSafe(|| execute(sandbox, cfg, job, &name, &command, check, parse)))
                 // The panic's text may quote the model's output, so it is not kept.
-                .unwrap_or_else(|_| Body::failed("internal error while running the station"));
-            if let Some(error) = guard.remove() {
-                body.notes.push(format!("sandbox removal failed: {}", clip(&error, job.secrets)));
+                .unwrap_or_else(|_| Body::failed("internal error while running the station", "internal error"));
+            if guard.remove().is_some() {
+                body.notes.push("sandbox removal failed".to_string());
             }
             (name, body)
         }
@@ -202,13 +214,21 @@ fn run_with(
 }
 
 /// The sandbox name, the command and the validator for a run, or why it cannot run.
-fn prepare(cfg: &RunnerConfig, job: &StationJob) -> Result<(String, StationCommand, Validator), String> {
+fn prepare(cfg: &RunnerConfig, job: &StationJob, started_at: i64) -> Result<(String, StationCommand, Validator), String> {
     let check = validator(job.station).ok_or_else(|| format!("no validator for the {} station", station_name(job.station)))?;
+    // Two separate draws: the nonce is in Claude's command line (a marker), the fragment is in the sandbox's name.
     let nonce = new_nonce()?;
-    let name = sandbox_name(job.station, &job.issue.identifier, &nonce)?;
+    let name = sandbox_name(job.station, started_at, &new_nonce()?)?;
     let prompt = station_prompt(job.agent_file_text, job.issue_block);
     let command = build(job.station, &prompt, job.schema, cfg, &job.issue.identifier, &nonce)?;
     Ok((name, command, check))
+}
+
+/// The run's argument vector: `build`'s, behind `env -u ANTHROPIC_API_KEY` so the key is gone even if the sandbox's
+/// environment holds one (the subscription sign-in must be what is used). `env` replaces itself with `claude`, so
+/// `pkill -f 'claude -p .*<marker>'` still matches the process's command line.
+fn claude_argv(command: &StationCommand) -> Vec<String> {
+    ["env", "-u", "ANTHROPIC_API_KEY"].iter().map(|s| s.to_string()).chain(command.argv.iter().cloned()).collect()
 }
 
 /// Everything between creating the sandbox and removing it.
@@ -223,64 +243,104 @@ fn execute(
 ) -> Body {
     let spec = SandboxSpec { name: name.to_string(), source_repo: cfg.source_repo.clone(), cpus: cfg.cpus, memory: cfg.memory.clone() };
     if let Err(e) = sandbox.create(&spec) {
-        return Body::failed(format!("the sandbox could not be created: {}", clip(&describe(&e), job.secrets)));
+        return Body::failed(format!("the sandbox could not be created: {}", clip(&describe(&e), job.secrets)), "the sandbox could not be created");
     }
     let clone = cfg.source_repo.to_string_lossy();
     for (index, step) in setup_commands(cfg.restricted_uid, &clone).iter().enumerate() {
         // Only the command's name and status: its stderr is the sandbox's, not ours to repeat.
-        let problem = match sandbox.exec(name, ExecUser::Root, &[], None, step, STEP_TIMEOUT) {
+        let (problem, detail) = match sandbox.exec(name, ExecUser::Root, &[], None, step, STEP_TIMEOUT) {
             Ok(output) if output.status == 0 => continue,
-            Ok(output) => format!("exited {}", output.status),
-            Err(e) => describe(&e),
+            Ok(output) => (format!("exited {}", output.status), format!("setup step {index} failed with status {}", output.status)),
+            Err(e) => (describe(&e), format!("setup step {index} failed")),
         };
-        return Body::failed(format!("sandbox setup failed at step {index} ({}): {}", step[0], clip(&problem, job.secrets)));
+        return Body::failed(format!("sandbox setup failed at step {index} ({}): {}", step[0], clip(&problem, job.secrets)), detail);
     }
 
     let mut env = command.env.clone();
     env.push(("HOME".to_string(), HOME.to_string()));
     let timeout = Duration::from_secs(cfg.timeout_seconds);
-    match sandbox.exec(name, ExecUser::Uid(cfg.restricted_uid), &env, Some(&clone), &command.argv, timeout) {
+    match sandbox.exec(name, ExecUser::Uid(cfg.restricted_uid), &env, Some(&clone), &claude_argv(command), timeout) {
         Ok(output) => interpret(job, check, output.status, &output.stdout, parse),
         Err(SandboxError::TimedOut) => {
             // The host-side `sbx exec` is already killed; this stops Claude itself, which would otherwise outlive it
             // until the sandbox is removed.
             let note = match sandbox.exec(name, ExecUser::Root, &[], None, &stop_command(&command.marker), STOP_TIMEOUT) {
-                Ok(_) => "stop signal sent to claude".to_string(),
-                Err(e) => format!("stop signal failed: {}", clip(&describe(&e), job.secrets)),
+                Ok(output) => match output.status {
+                    0 => "stop signal sent to claude".to_string(),
+                    1 => "stop signal matched nothing".to_string(),
+                    other => format!("pkill failed with status {other}"),
+                },
+                Err(_) => "stop signal could not be sent".to_string(),
             };
-            Body { notes: vec![note], ..Body::failed(format!("the station timed out after {} seconds", cfg.timeout_seconds)) }
+            Body { notes: vec![note], ..Body::failed(format!("the station timed out after {} seconds", cfg.timeout_seconds), "timed out") }
         }
         Err(SandboxError::NotFound) => {
             // `sbx exec` exits 125 for "could not run the command", which is not always a missing sandbox.
-            let reason = match sandbox.list_named(name) {
-                Ok(names) if names.iter().any(|n| n == name) => "sbx could not run the command (exit 125) though the sandbox exists".to_string(),
-                Ok(_) => "the sandbox is gone".to_string(),
-                Err(e) => format!("sbx exited 125 and the sandbox list failed: {}", clip(&describe(&e), job.secrets)),
+            let (reason, detail) = match sandbox.list_named(name) {
+                Ok(names) if names.iter().any(|n| n == name) => {
+                    ("sbx could not run the command (exit 125) though the sandbox exists", "sbx exited 125 though the sandbox exists")
+                }
+                Ok(_) => ("the sandbox is gone", "the sandbox is gone"),
+                Err(_) => ("sbx exited 125 and the sandbox list failed", "sbx exited 125 and the sandbox list failed"),
             };
-            Body::failed(reason)
+            Body::failed(reason, detail)
         }
-        Err(SandboxError::Failed(message)) => Body::failed(clip(&message, job.secrets)),
+        Err(SandboxError::Failed(message)) => Body::failed(clip(&message, job.secrets), "the sandbox command failed"),
     }
+}
+
+/// The name of the field a validator message is about (they start with it in backticks), or a fixed word. A message
+/// can quote a model value after the name, so nothing else of it is kept.
+fn field_of(problem: &str) -> String {
+    problem
+        .strip_prefix('`')
+        .and_then(|rest| rest.split_once('`'))
+        .map(|(field, _)| field)
+        .filter(|field| !field.is_empty() && field.len() <= 40 && field.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .unwrap_or("result")
+        .to_string()
+}
+
+/// A tool name made safe for the row: it comes from the model's stream.
+fn tool_name_for_row(name: &str) -> String {
+    name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*')).take(40).collect()
 }
 
 /// Reads Claude's answer. `Succeeded` needs Claude's own success, no denied tool and a result the station accepts.
 fn interpret(job: &StationJob, check: Validator, status: i32, stdout: &str, parse: &dyn Fn(&str) -> Result<StreamResult, String>) -> Body {
     let parsed = parse(stdout).ok();
     let (model, denials) = parsed.as_ref().map(|p| (p.model.clone(), p.permission_denials.clone())).unwrap_or_default();
-    let mut body = Body { outcome: classify_redacting(status, stdout, job.secrets), result: None, model, denials, notes: Vec::new() };
+    let outcome = classify_redacting(status, stdout, job.secrets);
+    let detail = match (&outcome, &parsed) {
+        (Outcome::Failed { .. }, None) => "claude gave no result event".to_string(),
+        (Outcome::Failed { .. }, Some(p)) if p.is_error => "claude reported an error".to_string(),
+        (Outcome::Failed { .. }, Some(_)) => format!("claude exited with status {status}"),
+        (Outcome::LoginError, _) => "claude is not signed in".to_string(),
+        (Outcome::LimitReached { reset_at }, _) => reset_at.map_or("limit reached".to_string(), |t| format!("limit reached; resets at {t}")),
+        (Outcome::Succeeded, _) => String::new(),
+    };
+    let mut body = Body { outcome, result: None, model, denials, detail, notes: Vec::new() };
     if body.outcome != Outcome::Succeeded {
         return body;
     }
     if !body.denials.is_empty() {
         body.outcome = Outcome::Failed { reason: clip(&format!("Claude was denied: {}", body.denials.join(", ")), job.secrets) };
+        let tools: Vec<String> = body.denials.iter().map(|t| tool_name_for_row(t)).collect();
+        body.detail = format!("denied tool: {}", tools.join(", "));
         return body;
     }
     // A `null` structured output is no result at all.
     match parsed.and_then(|p| p.result).filter(|v| !v.is_null()) {
-        None => body.outcome = Outcome::Failed { reason: "no structured result".to_string() },
+        None => {
+            body.outcome = Outcome::Failed { reason: "no structured result".to_string() };
+            body.detail = "no structured result".to_string();
+        }
         Some(value) => match check(&value) {
             Ok(()) => body.result = Some(value),
-            Err(problem) => body.outcome = Outcome::Failed { reason: clip(&format!("invalid result: {problem}"), job.secrets) },
+            Err(problem) => {
+                body.outcome = Outcome::Failed { reason: clip(&format!("invalid result: {problem}"), job.secrets) };
+                body.detail = format!("invalid result: {}", field_of(&problem));
+            }
         },
     }
     body
@@ -289,13 +349,13 @@ fn interpret(job: &StationJob, check: Validator, status: i32, stdout: &str, pars
 /// Writes the attempt row and returns the run. A row that cannot be written is reported on stderr: the run's answer
 /// is still the caller's.
 fn finish(store: &Store, cfg: &RunnerConfig, job: &StationJob, sandbox: String, body: Body, started_at: i64, ended_at: i64) -> StationRun {
-    let (outcome_name, reason) = match &body.outcome {
-        Outcome::Succeeded => ("succeeded", None),
-        Outcome::LimitReached { reset_at } => ("limit_reached", reset_at.map(|t| format!("limit reached; resets at {t}"))),
-        Outcome::LoginError => ("login_error", None),
-        Outcome::Failed { reason } => ("failed", Some(reason.clone())),
+    let outcome_name = match &body.outcome {
+        Outcome::Succeeded => "succeeded",
+        Outcome::LimitReached { .. } => "limit_reached",
+        Outcome::LoginError => "login_error",
+        Outcome::Failed { .. } => "failed",
     };
-    let detail = reason.into_iter().chain(body.notes.iter().cloned()).collect::<Vec<_>>().join("; ");
+    let detail = std::iter::once(body.detail.clone()).filter(|d| !d.is_empty()).chain(body.notes.iter().cloned()).collect::<Vec<_>>().join("; ");
     let attempt = StationAttempt {
         repo: job.issue.repo.clone(),
         issue: job.issue.identifier.clone(),
@@ -315,27 +375,42 @@ fn finish(store: &Store, cfg: &RunnerConfig, job: &StationJob, sandbox: String, 
     StationRun { outcome: body.outcome, result: body.result, model: body.model, denials: body.denials, sandbox }
 }
 
-/// Removes every sandbox this program made (name starts with `treadle-`), for the start-up sweep after a crash.
-/// Returns the names removed; a failure is reported on stderr and the sandbox is left for the next sweep.
-pub fn remove_stale(sandbox: &dyn Sandbox) -> Vec<String> {
+/// What a start-up sweep did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Sweep {
+    pub removed: Vec<String>,
+    /// `treadle-` sandboxes young enough to belong to a live run, left alone.
+    pub skipped: Vec<String>,
+}
+
+/// Removes the `treadle-` sandboxes a dead run left behind: those started more than `max_age_secs` before `now`
+/// (callers pass the run timeout plus a margin), and those whose name carries no start time (an unknown format).
+/// A younger one may belong to another Treadle that is running now, so it is skipped and reported. Other
+/// sandboxes (`p0-claude`) are never touched. A failure is reported on stderr and the sandbox is left for the next
+/// sweep.
+///
+/// Limits: a coordinator killed with SIGKILL leaves its sandbox until that sandbox is old enough for a sweep.
+/// Ctrl-C or SIGTERM of Treadle itself is not handled here, so the same applies to them.
+pub fn remove_stale(sandbox: &dyn Sandbox, now: i64, max_age_secs: i64) -> Sweep {
+    let mut sweep = Sweep::default();
     let names = match sandbox.list_named(SANDBOX_PREFIX) {
         Ok(names) => names,
         Err(e) => {
             eprintln!("treadle: the sandboxes could not be listed: {}", describe(&e));
-            return Vec::new();
+            return sweep;
         }
     };
-    names
-        .into_iter()
-        .filter(|name| name.starts_with(SANDBOX_PREFIX))
-        .filter(|name| match sandbox.remove(name) {
-            Ok(()) => true,
-            Err(e) => {
-                eprintln!("treadle: stale sandbox {name} was not removed: {}", describe(&e));
-                false
-            }
-        })
-        .collect()
+    for name in names.into_iter().filter(|n| n.starts_with(SANDBOX_PREFIX)) {
+        if started_at_of(&name).is_some_and(|started| started >= now.saturating_sub(max_age_secs)) {
+            sweep.skipped.push(name);
+            continue;
+        }
+        match sandbox.remove(&name) {
+            Ok(()) => sweep.removed.push(name),
+            Err(e) => eprintln!("treadle: stale sandbox {name} was not removed: {}", describe(&e)),
+        }
+    }
+    sweep
 }
 
 #[cfg(test)]
@@ -362,13 +437,23 @@ mod tests {
         listing: Vec<String>,
         /// `list_named` answers with the name it was asked about, as a sandbox that exists would.
         lists_what_is_asked: bool,
+        /// What `pkill` exits with.
+        pkill_status: i32,
         /// Index of a setup command that fails with this status.
         setup_fails_at: Option<(usize, i32)>,
     }
 
     impl Fake {
         fn answering(output: Result<ExecOutput, SandboxError>) -> Fake {
-            Fake { calls: RefCell::default(), claude: output, remove: Ok(()), listing: Vec::new(), lists_what_is_asked: false, setup_fails_at: None }
+            Fake {
+                calls: RefCell::default(),
+                claude: output,
+                remove: Ok(()),
+                listing: Vec::new(),
+                lists_what_is_asked: false,
+                pkill_status: 0,
+                setup_fails_at: None,
+            }
         }
         fn calls(&self) -> Vec<Call> {
             self.calls.borrow().clone()
@@ -396,8 +481,8 @@ mod tests {
             self.calls.borrow_mut().push(Call::Exec { name: name.into(), user, env: env.to_vec(), workdir: workdir.map(str::to_string), argv: argv.to_vec() });
             let ok = Ok(ExecOutput { status: 0, stdout: String::new(), stderr: String::new() });
             match (user, argv[0].as_str()) {
-                (ExecUser::Uid(_), "claude") => self.claude.clone(),
-                (ExecUser::Root, "pkill") => ok,
+                (ExecUser::Uid(_), "env") => self.claude.clone(),
+                (ExecUser::Root, "pkill") => Ok(ExecOutput { status: self.pkill_status, stdout: String::new(), stderr: String::new() }),
                 (ExecUser::Root, _) => match self.setup_fails_at {
                     Some((i, status)) if i == setup_index => Ok(ExecOutput { status, stdout: String::new(), stderr: "boom".into() }),
                     _ => ok,
@@ -536,8 +621,8 @@ mod tests {
         assert_eq!(env, vec![("HOME".to_string(), "/home/station".to_string())]);
         assert_eq!(workdir.as_deref(), Some("/srv/repo"));
         assert_eq!(name, run.sandbox);
-        assert_eq!(&argv[..2], ["claude", "-p"]);
-        assert!(argv[2].contains(PROMPT_TEXT) && argv[2].contains("Judge the issue.") && !argv[2].contains("name: triage"));
+        assert_eq!(&argv[..5], ["env", "-u", "ANTHROPIC_API_KEY", "claude", "-p"]);
+        assert!(argv[5].contains(PROMPT_TEXT) && argv[5].contains("Judge the issue.") && !argv[5].contains("name: triage"));
     }
 
     #[test]
@@ -553,7 +638,7 @@ mod tests {
         assert_eq!(&argv[..3], ["pkill", "-TERM", "-f"]);
         assert!(argv[3].starts_with("claude -p .*treadle-run:CLM-12:") && argv[3].ends_with(":end"));
         // The marker in the pattern is the one in Claude's prompt.
-        let prompt = execs_of(&fake, ExecUser::Uid(2001)).remove(0)[2].clone();
+        let prompt = execs_of(&fake, ExecUser::Uid(2001)).remove(0)[5].clone();
         assert!(prompt.contains(argv[3].strip_prefix("claude -p .*").unwrap()));
         assert_eq!(calls[n - 1], Call::Remove(run.sandbox.clone()));
         // Nothing else waited on the sandbox after the timeout.
@@ -630,9 +715,9 @@ mod tests {
         assert_eq!(succeeded.outcome, Outcome::Succeeded);
 
         let attempts = store.attempts();
-        assert!(attempts[0].detail.contains("removal failed") && attempts[0].detail.contains("rm hung"), "{}", attempts[0].detail);
+        assert!(attempts[0].detail.contains("sandbox removal failed") && !attempts[0].detail.contains("rm hung"), "{}", attempts[0].detail);
         assert_eq!(attempts[0].outcome, "failed");
-        assert!(attempts[1].detail.contains("rm hung"));
+        assert_eq!(attempts[1].detail, "sandbox removal failed");
     }
 
     #[test]
@@ -695,19 +780,123 @@ mod tests {
         let b = run(&Fake::answering(done(stream(VALID, "[]", false, "ok"))), &store, &[]);
         assert_ne!(a.sandbox, b.sandbox);
         for name in [&a.sandbox, &b.sandbox] {
-            assert!(name.starts_with("treadle-triage-clm-12-"), "{name}");
+            assert!(name.starts_with("treadle-triage-105-"), "{name}");
             assert!(name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'), "{name}");
         }
     }
 
     #[test]
-    fn stale_treadle_sandboxes_are_removed_at_startup_and_others_are_left() {
+    fn a_sweep_removes_old_and_unparseable_treadle_sandboxes_and_leaves_young_and_others() {
         let mut fake = Fake::answering(done(String::new()));
-        fake.listing = vec!["p0-claude".into(), "treadle-triage-clm-1-aaaa".into(), "p0-codex".into(), "treadle-triage-clm-2-bbbb".into()];
-        let removed = remove_stale(&fake);
-        assert_eq!(removed, vec!["treadle-triage-clm-1-aaaa".to_string(), "treadle-triage-clm-2-bbbb".to_string()]);
-        assert_eq!(fake.removed(), removed);
+        // now = 10_000, max age 1_200: a sandbox started before 8_800 is old.
+        fake.listing = vec![
+            "p0-claude".into(),
+            "treadle-triage-1000-aaaaaaaa".into(),
+            "treadle-triage-9500-bbbbbbbb".into(),
+            "treadle-foo".into(),
+            "treadle-triage-8800-cccccccc".into(),
+            "treadle-triage-8799-dddddddd".into(),
+            "p0-codex".into(),
+        ];
+        let sweep = remove_stale(&fake, 10_000, 1_200);
+        assert_eq!(sweep.removed, ["treadle-triage-1000-aaaaaaaa", "treadle-foo", "treadle-triage-8799-dddddddd"]);
+        assert_eq!(sweep.skipped, ["treadle-triage-9500-bbbbbbbb", "treadle-triage-8800-cccccccc"]);
+        assert_eq!(fake.removed(), sweep.removed);
         assert_eq!(fake.calls()[0], Call::List("treadle-".into()));
+    }
+
+    #[test]
+    fn a_name_carries_its_start_time_and_parses_back() {
+        assert_eq!(started_at_of("treadle-triage-105-0123abcd"), Some(105));
+        assert_eq!(started_at_of("treadle-foo"), None);
+        assert_eq!(started_at_of("treadle-triage-soon-0123abcd"), None);
+        assert_eq!(started_at_of("p0-claude"), None);
+    }
+
+    #[test]
+    fn two_runs_in_the_same_second_get_distinct_names() {
+        let (_dir, store) = new_store();
+        let issue = key();
+        let one = |fake: &Fake| run_station(fake, &store, &cfg(), &job(&issue, NONE), &|| 500);
+        let a = one(&Fake::answering(done(stream(VALID, "[]", false, "ok"))));
+        let b = one(&Fake::answering(done(stream(VALID, "[]", false, "ok"))));
+        assert_ne!(a.sandbox, b.sandbox);
+        assert!(a.sandbox.starts_with("treadle-triage-500-") && b.sandbox.starts_with("treadle-triage-500-"));
+        // The fragment is its own draw: the marker nonce is not in the name.
+        let prompt_marker = |fake: &Fake| execs_of(fake, ExecUser::Uid(2001))[0][5].rsplit_once("treadle-run:").unwrap().1.to_string();
+        let fake = Fake::answering(done(stream(VALID, "[]", false, "ok")));
+        let c = one(&fake);
+        let nonce = prompt_marker(&fake).split(':').nth(1).unwrap().to_string();
+        assert!(!c.sandbox.contains(&nonce[..8]));
+    }
+
+    #[test]
+    fn claude_runs_behind_env_unsetting_the_api_key_and_pkill_still_matches_it() {
+        let (_dir, store) = new_store();
+        let fake = Fake::answering(done(stream(VALID, "[]", false, "ok")));
+        run(&fake, &store, NONE);
+        let argv = execs_of(&fake, ExecUser::Uid(2001)).remove(0);
+        assert_eq!(&argv[..4], ["env", "-u", "ANTHROPIC_API_KEY", "claude"]);
+        // `env` execs claude, so the process's command line is `claude -p <prompt> ... ` (the kernel joins argv with
+        // spaces). The pattern `claude -p .*<marker>` is a regex: literal text, any characters, literal text.
+        let cmdline = argv[3..].join(" ");
+        let marker = cmdline.split("treadle-run:").nth(1).and_then(|m| m.split_whitespace().next()).map(|m| format!("treadle-run:{m}")).unwrap();
+        let stop = stop_command(&marker);
+        let (head, tail) = stop[3].split_once(".*").unwrap();
+        let start = cmdline.find(head).expect("the cmdline starts with the pattern's head");
+        assert!(cmdline[start + head.len()..].contains(tail), "the marker follows the head");
+        // The wrapper's own line, which `env` replaces, would also match: no extra process matches differently.
+        assert!(!argv[..3].join(" ").contains(head));
+    }
+
+    #[test]
+    fn pkill_statuses_are_told_apart() {
+        for (status, note) in [(0, "stop signal sent to claude"), (1, "stop signal matched nothing"), (2, "pkill failed with status 2")] {
+            let (_dir, store) = new_store();
+            let mut fake = Fake::answering(Err(SandboxError::TimedOut));
+            fake.pkill_status = status;
+            run(&fake, &store, NONE);
+            let detail = store.attempts()[0].detail.clone();
+            assert_eq!(detail, format!("timed out; {note}"));
+        }
+    }
+
+    #[test]
+    fn model_text_never_reaches_the_attempt_row_on_an_error_a_missing_result_or_an_invalid_one() {
+        let (_dir, store) = new_store();
+        let text = "MODEL-TEXT-XYZ";
+        let errored = run(&Fake::answering(done(stream("null", "[]", true, text))), &store, NONE);
+        assert!(reason(&errored).contains(text), "the caller's reason keeps the redacted text");
+        run(&Fake::answering(done(stream("null", "[]", false, text))), &store, NONE);
+        run(&Fake::answering(done(stream(&format!(r#"{{"verdict":"{text}"}}"#), "[]", false, text))), &store, NONE);
+        run(&Fake::answering(done(format!("{text}\nnot json at all"))), &store, NONE);
+        let details: Vec<String> = store.attempts().iter().map(|a| a.detail.clone()).collect();
+        assert_eq!(details, ["claude reported an error", "no structured result", "invalid result: verdict", "claude gave no result event"]);
+        for a in store.attempts() {
+            for column in [&a.repo, &a.issue, &a.station, &a.provider, &a.sandbox, &a.outcome, &a.detail] {
+                assert!(!column.contains(text), "{column}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_denied_tool_name_in_the_row_is_cleaned() {
+        let (_dir, store) = new_store();
+        run(&Fake::answering(done(stream(VALID, r#"[{"tool_name":"Bash MODEL TEXT;"}]"#, false, "ok"))), &store, NONE);
+        assert_eq!(store.attempts()[0].detail, "denied tool: BashMODELTEXT");
+    }
+
+    #[test]
+    fn the_drop_net_removes_an_armed_guard_once_and_leaves_a_disarmed_one_alone() {
+        let fake = Fake::answering(done(String::new()));
+        drop(Guard { sandbox: &fake, name: "treadle-x-1-aa".into(), armed: true });
+        assert_eq!(fake.removed(), vec!["treadle-x-1-aa".to_string()]);
+
+        let other = Fake::answering(done(String::new()));
+        let mut guard = Guard { sandbox: &other, name: "treadle-y-1-bb".into(), armed: true };
+        assert!(guard.remove().is_none());
+        drop(guard);
+        assert_eq!(other.removed(), vec!["treadle-y-1-bb".to_string()]);
     }
 
     #[test]
@@ -728,7 +917,7 @@ mod tests {
             ("o/r", "CLM-12", "triage", "claude", "succeeded")
         );
         assert_eq!(first.model.as_deref(), Some("claude-sonnet-5-5"));
-        assert!(first.sandbox.starts_with("treadle-triage-clm-12-"));
+        assert!(first.sandbox.starts_with("treadle-triage-105-"));
         assert_eq!((first.started_at, first.ended_at), (105, 110));
         for a in &attempts {
             for column in [&a.repo, &a.issue, &a.station, &a.provider, &a.sandbox, &a.outcome, &a.detail] {

@@ -22,23 +22,41 @@ pub fn refresh(path: &Path, remote: &str, runner: &dyn CommandRunner) -> Result<
     }
     let shown = path.to_string_lossy().to_string();
     if path.join(".git").is_dir() {
+        // Never reuse a repository that is not this remote's.
+        let origin = git(runner, &["-C", &shown, "remote", "get-url", "origin"], GIT_TIMEOUT)?;
+        if origin.trim() != remote {
+            return Err(format!("{shown} is a clone of another repository, not {remote}"));
+        }
         git(runner, &["-C", &shown, "fetch", "--prune", "origin"], GIT_TIMEOUT)?;
     } else {
         git(runner, &["clone", "--", remote, &shown], CLONE_TIMEOUT)?;
     }
-    let output = git(runner, &["-C", &shown, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"], GIT_TIMEOUT)?;
+    let tip = commit(&git(runner, &["-C", &shown, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"], GIT_TIMEOUT)?)?;
+    // Make the clone deterministic: whatever branch or edits it held, its files are now `origin/main`'s. The clone is
+    // disposable and owned by the coordinator, so `--force` loses nothing that matters. Whether `sbx create --clone`
+    // copies HEAD or the remote's main, both are now this commit.
+    git(runner, &["-C", &shown, "checkout", "--detach", "--force", "refs/remotes/origin/main", "--"], GIT_TIMEOUT)?;
+    let head = commit(&git(runner, &["-C", &shown, "rev-parse", "--verify", "HEAD^{commit}"], GIT_TIMEOUT)?)?;
+    if head != tip {
+        return Err(format!("HEAD is {head} after the checkout, not origin/main at {tip}"));
+    }
+    Ok(tip)
+}
+
+/// A commit id (40 or 64 hex characters) from `git rev-parse` output.
+fn commit(output: &str) -> Result<String, String> {
     let sha = output.trim();
     if (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(sha.to_string())
     } else {
-        Err(format!("origin/main did not resolve to a commit: {sha:?}"))
+        Err(format!("not a commit id: {sha:?}"))
     }
 }
 
 /// Runs `git` with an argument vector and returns its stdout; a failure names the verb, the status and the first line
 /// of stderr.
 fn git(runner: &dyn CommandRunner, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let verb = args.iter().find(|a| matches!(**a, "clone" | "fetch" | "rev-parse")).copied().unwrap_or("git");
+    let verb = args.iter().find(|a| matches!(**a, "clone" | "fetch" | "rev-parse" | "checkout" | "get-url")).copied().unwrap_or("git");
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     let output = runner.run("git", &args, None, timeout).map_err(|e| format!("git {verb} did not finish: {e:?}"))?;
     if output.status != 0 {
@@ -54,13 +72,23 @@ mod tests {
     use crate::sandbox::{ExecOutput, SandboxError};
     use std::cell::RefCell;
 
+    const REMOTE: &str = "https://example.com/o/r.git";
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
     /// Records every call; every answer is success, and `rev-parse` answers a commit.
-    #[derive(Default)]
     struct Fake {
         calls: RefCell<Vec<(String, Vec<String>)>>,
         fail_with: Option<ExecOutput>,
+        /// What `git remote get-url origin` answers.
+        origin: String,
+        /// What `git rev-parse HEAD` answers after the checkout.
+        head: String,
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            Fake { calls: RefCell::default(), fail_with: None, origin: REMOTE.to_string(), head: SHA.to_string() }
+        }
     }
 
     impl CommandRunner for Fake {
@@ -70,7 +98,15 @@ mod tests {
             if let Some(failure) = &self.fail_with {
                 return Ok(failure.clone());
             }
-            let stdout = if args.iter().any(|a| a == "rev-parse") { format!("{SHA}\n") } else { String::new() };
+            let stdout = if args.iter().any(|a| a == "HEAD^{commit}") {
+                format!("{}\n", self.head)
+            } else if args.iter().any(|a| a == "rev-parse") {
+                format!("{SHA}\n")
+            } else if args.iter().any(|a| a == "get-url") {
+                format!("{}\n", self.origin)
+            } else {
+                String::new()
+            };
             Ok(ExecOutput { status: 0, stdout, stderr: String::new() })
         }
     }
@@ -84,19 +120,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("repo");
         let shown = path.to_string_lossy().to_string();
-        let fake = Fake::default();
+        let fake = Fake::new();
 
         // Missing: a clone, into exactly this path.
         assert_eq!(refresh(&path, "https://example.com/o/r.git", &fake).unwrap(), SHA);
-        assert_eq!(fake.calls.borrow()[0], ("git".to_string(), strings(&["clone", "--", "https://example.com/o/r.git", &shown])),);
+        let calls = fake.calls.borrow();
+        assert_eq!(calls[0], ("git".to_string(), strings(&["clone", "--", "https://example.com/o/r.git", &shown])));
+        assert_eq!(calls[2], ("git".to_string(), strings(&["-C", &shown, "checkout", "--detach", "--force", "refs/remotes/origin/main", "--"])));
+        assert_eq!(calls[3], ("git".to_string(), strings(&["-C", &shown, "rev-parse", "--verify", "HEAD^{commit}"])));
+        drop(calls);
 
         // Present: a fetch, with git run inside this path only.
         std::fs::create_dir_all(path.join(".git")).unwrap();
-        let fake = Fake::default();
+        let fake = Fake::new();
         assert_eq!(refresh(&path, "https://example.com/o/r.git", &fake).unwrap(), SHA);
         let calls = fake.calls.borrow();
-        assert_eq!(calls[0], ("git".to_string(), strings(&["-C", &shown, "fetch", "--prune", "origin"])));
-        assert_eq!(calls[1], ("git".to_string(), strings(&["-C", &shown, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])));
+        assert_eq!(calls[0], ("git".to_string(), strings(&["-C", &shown, "remote", "get-url", "origin"])));
+        assert_eq!(calls[1], ("git".to_string(), strings(&["-C", &shown, "fetch", "--prune", "origin"])));
+        assert_eq!(calls[2], ("git".to_string(), strings(&["-C", &shown, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])));
+        assert_eq!(calls[3].1[2..], strings(&["checkout", "--detach", "--force", "refs/remotes/origin/main", "--"])[..]);
+        assert_eq!(calls[4].1[2..], strings(&["rev-parse", "--verify", "HEAD^{commit}"])[..]);
         // Every path in every call is this one.
         for (program, args) in calls.iter() {
             assert_eq!(program, "git");
@@ -109,7 +152,7 @@ mod tests {
     #[test]
     fn an_option_like_or_transport_remote_is_refused_before_any_command() {
         let dir = tempfile::tempdir().unwrap();
-        let fake = Fake::default();
+        let fake = Fake::new();
         for remote in ["--upload-pack=touch /tmp/x", "-oProxy", "", "ext::sh -c id"] {
             assert!(refresh(&dir.path().join("repo"), remote, &fake).is_err(), "{remote:?}");
         }
@@ -119,11 +162,31 @@ mod tests {
     #[test]
     fn a_failing_git_command_is_an_error_and_a_non_commit_answer_is_too() {
         let dir = tempfile::tempdir().unwrap();
-        let failing = Fake { fail_with: Some(ExecOutput { status: 128, stdout: String::new(), stderr: "fatal: no\nmore".into() }), ..Fake::default() };
+        let failing = Fake { fail_with: Some(ExecOutput { status: 128, stdout: String::new(), stderr: "fatal: no\nmore".into() }), ..Fake::new() };
         let error = refresh(&dir.path().join("repo"), "https://example.com/o/r.git", &failing).unwrap_err();
         assert!(error.contains("git clone") && error.contains("128") && error.contains("fatal: no"), "{error}");
 
-        let odd = Fake { fail_with: Some(ExecOutput { status: 0, stdout: "not a sha\n".into(), stderr: String::new() }), ..Fake::default() };
+        let odd = Fake { fail_with: Some(ExecOutput { status: 0, stdout: "not a sha\n".into(), stderr: String::new() }), ..Fake::new() };
         assert!(refresh(&dir.path().join("repo"), "https://example.com/o/r.git", &odd).is_err());
+    }
+
+    #[test]
+    fn a_clone_of_another_repository_is_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo");
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        let fake = Fake { origin: "https://example.com/other/repo.git".into(), ..Fake::new() };
+        let error = refresh(&path, REMOTE, &fake).unwrap_err();
+        assert!(error.contains("another repository"), "{error}");
+        // Nothing past the check ran: no fetch, no checkout.
+        assert_eq!(fake.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_head_that_is_not_origin_main_after_the_checkout_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake { head: "f".repeat(40), ..Fake::new() };
+        let error = refresh(&dir.path().join("repo"), REMOTE, &fake).unwrap_err();
+        assert!(error.contains("HEAD is"), "{error}");
     }
 }
