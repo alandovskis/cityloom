@@ -376,12 +376,19 @@ impl<R: GhRunner> MergeReads<R> {
 /// The git verbs this module runs, all reads of the repository or of `origin`.
 const GIT_VERBS: [&str; 4] = ["ls-remote", "fetch", "diff", "merge-base"];
 
-/// The verb of git arguments (after any `-c key=value`), if it is one of `GIT_VERBS`.
+/// The one `-c` setting the module passes (`diff` prints paths as they are).
+const GIT_CONFIG: &str = "core.quotePath=false";
+
+/// The verb of git arguments must be one of `GIT_VERBS`; the only option allowed before it is
+/// `-c core.quotePath=false`, any other `-c` (`core.sshCommand`, `diff.external`, ...) runs code.
 fn check_git(args: &[String]) -> Result<(), SourceError> {
     let mut rest = args;
-    while let [flag, _, tail @ ..] = rest {
+    while let [flag, setting, tail @ ..] = rest {
         if flag != "-c" {
             break;
+        }
+        if setting != GIT_CONFIG {
+            return Err(SourceError::Malformed(format!("git -c {setting} is not allowed here")));
         }
         rest = tail;
     }
@@ -391,16 +398,62 @@ fn check_git(args: &[String]) -> Result<(), SourceError> {
     }
 }
 
-/// Flags that write, or that merge, whatever the command.
-const FORBIDDEN_FLAGS: [&str; 11] = ["-f", "-F", "--field", "--raw-field", "--input", "-X", "--method", "--admin", "--auto", "--squash", "--rebase"];
-
-/// Whether a `gh` call is a read of the allowed kind: `api` (a GET: no field, input or method
-/// flag), `pr list|view|checks`, `run list`.
+/// Whether a `gh` call is a read of the allowed kind, by a strict grammar (an attached or `=`
+/// form of a flag is no flag of the grammar, so it is refused):
+/// - `api [--paginate] [-q|--jq <expr>] repos/<endpoint>`: a GET of one repository endpoint.
+/// - `pr list|view|checks [<number>] [--repo|--base|--state|--limit|--json <value>]...`
+/// - `run list [--repo|--branch|--workflow|--limit|--json <value>]...`
+///
+/// No flag value starts with `-`.
 fn gh_call_allowed(args: &[String]) -> bool {
-    if args.iter().any(|a| FORBIDDEN_FLAGS.contains(&a.as_str())) {
-        return false;
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words[..] {
+        ["api", ref rest @ ..] => api_allowed(rest),
+        ["pr", "list", ref rest @ ..] => flags_allowed(rest, &["--repo", "--base", "--state", "--limit", "--json"], false),
+        ["pr", "view" | "checks", ref rest @ ..] => flags_allowed(rest, &["--repo", "--json"], true),
+        ["run", "list", ref rest @ ..] => flags_allowed(rest, &["--repo", "--branch", "--workflow", "--limit", "--json"], false),
+        _ => false,
     }
-    matches!(args.iter().map(String::as_str).collect::<Vec<_>>()[..], ["api", ..] | ["run", "list", ..] | ["pr", "list" | "view" | "checks", ..])
+}
+
+fn api_allowed(rest: &[&str]) -> bool {
+    let (mut endpoints, mut i) = (0, 0);
+    while i < rest.len() {
+        match rest[i] {
+            "--paginate" => {}
+            "-q" | "--jq" => {
+                i += 1;
+                if rest.get(i).is_none_or(|v| v.starts_with('-')) {
+                    return false;
+                }
+            }
+            endpoint if endpoint.starts_with("repos/") => endpoints += 1,
+            _ => return false,
+        }
+        i += 1;
+    }
+    endpoints == 1
+}
+
+/// Flags of `allowed` with a value that does not start with `-`, and, when `number`, one
+/// positional pull request number.
+fn flags_allowed(rest: &[&str], allowed: &[&str], number: bool) -> bool {
+    let (mut numbers, mut i) = (0, 0);
+    while i < rest.len() {
+        let word = rest[i];
+        if allowed.contains(&word) {
+            i += 1;
+            if rest.get(i).is_none_or(|v| v.starts_with('-')) {
+                return false;
+            }
+        } else if number && !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) {
+            numbers += 1;
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    numbers == usize::from(number)
 }
 
 fn check_gh(args: &[String]) -> Result<(), SourceError> {
@@ -1094,10 +1147,17 @@ mod tests {
     }
 
     #[test]
-    fn gh_calls_are_an_allow_list_of_reads() {
-        for ok in
-            [&["api", "--paginate", "repos/o/r/pulls"][..], &["pr", "list", "--repo", "o/r"], &["pr", "view", "1"], &["pr", "checks", "1"], &["run", "list"]]
-        {
+    fn gh_calls_are_a_strict_allow_list_of_reads() {
+        for ok in [
+            &["api", "--paginate", "repos/o/r/pulls?state=closed&per_page=100"][..],
+            &["api", "repos/o/r/pulls/1"],
+            &["api", "--paginate", "--jq", ".[]", "repos/o/r/pulls"],
+            &["api", "-q", ".x", "repos/o/r/pulls"],
+            &["pr", "list", "--repo", "o/r", "--base", "main", "--state", "open", "--limit", "200", "--json", "number"],
+            &["pr", "view", "1", "--repo", "o/r", "--json", "state"],
+            &["pr", "checks", "1", "--repo", "o/r", "--json", "name,bucket,link"],
+            &["run", "list", "--repo", "o/r", "--branch", "main", "--workflow", "postsubmit.yml", "--limit", "1", "--json", "url"],
+        ] {
             assert!(gh_call_allowed(&strings(ok)), "{ok:?}");
         }
         for bad in [
@@ -1107,23 +1167,51 @@ mod tests {
             &["run", "rerun", "1"],
             &["issue", "list"],
             &[],
+            &["api"],
+            &["api", "--paginate"],
+            // Other endpoints, and two of them.
+            &["api", "user"],
+            &["api", "graphql"],
+            &["api", "/repos/o/r/pulls"],
+            &["api", "repos/o/r/pulls", "repos/o/r/issues"],
+            // Every spelling of a method, a field, an input or a header.
             &["api", "-X", "POST", "repos/o/r/issues"],
-            &["api", "--method", "DELETE", "x"],
-            &["api", "-f", "a=b", "x"],
-            &["api", "-F", "a=b", "x"],
-            &["api", "--field", "a=b", "x"],
-            &["api", "--raw-field", "a=b", "x"],
-            &["api", "--input", "f", "x"],
+            &["api", "-XPOST", "repos/o/r/issues"],
+            &["api", "--method", "DELETE", "repos/o/r/x"],
+            &["api", "--method=POST", "repos/o/r/x"],
+            &["api", "-f", "a=b", "repos/o/r/x"],
+            &["api", "-fa=b", "repos/o/r/x"],
+            &["api", "-F", "a=b", "repos/o/r/x"],
+            &["api", "-Fa=b", "repos/o/r/x"],
+            &["api", "--field", "a=b", "repos/o/r/x"],
+            &["api", "--field=a=b", "repos/o/r/x"],
+            &["api", "--raw-field", "a=b", "repos/o/r/x"],
+            &["api", "--raw-field=a=b", "repos/o/r/x"],
+            &["api", "--input", "f", "repos/o/r/x"],
+            &["api", "--input=f", "repos/o/r/x"],
+            &["api", "-H", "X-HTTP-Method-Override: POST", "repos/o/r/x"],
+            &["api", "--header", "X-HTTP-Method-Override: POST", "repos/o/r/x"],
+            &["api", "--header=X-HTTP-Method-Override: POST", "repos/o/r/x"],
+            &["api", "--paginate", "--jq", "-x", "repos/o/r/x"],
+            // Unknown flags and positionals of `pr` and `run`.
             &["pr", "list", "--admin"],
             &["pr", "list", "--auto"],
             &["pr", "list", "--squash"],
             &["pr", "list", "--rebase"],
+            &["pr", "list", "--repo=o/r"],
+            &["pr", "list", "--repo", "--json"],
+            &["pr", "list", "1"],
+            &["pr", "view", "x", "--repo", "o/r"],
+            &["pr", "view", "1", "2"],
+            &["run", "list", "--web"],
+            &["run", "list", "--repo", "o/r", "--exit-status"],
         ] {
             assert!(!gh_call_allowed(&strings(bad)), "{bad:?}");
         }
         // The check is enforced where the calls are made: a forbidden call never reaches the runner.
         let r = reads(Rec::new(|_| unreachable!()));
         assert!(r.gh(&["pr", "merge", "1"]).is_err());
+        assert!(r.gh(&["api", "--method=POST", "repos/o/r/x"]).is_err());
         assert!(r.runner.calls.borrow().is_empty());
     }
 
@@ -1137,8 +1225,18 @@ mod tests {
             assert!(err.contains("not allowed"), "{verb}: {err}");
             assert!(r.git_output(&strings(&[verb])).is_err(), "{verb}");
         }
-        // `-c key=value` before the verb does not hide it.
+        // `-c key=value` before the verb does not hide it, and only one `-c` is let through.
         assert!(r.git(&strings(&["-c", "core.quotePath=false", "push"])).unwrap_err().to_string().contains("not allowed"));
+        for (key, verb) in [
+            ("core.sshCommand=x", "fetch"),
+            ("diff.external=x", "diff"),
+            ("core.fsmonitor=x", "diff"),
+            ("core.quotePath=true", "diff"),
+            ("core.quotePath=false;x", "diff"),
+        ] {
+            let err = r.git(&strings(&["-c", key, verb])).unwrap_err().to_string();
+            assert!(err.contains("not allowed"), "{key}: {err}");
+        }
         assert!(r.git(&strings(&["-c", "core.quotePath=false", "diff", "--name-only", "HEAD", "--"])).is_ok());
         assert!(r.git(&strings(&["--exec-path=/x", "diff"])).is_err(), "an option before the verb is refused");
         for verb in ["ls-remote", "fetch", "diff", "merge-base"] {

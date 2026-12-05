@@ -51,21 +51,23 @@ impl<F: Fn(&[String]) -> Result<String, SourceError>> GhRunner for F {
 /// The real `gh`; it inherits the `GH_TOKEN` environment the person sets up.
 pub struct Gh;
 
+/// Runs a program as `gh` and gives its standard output and error; a failure quotes the
+/// standard error redacted. A function of the program so a test can use a fake one.
+pub(crate) fn run_program(program: &std::ffi::OsStr, args: &[String]) -> Result<(String, String), SourceError> {
+    let output = Command::new(program).args(args).output().map_err(|e| SourceError::Command(format!("gh cannot be run: {e}")))?;
+    if !output.status.success() {
+        return Err(SourceError::Command(format!("gh {} failed: {}", args.join(" "), redact(String::from_utf8_lossy(&output.stderr).trim(), &[]))));
+    }
+    read_lenient(output)
+}
+
 impl GhRunner for Gh {
     fn run(&self, args: &[String]) -> Result<String, SourceError> {
-        let output = Command::new("gh").args(args).output().map_err(|e| SourceError::Command(format!("gh cannot be run: {e}")))?;
-        if !output.status.success() {
-            return Err(SourceError::Command(format!("gh {} failed: {}", args.join(" "), redact(String::from_utf8_lossy(&output.stderr).trim(), &[]))));
-        }
-        String::from_utf8(output.stdout).map_err(|e| SourceError::Malformed(e.to_string()))
+        run_program("gh".as_ref(), args).map(|(stdout, _)| stdout)
     }
 
     fn run_with_stderr(&self, args: &[String]) -> Result<(String, String), SourceError> {
-        let output = Command::new("gh").args(args).output().map_err(|e| SourceError::Command(format!("gh cannot be run: {e}")))?;
-        if !output.status.success() {
-            return Err(SourceError::Command(format!("gh {} failed: {}", args.join(" "), redact(String::from_utf8_lossy(&output.stderr).trim(), &[]))));
-        }
-        read_lenient(output)
+        run_program("gh".as_ref(), args)
     }
 
     fn run_lenient(&self, args: &[String]) -> Result<(String, String), SourceError> {
@@ -251,6 +253,20 @@ impl<P: BranchHasPr, G: Remote> TakenElsewhere for LocalWork<P, G> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_failing_gh_quotes_its_stderr_redacted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("gh");
+        std::fs::write(&fake, "#!/bin/sh\necho 'HTTP 401 Bearer abcdef0123456789abcdef' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let args = vec!["api".to_string(), "repos/o/r".to_string()];
+        for result in [run_program(fake.as_os_str(), &args).map(|o| o.0), run_program(fake.as_os_str(), &args).map(|o| o.1)] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("HTTP 401") && !err.contains("abcdef0123456789abcdef"), "{err}");
+        }
+    }
 
     const BRANCH: &str = "alex/clm-12-show-the-bus-stops";
 
