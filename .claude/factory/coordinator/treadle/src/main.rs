@@ -1360,7 +1360,15 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), "another pass is running\n");
         assert!(!db.exists(), "a pass that finds the lock held must not open the database");
         drop(first_lock);
-        let (_lock, _store) = begin_live_pass(&db, &mut Vec::new()).unwrap().unwrap();
+        // A dropped lock may stay held for a moment by a child another test is spawning (see `lock::is_free_soon`).
+        let (_lock, _store) = (0..400)
+            .find_map(|_| {
+                begin_live_pass(&db, &mut Vec::new()).unwrap().or_else(|| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    None
+                })
+            })
+            .expect("the lock is released");
         assert!(db.exists());
     }
 
@@ -1544,7 +1552,7 @@ mod tests {
         }
         // A live pass would hold the lock: it is free now.
         std::fs::create_dir_all(w.state()).unwrap();
-        assert!(lock::try_lock(&merge_lock_path(&w.cfg.db_path)).unwrap().is_some());
+        assert!(lock::is_free_soon(&merge_lock_path(&w.cfg.db_path)));
     }
 
     #[test]
@@ -1561,7 +1569,7 @@ mod tests {
         assert!(ran.out.contains("treadle merge once\n") && ran.out.contains("errors:"), "{}", ran.out);
         assert!(ran.out.trim_end().lines().last().unwrap().starts_with("merge: "), "{}", ran.out);
         assert_eq!(std::fs::read_dir(w.tmp()).unwrap().count(), 0, "the scratch directory is removed");
-        assert!(lock::try_lock(&merge_lock_path(&w.cfg.db_path)).unwrap().is_some(), "the lock is released");
+        assert!(lock::is_free_soon(&merge_lock_path(&w.cfg.db_path)), "the lock is released");
         assert!(ran.shell.iter().all(|c| c.contains("worktree list")), "{:?}", ran.shell);
     }
 
@@ -1632,7 +1640,7 @@ mod tests {
         );
         assert_eq!(store.open_stop().unwrap(), None);
         assert_eq!((ran.handlers, ran.gh.len(), ran.shell.len()), (0, 0, 0));
-        assert!(lock::try_lock(&merge_lock_path(&w.cfg.db_path)).unwrap().is_some(), "the lock is released");
+        assert!(lock::is_free_soon(&merge_lock_path(&w.cfg.db_path)), "the lock is released");
     }
 
     #[test]
