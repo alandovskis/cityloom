@@ -5,6 +5,7 @@ pub mod deploy;
 pub mod facts;
 pub mod place;
 pub mod provider;
+pub mod queue;
 pub mod record;
 pub mod triage;
 pub mod trust;
