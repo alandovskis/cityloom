@@ -878,4 +878,13 @@ mod tests {
         assert!(parse(&v(&["run"])).is_err());
         assert!(parse(&v(&["shadow", "once", "--config", "t", "--bogus"])).is_err());
     }
+
+    #[test]
+    fn a_test_that_the_intake_skill_carries_the_owner_guard_line() {
+        // The real file, not a copy: the manifest sits at .claude/factory/coordinator/treadle/.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let skill = std::fs::read_to_string(root.join(".claude/skills/factory-intake/SKILL.md")).expect("the intake skill is committed");
+        assert!(skill.contains(r#"`.claude/factory/owners.json` says `"intake": "treadle"`"#), "the guard line names the owners.json key");
+        assert!(skill.contains("stop this pass"));
+    }
 }
