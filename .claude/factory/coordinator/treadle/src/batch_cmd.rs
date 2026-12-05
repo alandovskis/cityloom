@@ -106,6 +106,21 @@ fn level_word(level: Level) -> &'static str {
     }
 }
 
+/// Where the redacted standard error of a command starts in an `Unreadable` message.
+pub const STDERR_MARK: &str = " | stderr: ";
+const STDERR_LIMIT: usize = 1500;
+
+/// An unreadable answer with the command's standard error appended, redacted and cut short: the
+/// parsers see standard output only, and a STOP should say what the command complained of.
+fn with_stderr(message: String, stderr: &str) -> String {
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        return message;
+    }
+    let shown: String = redact(stderr, &[]).chars().take(STDERR_LIMIT).collect();
+    format!("{message}{STDERR_MARK}{shown}")
+}
+
 pub struct BatchPy<'a> {
     pub shell: &'a dyn Shell,
     /// `<M>/.claude/factory`
@@ -138,20 +153,29 @@ impl BatchPy<'_> {
     pub fn conflicts(&self, repo: &Path, ours: &str, theirs: &str) -> ConflictOutcome {
         let repo = repo.to_string_lossy();
         let (out, exit) = self.batch(&["conflicts", "--repo", &repo, "--ours", ours, "--theirs", theirs]);
-        parse_conflicts(&out.stdout, exit)
+        match parse_conflicts(&out.stdout, exit) {
+            ConflictOutcome::Unreadable(m) => ConflictOutcome::Unreadable(with_stderr(m, &out.stderr)),
+            other => other,
+        }
     }
 
     pub fn level(&self, repo: &Path, base: &str, head: &str, body_file: &Path) -> LevelOutcome {
         let (repo, body) = (repo.to_string_lossy(), body_file.to_string_lossy());
         let (out, exit) = self.batch(&["level", "--repo", &repo, "--base", base, "--head", head, "--body-file", &body]);
-        parse_level(&out.stdout, exit)
+        match parse_level(&out.stdout, exit) {
+            LevelOutcome::Unreadable(m) => LevelOutcome::Unreadable(with_stderr(m, &out.stderr)),
+            other => other,
+        }
     }
 
     /// `message` is one argv entry: nothing interprets it.
     pub fn merge(&self, repo: &Path, head: &str, message: &str) -> MergeOutcome {
         let repo = repo.to_string_lossy();
         let (out, exit) = self.batch(&["merge", "--repo", &repo, "--head", head, "--message", message]);
-        parse_merge(&out.stdout, exit)
+        match parse_merge(&out.stdout, exit) {
+            MergeOutcome::Unreadable(m) => MergeOutcome::Unreadable(with_stderr(m, &out.stderr)),
+            other => other,
+        }
     }
 
     pub fn bump(&self, repo: &Path, base: &str, levels: &[Level]) -> BumpOutcome {
@@ -162,7 +186,10 @@ impl BatchPy<'_> {
             args.push(level_word(*level));
         }
         let (out, exit) = self.batch(&args);
-        parse_bump(&out.stdout, exit)
+        match parse_bump(&out.stdout, exit) {
+            BumpOutcome::Unreadable(m) => BumpOutcome::Unreadable(with_stderr(m, &out.stderr)),
+            other => other,
+        }
     }
 
     /// An installation token of the GitHub App (`factory.py token`). The error never holds the output's stdout.
@@ -299,5 +326,35 @@ mod tests {
     fn a_timed_out_batch_command_is_unreadable() {
         let shell = Recorder::new(vec![CmdOut { stdout: String::new(), stderr: String::new(), status: None }]);
         assert!(matches!(batch(&shell).merge(Path::new("/w"), SHA, "m"), MergeOutcome::Unreadable(_)));
+    }
+
+    #[test]
+    fn an_unreadable_answer_carries_the_redacted_stderr() {
+        let out = CmdOut { stdout: "REFUSED x".into(), stderr: "boom ghs_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n".into(), status: Some(7) };
+        let shell = Recorder::new(vec![out.clone(), out.clone(), out.clone(), out]);
+        let b = batch(&shell);
+        let w = Path::new("/w");
+        let texts = [
+            match b.level(w, "s", SHA, Path::new("/b")) {
+                LevelOutcome::Unreadable(m) => m,
+                other => panic!("{other:?}"),
+            },
+            match b.merge(w, SHA, "m") {
+                MergeOutcome::Unreadable(m) => m,
+                other => panic!("{other:?}"),
+            },
+            match b.bump(w, "s", &[Level::Patch]) {
+                BumpOutcome::Unreadable(m) => m,
+                other => panic!("{other:?}"),
+            },
+            match b.conflicts(w, "a", "b") {
+                ConflictOutcome::Unreadable(m) => m,
+                other => panic!("{other:?}"),
+            },
+        ];
+        for m in texts {
+            assert!(m.starts_with("exit 7: REFUSED x") && m.contains(&format!("{STDERR_MARK}boom")), "{m}");
+            assert!(!m.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"), "{m}");
+        }
     }
 }

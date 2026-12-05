@@ -9,8 +9,11 @@ mod deploy_pass;
 mod faults_gate;
 mod gitfacts;
 mod github;
+// Tasks 10 to 13 (the rest of the integration run and the pass) use it; until then only its tests do.
 mod intake_pass;
 mod intake_queue;
+#[cfg_attr(not(test), expect(dead_code))]
+mod integrate;
 mod linear;
 mod lock;
 // Task 12 (the merge pass) and Task 13 (the command) use it; until then only its tests do.
