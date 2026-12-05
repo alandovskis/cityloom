@@ -75,7 +75,7 @@ pub struct RunnerConfig {
 ///
 /// Limits of this list, which the station's other defences cover instead:
 /// - `Read` and `cat` can read any file the sandbox's uid can see (for example `/proc/self/environ`); only the sandbox
-///   and `claude_cmd::filtered_env` keep a secret out of reach, not this list.
+///   and `claude_cmd::UNSET_ENV` keep a secret out of reach, not this list.
 /// - It relies on Claude Code splitting a compound command (`a && b`, `a; b`, pipes) and checking each part against the
 ///   allow and deny rules. That is unverified live.
 /// - `git diff`, `git show` and `git log` write a file with `--output` and run drivers with `--ext-diff` and

@@ -228,7 +228,7 @@ fn prepare(cfg: &RunnerConfig, job: &StationJob, started_at: i64) -> Result<(Str
     // Two separate draws: the nonce is in Claude's command line (a marker), the fragment is in the sandbox's name.
     let nonce = new_nonce()?;
     let name = sandbox_name(job.station, started_at, &new_nonce()?)?;
-    let prompt = station_prompt(job.agent_file_text, job.issue_block);
+    let prompt = station_prompt(job.agent_file_text, job.issue_block, &cfg.claude_allowed_tools);
     let command = build(job.station, &prompt, job.schema, cfg, &job.issue.identifier, &nonce)?;
     Ok((name, command, check))
 }
