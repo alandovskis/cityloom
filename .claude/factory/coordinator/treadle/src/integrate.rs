@@ -15,11 +15,12 @@ use treadle_core::ci::{
 };
 use treadle_core::claude::redact;
 use treadle_core::gates::{CheckLine, Level, LevelOutcome};
-use treadle_core::merge_plan::ApprovedPr;
+use treadle_core::merge_plan::{ApprovedPr, Dispatch, parse_batch_body};
 
 use crate::batch_cmd::{BatchPy, BumpOutcome, MergeOutcome, STDERR_MARK, level_word, refusal_is_whole_checkout};
 use crate::merge_github::{PrState, RunSummary};
 use crate::shell::{Cmd, CmdOut, Shell};
+use crate::store::{Lineage, MergeStop, Store};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -30,6 +31,8 @@ const MINUTE: Duration = Duration::from_secs(60);
 /// The runbook's "at most five times".
 const RETRIES: usize = 5;
 const SHOWN: usize = 1500;
+/// The runbook's cap: at most three rebuilds of a batch.
+const MAX_REBUILDS: u32 = 3;
 /// Git verbs this run never uses: the runbook's **Never** list. Merges go through `batch.py merge` alone.
 const FORBIDDEN_VERBS: [&str; 5] = ["merge", "rebase", "cherry-pick", "revert", "--amend"];
 const VERSION_FILES: [&str; 2] = ["Cargo.lock", "crates/cityloom_editor/Cargo.toml"];
@@ -50,6 +53,23 @@ pub struct MergeRead {
     pub state: String,
     /// `None` while the PR has no merge commit (the runbook's `null`).
     pub merge_commit: Option<String>,
+}
+
+/// The integration PR as **Resume** item 1 reads it: `gh api repos/<repo>/pulls/<B>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntegrationPr {
+    /// `user.type`: `Bot` for the GitHub App's PRs.
+    pub user_type: String,
+    /// `open` or `closed`.
+    pub state: String,
+    pub draft: bool,
+    pub base: String,
+    /// `head.repo.full_name`: a fork's is not the repository's.
+    pub head_repo: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    /// `created_at`, seconds since the epoch: CI patience counts from it.
+    pub created_at: i64,
 }
 
 /// The reads of `gh` the steps use. Failures are texts: a read that failed, was cut off or came
@@ -74,6 +94,10 @@ pub trait IGh {
     fn merge_read(&self, pr: u64) -> Result<MergeRead, String>;
     /// Step 9: an included PR's state, head, whether it is from a fork, and its branch.
     fn pr_branch(&self, pr: u64) -> Result<PrBranch, String>;
+    /// **Resume** item 1: the integration PR over REST (`gh api repos/<repo>/pulls/<B>`). A field
+    /// that is missing or null (a deleted fork's `head.repo`), a time that does not parse or a
+    /// failed or cut-off read is an `Err`, never a PR that happens to look right.
+    fn integration_pr(&self, pr: u64) -> Result<IntegrationPr, String>;
 }
 
 /// Where the one infrastructure re-run per batch is remembered between passes (the store, in
@@ -156,6 +180,10 @@ pub enum Progress {
     /// Throw the batch away and build it again from the new `main`, without these PRs.
     Rebuild {
         drop: Vec<LeftOut>,
+    },
+    /// `run_dispatch` was given `Dispatch::No`: nothing was run, nothing is recorded.
+    Idle {
+        why: String,
     },
 }
 
@@ -369,6 +397,51 @@ impl Run<'_, '_> {
     }
 }
 
+/// Step 2.1: a worktree left behind is removed, when it holds `HEAD` or an `integration/` branch.
+fn clear_stale_worktree(env: &Env) -> Result<(), String> {
+    let (m, w) = (&env.main_dir, &env.worktree);
+    let listed = env.git_ok(m, &["worktree", "list", "--porcelain"])?;
+    if listed.lines().any(|l| l == format!("worktree {}", w.display())) {
+        let at = env.git_ok(w, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        let at = at.trim();
+        if at != "HEAD" && !at.starts_with("integration/") {
+            return Err(format!("the worktree {} holds `{at}`, which is not an integration branch", w.display()));
+        }
+        env.git_ok(m, &["worktree", "remove", "--force", &w.to_string_lossy()])?;
+    }
+    Ok(())
+}
+
+/// Steps 4.1 to 4.4: the version raised once from `start` by `levels`, in the files the runbook
+/// names, and committed. `Ok(None)` is the runbook's `no version`. The branch check of 4.1 is the
+/// caller's; an `Err` is the step that stopped and why.
+fn raise_version(env: &Env, w: &Path, start: &str, levels: &[Level]) -> Result<Option<String>, (&'static str, String)> {
+    let printed = match env.batch.bump(w, start, levels) {
+        BumpOutcome::Version(v) => v,
+        BumpOutcome::Unreadable(message) => return Err(("step 4.1", format!("batch.py bump was not readable: {message}"))),
+    };
+    let version = levels.iter().any(|l| *l != Level::None).then_some(printed);
+    let mut update = Cmd::new("cargo", &["update", "-q", "-p", "cityloom_editor"], CARGO_TIMEOUT);
+    update.cwd = Some(w.to_path_buf());
+    let done = env.shell.run(&update);
+    if done.status != Some(0) {
+        return Err(("step 4.2", format!("cargo update failed (status {:?}): {}", done.status, shown(&done.stderr))));
+    }
+    let numstat = env.git_ok(w, &["diff", "--numstat"]).map_err(|e| ("step 4.3", e))?;
+    let diff = env.git_ok(w, &["diff", "-U0"]).map_err(|e| ("step 4.3", e))?;
+    if !version_diff_ok(&numstat, &diff) {
+        return Err(("step 4.3", format!("the working tree holds more than a version change: {}", shown(&numstat))));
+    }
+    if !numstat.trim().is_empty() {
+        let Some(version) = &version else {
+            return Err(("step 4.4", format!("the version files changed ({}) but every level is none: no version", shown(&numstat))));
+        };
+        let message = format!("Raise the version to {version}");
+        env.git_ok(w, &["commit", "-q", "-m", &message, "--", VERSION_FILES[0], VERSION_FILES[1]]).map_err(|e| ("step 4.4", e))?;
+    }
+    Ok(version)
+}
+
 /// Steps 1 to 4 of the runbook: the batch merged onto `integration/<stamp>` in the worktree, with
 /// its one version commit. Any STOP of the runbook is an `Err`.
 pub fn build_batch(env: &Env, approved: &[ApprovedPr]) -> Result<Batch, Stop> {
@@ -412,15 +485,7 @@ pub fn build_batch(env: &Env, approved: &[ApprovedPr]) -> Result<Batch, Stop> {
 
     // 2. The integration branch.
     let w = &env.worktree;
-    let listed = env.git_ok(m, &["worktree", "list", "--porcelain"]).map_err(|e| early("step 2.1", e))?;
-    if listed.lines().any(|l| l == format!("worktree {}", w.display())) {
-        let at = env.git_ok(w, &["rev-parse", "--abbrev-ref", "HEAD"]).map_err(|e| early("step 2.1", e))?;
-        let at = at.trim();
-        if at != "HEAD" && !at.starts_with("integration/") {
-            return Err(early("step 2.1", format!("the worktree {} holds `{at}`, which is not an integration branch", w.display())));
-        }
-        env.git_ok(m, &["worktree", "remove", "--force", &w.to_string_lossy()]).map_err(|e| early("step 2.1", e))?;
-    }
+    clear_stale_worktree(env).map_err(|e| early("step 2.1", e))?;
     let mut stamp = String::new();
     let mut added = false;
     for attempt in 0..=RETRIES {
@@ -548,29 +613,7 @@ pub fn build_batch(env: &Env, approved: &[ApprovedPr]) -> Result<Batch, Stop> {
     // 4. One version commit.
     run.own_branch("step 4.1")?;
     let levels: Vec<Level> = included.iter().map(|i| i.level).collect();
-    let printed = match env.batch.bump(w, &start, &levels) {
-        BumpOutcome::Version(v) => v,
-        BumpOutcome::Unreadable(message) => return Err(run.stop("step 4.1", format!("batch.py bump was not readable: {message}"))),
-    };
-    let version = levels.iter().any(|l| *l != Level::None).then_some(printed);
-    let mut update = Cmd::new("cargo", &["update", "-q", "-p", "cityloom_editor"], CARGO_TIMEOUT);
-    update.cwd = Some(w.clone());
-    let done = env.shell.run(&update);
-    if done.status != Some(0) {
-        return Err(run.stop("step 4.2", format!("cargo update failed (status {:?}): {}", done.status, shown(&done.stderr))));
-    }
-    let numstat = env.git_ok(w, &["diff", "--numstat"]).map_err(|e| run.stop("step 4.3", e))?;
-    let diff = env.git_ok(w, &["diff", "-U0"]).map_err(|e| run.stop("step 4.3", e))?;
-    if !version_diff_ok(&numstat, &diff) {
-        return Err(run.stop("step 4.3", format!("the working tree holds more than a version change: {}", shown(&numstat))));
-    }
-    if !numstat.trim().is_empty() {
-        let Some(version) = &version else {
-            return Err(run.stop("step 4.4", format!("the version files changed ({}) but every level is none: no version", shown(&numstat))));
-        };
-        let message = format!("Raise the version to {version}");
-        env.git_ok(w, &["commit", "-q", "-m", &message, "--", VERSION_FILES[0], VERSION_FILES[1]]).map_err(|e| run.stop("step 4.4", e))?;
-    }
+    let version = raise_version(env, w, &start, &levels).map_err(|(step, why)| run.stop(step, why))?;
     let status = env.git_ok(w, &["status", "--porcelain", "--untracked-files=normal"]).map_err(|e| run.stop("step 4.5", e))?;
     if !status.trim().is_empty() {
         return Err(run.stop("step 4.5", format!("git status of the worktree prints: {}", shown(&status))));
@@ -698,19 +741,7 @@ impl Ctx<'_, '_> {
 
     /// RED with an integration PR: close it, keep its branch (no `--delete-branch`).
     fn red(&self, pr: u64, what: String) -> Progress {
-        let repo = self.env.repo;
-        let closed = self.env.shell.run(&self.gh_cmd(&["pr", "close", &pr.to_string(), "--repo", repo], GH_TIMEOUT));
-        let state_left = if closed.status == Some(0) {
-            format!("integration PR #{pr} closed, branch integration/{} kept on origin", self.b.stamp)
-        } else {
-            format!(
-                "integration PR #{pr} could not be closed (status {:?}: {}) and is still open; branch integration/{} is kept on origin",
-                closed.status,
-                shown(&closed.stderr),
-                self.b.stamp
-            )
-        };
-        Progress::Red(Red { what: shown_long(&what), included: self.b.included.clone(), left_out: self.b.left_out.clone(), state_left })
+        red(self.env, self.b, Some(pr), what)
     }
 }
 
@@ -818,16 +849,7 @@ pub fn test_and_push(env: &Env, b: &Batch) -> Result<Tip, Progress> {
                 if !names.is_empty() {
                     what.push_str(&format!("\nfailed tests: {}", names.join("\n")));
                 }
-                Progress::Red(Red {
-                    what: shown_long(&what),
-                    included: b.included.clone(),
-                    left_out: b.left_out.clone(),
-                    state_left: format!(
-                        "no integration PR was opened and nothing was pushed; the local branch integration/{} is kept in {}",
-                        b.stamp,
-                        w.display()
-                    ),
-                })
+                red(env, b, None, what)
             }
             None => {
                 let mut why = String::from("a broken setup: no log shows a failing test, a compiler error or a format finding.");
@@ -1019,15 +1041,23 @@ fn stop_at_ci(c: &Ctx, pr: u64, tip: &str, why: &str) -> Progress {
     }
 }
 
-/// **A failed check** (6.3): judge every failed check before acting.
-fn failed_check(c: &Ctx, pr: u64, tip: &str, failed: &[CheckLine], rerun_used: bool) -> Progress {
-    let env = c.env;
-    let stop = |why: String| Progress::Stopped(c.stop("step 6, A failed check", why, c.open_state(pr, tip)));
+/// What judging the failed checks found, before anything is done about it.
+enum Judged {
+    /// The batch is RED, with what to say.
+    Red(String),
+    /// A log was not read: a STOP, never a rebuild.
+    Unread(String),
+    /// Every failure is an infrastructure failure: each run with the log lines that show it.
+    Infra(Vec<(u64, Vec<String>)>),
+}
+
+/// **A failed check** (6.3), the judging half: every failed check is judged, and nothing is done.
+fn judge_failed(env: &Env, failed: &[CheckLine]) -> Judged {
     // The check `CI` only sums up the others: its log is not read.
     let others: Vec<&CheckLine> = failed.iter().filter(|l| l.name != "CI").collect();
     if only_ci_summary_failed(failed) || others.is_empty() {
         let names: Vec<String> = failed.iter().map(|l| format!("{} ({}): {}", l.name, l.bucket, l.link)).collect();
-        return c.red(pr, format!("the check CI sums up the others and failed: {}", names.join(", ")));
+        return Judged::Red(format!("the check CI sums up the others and failed: {}", names.join(", ")));
     }
     let mut reds = Vec::new();
     let mut unread = Vec::new();
@@ -1050,16 +1080,32 @@ fn failed_check(c: &Ctx, pr: u64, tip: &str, failed: &[CheckLine], rerun_used: b
         }
     }
     if !reds.is_empty() {
-        return c.red(pr, reds.join("\n"));
+        return Judged::Red(reds.join("\n"));
     }
     if !unread.is_empty() {
-        return stop(unread.join("; "));
+        return Judged::Unread(unread.join("; "));
     }
+    Judged::Infra(infra)
+}
+
+/// **A failed check** (6.3): judge, then act: RED closes the PR, a log not read is a STOP, and an
+/// infrastructure failure is re-run once.
+fn failed_check(c: &Ctx, pr: u64, tip: &str, failed: &[CheckLine], rerun_used: bool) -> Progress {
+    match judge_failed(c.env, failed) {
+        Judged::Red(what) => c.red(pr, what),
+        Judged::Unread(why) => Progress::Stopped(c.stop("step 6, A failed check", why, c.open_state(pr, tip))),
+        Judged::Infra(infra) => rerun_infra(c, pr, tip, &infra, rerun_used),
+    }
+}
+
+/// The one re-run per batch of infrastructure failures: a second one is a **Stop at CI**.
+fn rerun_infra(c: &Ctx, pr: u64, tip: &str, infra: &[(u64, Vec<String>)], rerun_used: bool) -> Progress {
+    let env = c.env;
     let quoted: Vec<String> = infra.iter().flat_map(|(run, lines)| lines.iter().map(move |l| format!("run {run}: {l}"))).collect();
     let quoted = quoted.join("\n");
     // One re-run per batch, and only of runs on their first attempt.
     let mut attempts = Vec::new();
-    for (run, _) in &infra {
+    for (run, _) in infra {
         match env.gh.run_attempt(*run) {
             Ok(a) => attempts.push(a),
             Err(e) => return stop_at_ci(c, pr, tip, &format!("the attempt of run {run} could not be read: {}\n{quoted}", shown(&e))),
@@ -1071,13 +1117,13 @@ fn failed_check(c: &Ctx, pr: u64, tip: &str, failed: &[CheckLine], rerun_used: b
     if let Err(e) = env.rerun.note(pr) {
         return stop_at_ci(c, pr, tip, &format!("{e}\n{quoted}"));
     }
-    for (run, _) in &infra {
+    for (run, _) in infra {
         let out = env.shell.run(&c.gh_cmd(&["run", "rerun", &run.to_string(), "--failed", "--repo", env.repo], GH_TIMEOUT));
         if out.status != Some(0) {
             return stop_at_ci(c, pr, tip, &format!("gh run rerun {run} was refused (status {:?}): {}", out.status, shown(&out.stderr)));
         }
     }
-    for (run, _) in &infra {
+    for (run, _) in infra {
         let mut reads = 0;
         loop {
             match env.gh.run_attempt(*run) {
@@ -1328,6 +1374,546 @@ fn close_included(c: &Ctx, pr: u64, merge_sha: String) -> Progress {
     Progress::Merged(Merged { pr, version: c.b.version.clone().unwrap_or_else(|| "no version".to_string()), merge_sha, included, left_out, state_left })
 }
 
+// ---- Resume, rebuild and throw away (Task 11) ---------------------------------------------------
+
+/// The integration PR a rebuild throws away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenBatch {
+    pub pr: u64,
+    pub stamp: String,
+    pub included: Vec<Included>,
+    pub left_out: Vec<LeftOut>,
+}
+
+/// What the dispatch's run keeps of the batch it is driving: for a rebuild, for the stop it records.
+#[derive(Default)]
+struct Track {
+    open: Option<OpenBatch>,
+    tip: Option<String>,
+}
+
+/// Resume, item 1: the integration PR is the factory's own, `Bot open false main <repo>
+/// integration/<yyyymmdd-hhmm> <tip>`. The stamp, or what differed.
+fn factory_stamp(pr: &IntegrationPr, repo: &str) -> Result<String, String> {
+    let stamp = pr
+        .head_ref
+        .strip_prefix("integration/")
+        .filter(|s| s.len() == 13 && s.bytes().enumerate().all(|(i, b)| if i == 8 { b == b'-' } else { b.is_ascii_digit() }));
+    match stamp {
+        Some(stamp)
+            if pr.user_type == "Bot"
+                && pr.state == "open"
+                && !pr.draft
+                && pr.base == "main"
+                && pr.head_repo.eq_ignore_ascii_case(repo)
+                && is_full_sha(&pr.head_sha) =>
+        {
+            Ok(stamp.to_string())
+        }
+        _ => Err(format!(
+            "the integration PR reads `{} {} {} {} {} {} {}`, not `Bot open false main {repo} integration/<yyyymmdd-hhmm> <tip>`",
+            shown(&pr.user_type),
+            shown(&pr.state),
+            pr.draft,
+            shown(&pr.base),
+            shown(&pr.head_repo),
+            shown(&pr.head_ref),
+            shown(&pr.head_sha)
+        )),
+    }
+}
+
+fn level_of(word: &str) -> Option<Level> {
+    match word {
+        "none" => Some(Level::None),
+        "patch" => Some(Level::Patch),
+        "minor" => Some(Level::Minor),
+        _ => None,
+    }
+}
+
+/// Resume, item 2: the batch's included PRs, in the body's order. At least one line, each
+/// `- #<N> <head> CLM-<n> <level>` or `- #<N> <head> <level>`, a lowercase 40-character head and a
+/// level `none`, `patch` or `minor`; a PR twice is no batch.
+fn included_of_body(body: &str) -> Result<Vec<Included>, String> {
+    let mut out: Vec<Included> = Vec::new();
+    for line in parse_batch_body(body)? {
+        let level = level_of(&line.level).ok_or_else(|| format!("the level `{}` of #{} is not none, patch or minor", shown(&line.level), line.pr))?;
+        if !is_full_sha(&line.head) {
+            return Err(format!("the head of #{} is not 40 lowercase hex characters: {}", line.pr, shown(&line.head)));
+        }
+        if out.iter().any(|i| i.pr == line.pr) {
+            return Err(format!("#{} is in the body twice", line.pr));
+        }
+        out.push(Included { pr: line.pr, head: line.head, issue: line.issue, level });
+    }
+    Ok(out)
+}
+
+/// Resume, items 7 and 8: the batch made again beside the branch and compared with it.
+/// `Ok` is the version the batch raised, `None` for `no version`.
+fn prove(c: &Ctx, number: u64, tip: &str, included: &[Included]) -> Result<Option<String>, Stop> {
+    let env = c.env;
+    let (m, w) = (&env.main_dir, c.w());
+    let start = c.b.start.as_str();
+    let stop = |step: &str, why: String| c.stop(&format!("Resume {step}"), why, c.open_state(number, tip));
+    let detached = |step: &str| -> Result<(), Stop> {
+        let at = env.git_ok(w, &["rev-parse", "--abbrev-ref", "HEAD"]).map_err(|e| stop(step, e))?;
+        if at.trim() == "HEAD" { Ok(()) } else { Err(stop(step, format!("the worktree is on `{}`, not a detached HEAD: another run has taken it", at.trim()))) }
+    };
+    // 7. Make it again beside it.
+    clear_stale_worktree(env).map_err(|e| stop("item 7", e))?;
+    let added = env.git(m, &["worktree", "add", "--detach", &w.to_string_lossy(), start], GIT_TIMEOUT);
+    if added.status != Some(0) {
+        return Err(stop("item 7", format!("git worktree add failed (status {:?}): {}", added.status, shown(&added.stderr))));
+    }
+    for inc in included {
+        let n = inc.pr;
+        let pulled = env.git(w, &["fetch", "-q", "origin", &format!("refs/pull/{n}/head")], FETCH_TIMEOUT);
+        if pulled.status != Some(0) {
+            return Err(stop("item 7", format!("git fetch of PR #{n} failed (status {:?}): {}", pulled.status, shown(&pulled.stderr))));
+        }
+        detached("item 7")?;
+        let message = match &inc.issue {
+            Some(issue) => format!("Merge #{n} ({issue})"),
+            None => format!("Merge #{n}"),
+        };
+        match env.batch.merge(w, &inc.head, &message) {
+            MergeOutcome::Merged(_) => {}
+            MergeOutcome::Conflicts(paths) => return Err(stop("item 7", format!("making the batch again, #{n} conflicts: {}", shown(&paths.join(", "))))),
+            MergeOutcome::Refused(why) => return Err(stop("item 7", format!("making the batch again, #{n} was refused: REFUSED {}", shown(&why)))),
+            MergeOutcome::Unreadable(message) => return Err(stop("item 7", format!("batch.py merge of #{n} was not readable: {}", shown(&message)))),
+        }
+    }
+    detached("item 7")?;
+    let levels: Vec<Level> = included.iter().map(|i| i.level).collect();
+    let version = raise_version(env, w, start, &levels).map_err(|(step, why)| stop(&format!("item 7, {step}"), why))?;
+
+    // 8. Compare.
+    let mut differ: Vec<String> = Vec::new();
+    let read = |args: &[&str]| env.git_ok(w, args).map(|out| out.trim().to_string()).map_err(|e| stop("item 8", e));
+    let (made, kept) = (read(&["rev-parse", "HEAD^{tree}"])?, read(&["rev-parse", &format!("{tip}^{{tree}}")])?);
+    if made != kept {
+        differ.push(format!("the tree made again is {made}, the branch's is {kept}"));
+    }
+    let heads: Vec<&str> = included.iter().map(|i| i.head.as_str()).collect();
+    let count = |from: &str| {
+        let mut args = vec!["rev-list", "--count", from, "--not", start];
+        args.extend(&heads);
+        read(&args)
+    };
+    let (made, kept) = (count("HEAD")?, count(tip)?);
+    if made != kept {
+        differ.push(format!("{made} commits are on the batch made again beyond main and the heads, {kept} on the branch"));
+    }
+    for inc in included {
+        match env.git(w, &["merge-base", "--is-ancestor", &inc.head, tip], GIT_TIMEOUT).status {
+            Some(0) => {}
+            Some(1) => differ.push(format!("the head {} of #{} is not in the branch", inc.head, inc.pr)),
+            other => return Err(stop("item 8", format!("whether the head {} of #{} is in the branch could not be read (status {other:?})", inc.head, inc.pr))),
+        }
+    }
+    if !differ.is_empty() {
+        return Err(stop("item 8", format!("the integration branch holds something the batch did not make: {}", differ.join("; "))));
+    }
+    Ok(version)
+}
+
+/// **Resume**, items 1 to 9, up to the wait for CI. An open integration PR is believed only once
+/// proved: it is the factory's own, its body is a batch, its branch is exactly that batch, and a
+/// failed check was judged before anything could rebuild it away.
+pub fn resume(env: &Env, number: u64, approved: &[ApprovedPr]) -> Progress {
+    resume_tracked(env, number, approved, &mut Track::default())
+}
+
+fn resume_tracked(env: &Env, number: u64, approved: &[ApprovedPr], track: &mut Track) -> Progress {
+    let m = &env.main_dir;
+    let early = |step: &str, why: String| {
+        Progress::Stopped(Stop { step: step.to_string(), why, state_left: format!("integration PR #{number} is as it is; nothing was changed") })
+    };
+    // 1. Read it.
+    let pr = match env.gh.integration_pr(number) {
+        Ok(pr) => pr,
+        Err(e) => return early("Resume item 1", format!("gh api pulls/{number}: {}", shown(&e))),
+    };
+    let stamp = match factory_stamp(&pr, env.repo) {
+        Ok(stamp) => stamp,
+        Err(e) => return early("Resume item 1", e),
+    };
+    let tip = pr.head_sha.clone();
+    // 2. What it holds.
+    let body = match env.gh.pr_body(number) {
+        Ok(body) => body,
+        Err(e) => return early("Resume item 2", format!("the body of #{number} could not be read: {}", shown(&e))),
+    };
+    let included = match included_of_body(&body) {
+        Ok(included) => included,
+        Err(e) => return early("Resume item 2", format!("the body of #{number} is not a batch: {e}")),
+    };
+    // 3. The branch is what the PR says.
+    if let Err(e) = env.fetch_origin() {
+        return early("Resume item 3", e);
+    }
+    match env.git_ok(m, &["rev-parse", &format!("origin/integration/{stamp}")]) {
+        Ok(at) if at.trim() == tip => {}
+        Ok(at) => return early("Resume item 3", format!("origin/integration/{stamp} is at {}, not the PR's head {tip}", shown(&at))),
+        Err(e) => return early("Resume item 3", e),
+    }
+    // 4. Where it started.
+    let start = {
+        let log = match env.git_ok(m, &["log", "--first-parent", "--format=%H", &format!("origin/main..{tip}")]) {
+            Ok(log) => log,
+            Err(e) => return early("Resume item 4", e),
+        };
+        let Some(oldest) = log.lines().map(str::trim).rfind(|l| !l.is_empty()) else {
+            return early("Resume item 4", format!("git log shows no commit between origin/main and {tip}"));
+        };
+        match env.git_ok(m, &["rev-parse", &format!("{oldest}^1")]) {
+            Ok(start) if is_full_sha(start.trim()) => start.trim().to_string(),
+            Ok(other) => return early("Resume item 4", format!("the start of the branch reads `{}`, not a full sha", shown(&other))),
+            Err(e) => return early("Resume item 4", e),
+        }
+    };
+    let mut b = Batch { stamp: stamp.clone(), start, included, left_out: Vec::new(), version: None };
+    track.open = Some(OpenBatch { pr: number, stamp: stamp.clone(), included: b.included.clone(), left_out: Vec::new() });
+    track.tip = Some(tip.clone());
+    let stop_of = |b: &Batch, step: &str, why: String| {
+        let c = Ctx { env, b };
+        Progress::Stopped(c.stop(step, why, c.open_state(number, &tip)))
+    };
+
+    // 5. A failed check is judged first.
+    let rerun_used = match env.rerun.used(number) {
+        Ok(used) => used,
+        Err(e) => return stop_of(&b, "Resume item 5", e),
+    };
+    let mut rereads = 0;
+    let failed = loop {
+        let again = match env.gh.check_lines(number) {
+            Ok((lines, stderr)) => {
+                let failed: Vec<CheckLine> = lines.iter().filter(|l| l.bucket == "fail" || l.bucket == "cancel").cloned().collect();
+                if !failed.is_empty() {
+                    break Some(failed);
+                }
+                if !lines.is_empty() || (stderr.contains("no checks reported") && !rerun_used) {
+                    break None;
+                }
+                format!("no check line of #{number}; standard error: {}", shown(&stderr))
+            }
+            Err(e) => format!("the checks of #{number} could not be read: {}", shown(&e)),
+        };
+        if rereads == RETRIES {
+            return stop_of(&b, "Resume item 5", format!("after five tries: {again}"));
+        }
+        rereads += 1;
+        (env.sleep)(MINUTE);
+    };
+    let mut red_what = None;
+    if let Some(failed) = failed {
+        match judge_failed(env, &failed) {
+            Judged::Red(what) => red_what = Some(what),
+            Judged::Unread(why) => return stop_of(&b, "step 6, A failed check", why),
+            Judged::Infra(infra) => return rerun_infra(&Ctx { env, b: &b }, number, &tip, &infra, rerun_used),
+        }
+    }
+
+    // 6. `main` moved: not after a RED, which is taken only after the proof.
+    if red_what.is_none() {
+        match env.git_ok(m, &["rev-parse", "origin/main"]) {
+            Ok(main) if main.trim() == b.start => {}
+            Ok(_) => {
+                let mut drop = Vec::new();
+                for inc in &b.included {
+                    match approved.iter().find(|a| a.number == inc.pr) {
+                        Some(a) if a.head == inc.head => {}
+                        Some(a) => drop.push(LeftOut { pr: inc.pr, reason: LeftReason::HeadMoved, output: format!("the approved list has head {}", a.head) }),
+                        None => drop.push(LeftOut { pr: inc.pr, reason: LeftReason::NoLongerApproved, output: "not on the approved list".to_string() }),
+                    }
+                }
+                return Progress::Rebuild { drop };
+            }
+            Err(e) => return stop_of(&b, "Resume item 6", e),
+        }
+    }
+
+    // 7 and 8. Prove the branch holds only the batch.
+    let version = match prove(&Ctx { env, b: &b }, number, &tip, &b.included) {
+        Ok(version) => version,
+        Err(stop) => return Progress::Stopped(stop),
+    };
+    b.version = version;
+    // All hold, and a failed check was RED: take it now.
+    if let Some(what) = red_what {
+        return red(env, &b, Some(number), what);
+    }
+    // 9. The worktree beside the branch, then the wait for CI.
+    let branch = format!("integration/{stamp}");
+    if let Err(e) = env.git_ok(&env.worktree, &["checkout", "-q", "-B", &branch, &tip]) {
+        return stop_of(&b, "Resume item 9", e);
+    }
+    wait_ci(env, &b, number, &tip, pr.created_at)
+}
+
+/// **Rebuild**, steps 1 to 5: the batch is thrown away and built again from the new `main`, without
+/// the PRs `drop` names and any the approved list no longer holds at the same head. `old` is the
+/// integration PR being thrown away; the new one joins `lineage` and the store counts the rebuild.
+/// The cap of three is this function's rule: the store only counts.
+pub fn rebuild(env: &Env, lineage: &mut Lineage, old: &OpenBatch, drop: Vec<LeftOut>, store: &mut Store) -> Progress {
+    rebuild_tracked(env, lineage, old, drop, store, &mut Track::default())
+}
+
+fn rebuild_tracked(env: &Env, lineage: &mut Lineage, old: &OpenBatch, drop: Vec<LeftOut>, store: &mut Store, track: &mut Track) -> Progress {
+    let (m, repo) = (&env.main_dir, env.repo);
+    let stopped_at = |step: &str, why: String, state_left: String| Progress::Stopped(Stop { step: step.to_string(), why, state_left });
+    let stopped = |why: String, state_left: String| stopped_at("Rebuild", why, state_left);
+    let untouched = format!("integration PR #{} is as it is", old.pr);
+    // 1. Close it, with its branch.
+    match env.gh.pr_view(old.pr) {
+        Ok(v) if v.state == "OPEN" => {}
+        Ok(v) => return stopped(format!("integration PR #{} reads {}, not OPEN", old.pr, shown(&v.state)), untouched),
+        Err(e) => return stopped(format!("gh pr view #{}: {}", old.pr, shown(&e)), untouched),
+    }
+    let closed = env.shell.run(&Cmd::new("gh", &["pr", "close", &old.pr.to_string(), "--repo", repo, "--delete-branch"], GH_TIMEOUT));
+    if closed.status != Some(0) {
+        return stopped(format!("gh pr close #{} failed (status {:?}): {}", old.pr, closed.status, shown(&closed.stderr)), untouched);
+    }
+    let thrown = format!("integration PR #{} was closed and its branch deleted on origin", old.pr);
+    // 2. The worktree and the local branch.
+    let listed = match env.git_ok(m, &["worktree", "list", "--porcelain"]) {
+        Ok(listed) => listed,
+        Err(e) => return stopped(e, thrown),
+    };
+    let ours = listed.lines().any(|l| l == format!("worktree {}", env.worktree.display()));
+    if ours && let Err(e) = env.git_ok(m, &["worktree", "remove", "--force", &env.worktree.to_string_lossy()]) {
+        return stopped(e, thrown);
+    }
+    // If it fails, leave the local branch and go on.
+    let _ = env.git_ok(m, &["branch", "-D", &format!("integration/{}", old.stamp)]);
+    // 3. At most three rebuilds of a batch.
+    if lineage.rebuilds >= MAX_REBUILDS {
+        return stopped_at(
+            "Rebuild, three rebuilds used up",
+            "this batch has been rebuilt three times already".to_string(),
+            format!("{thrown}; the worktree and the local branch were removed; nothing was built. The next run starts a new batch"),
+        );
+    }
+    // 4. The new batch: the PRs that were included, each with the same head, without the dropped ones.
+    let mut left_out = old.left_out.clone();
+    left_out.extend(drop);
+    let mut prs: Vec<ApprovedPr> = Vec::new();
+    for inc in &old.included {
+        if left_out.iter().any(|l| l.pr == inc.pr) {
+            continue;
+        }
+        match env.approved.iter().find(|a| a.number == inc.pr) {
+            Some(a) if a.head == inc.head => prs.push(a.clone()),
+            Some(a) => left_out.push(LeftOut { pr: inc.pr, reason: LeftReason::HeadMoved, output: format!("the approved list has head {}", a.head) }),
+            None => left_out.push(LeftOut { pr: inc.pr, reason: LeftReason::NoLongerApproved, output: "not on the approved list".to_string() }),
+        }
+    }
+    if prs.is_empty() {
+        return stopped_at(
+            "Rebuild, no PR left",
+            "every PR of the batch was dropped".to_string(),
+            format!("{thrown}; the worktree and the local branch were removed; nothing was built"),
+        );
+    }
+    // 5. Take step 2 with the new batch.
+    launch(env, &prs, left_out, store, Born::Rebuilt { lineage, old: old.pr }, track)
+}
+
+/// How the batch being launched relates to the lineages.
+enum Born<'l> {
+    Fresh,
+    Rebuilt { lineage: &'l mut Lineage, old: u64 },
+}
+
+/// The lineage of `pr`, begun at `now` when the store has none (a lost database starts again).
+fn lineage_of(store: &Store, pr: u64, now: i64) -> Result<Lineage, String> {
+    let failed = |e: crate::store::StoreError| format!("the lineage of #{pr} cannot be read or begun: {e}");
+    if let Some(lineage) = store.lineage_for(pr).map_err(failed)? {
+        return Ok(lineage);
+    }
+    store.begin_lineage(pr, now).map_err(failed)?;
+    store.lineage_for(pr).map_err(failed)?.ok_or_else(|| format!("the lineage of #{pr} is not there after it was begun"))
+}
+
+/// Steps 1 to 9 for a new batch (or a rebuilt one): build, test and push, open the PR, join its
+/// lineage, wait for CI and merge. CI that asks for another rebuild is rebuilt, within the cap.
+fn launch(env: &Env, prs: &[ApprovedPr], carried: Vec<LeftOut>, store: &mut Store, born: Born, track: &mut Track) -> Progress {
+    let mut b = match build_batch(env, prs) {
+        Ok(b) => b,
+        Err(stop) => return Progress::Stopped(stop),
+    };
+    let mut left_out = carried;
+    left_out.append(&mut b.left_out);
+    b.left_out = left_out;
+    let tip = match test_and_push(env, &b) {
+        Ok(tip) => tip,
+        Err(progress) => return progress,
+    };
+    let pr = match open_pr(env, &b, &tip) {
+        Ok(pr) => pr,
+        Err(stop) => return Progress::Stopped(stop),
+    };
+    track.open = Some(OpenBatch { pr, stamp: b.stamp.clone(), included: b.included.clone(), left_out: b.left_out.clone() });
+    track.tip = Some(tip.0.clone());
+    let c = Ctx { env, b: &b };
+    let lineage_stop = |why: String| Progress::Stopped(c.stop("step 5.9, lineage", why, c.open_state(pr, &tip.0)));
+    let mut fresh;
+    let lineage: &mut Lineage = match born {
+        Born::Rebuilt { lineage, old } => match store.note_rebuild(old, pr, env.now) {
+            Ok(count) => {
+                lineage.rebuilds = count;
+                lineage
+            }
+            Err(e) => return lineage_stop(format!("the rebuild of #{old} as #{pr} cannot be recorded: {e}")),
+        },
+        Born::Fresh => match lineage_of(store, pr, env.now) {
+            Ok(l) => {
+                fresh = l;
+                &mut fresh
+            }
+            Err(e) => return lineage_stop(e),
+        },
+    };
+    // The PR was opened just now: its creation is the start of CI patience.
+    match wait_ci(env, &b, pr, &tip.0, env.now) {
+        Progress::Rebuild { drop } => {
+            let old = OpenBatch { pr, stamp: b.stamp.clone(), included: b.included.clone(), left_out: b.left_out.clone() };
+            rebuild_tracked(env, lineage, &old, drop, store, track)
+        }
+        other => other,
+    }
+}
+
+/// **Nothing approved**: the factory loop asked to resume `<B>` and nothing is approved now, so
+/// the batch is thrown away: the PR closed with its branch, the worktree removed if it is ours.
+pub fn nothing_approved(env: &Env, number: u64) -> Progress {
+    let (m, w) = (&env.main_dir, &env.worktree);
+    let early = |step: &str, why: String| {
+        Progress::Stopped(Stop { step: step.to_string(), why, state_left: format!("integration PR #{number} is as it is; nothing was closed or deleted") })
+    };
+    // 1. Resume step 1, for the stamp and to know that it is the factory's own.
+    let pr = match env.gh.integration_pr(number) {
+        Ok(pr) => pr,
+        Err(e) => return early("Resume item 1", format!("gh api pulls/{number}: {}", shown(&e))),
+    };
+    let stamp = match factory_stamp(&pr, env.repo) {
+        Ok(stamp) => stamp,
+        Err(e) => return early("Resume item 1", e),
+    };
+    // 2. Close it with its branch.
+    let closed = env.shell.run(&Cmd::new("gh", &["pr", "close", &number.to_string(), "--repo", env.repo, "--delete-branch"], GH_TIMEOUT));
+    if closed.status != Some(0) {
+        return early("Nothing approved", format!("gh pr close #{number} --delete-branch failed (status {:?}): {}", closed.status, shown(&closed.stderr)));
+    }
+    let mut state = vec![format!("integration PR #{number} was closed and its branch integration/{stamp} deleted on origin")];
+    // 3. The worktree only if it is ours, then the local branch (there may be none).
+    match env.git_ok(m, &["worktree", "list", "--porcelain"]) {
+        Ok(listed) if listed.lines().any(|l| l == format!("worktree {}", w.display())) => match env.git_ok(w, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+            Ok(at) if at.trim() == "HEAD" || at.trim() == format!("integration/{stamp}") => {
+                match env.git_ok(m, &["worktree", "remove", "--force", &w.to_string_lossy()]) {
+                    Ok(_) => state.push(format!("the worktree {} was removed", w.display())),
+                    Err(e) => state.push(format!("the worktree {} was left: {e}", w.display())),
+                }
+            }
+            Ok(at) => state.push(format!("the worktree {} holds `{}` and was left", w.display(), shown(&at))),
+            Err(e) => state.push(format!("the worktree {} was left: {e}", w.display())),
+        },
+        Ok(_) => {}
+        Err(e) => state.push(format!("the worktree {} was left: {e}", w.display())),
+    }
+    match env.git_ok(m, &["branch", "-D", &format!("integration/{stamp}")]) {
+        Ok(_) => state.push(format!("the local branch integration/{stamp} was deleted")),
+        Err(_) => state.push(format!("no local branch integration/{stamp} was deleted")),
+    }
+    Progress::Stopped(Stop { step: "step 1, nothing approved".to_string(), why: "the approved list is empty".to_string(), state_left: state.join("; ") })
+}
+
+/// **RED**: a test, the format check or a CI check failed on the integration branch. Merge
+/// nothing. With an integration PR: close it and keep its branch (no `--delete-branch`). Without
+/// one: push nothing and keep the local branch.
+pub fn red(env: &Env, b: &Batch, pr: Option<u64>, what: String) -> Progress {
+    let state_left = match pr {
+        Some(pr) => {
+            let closed = env.shell.run(&Cmd::new("gh", &["pr", "close", &pr.to_string(), "--repo", env.repo], GH_TIMEOUT));
+            if closed.status == Some(0) {
+                format!("integration PR #{pr} closed, branch integration/{} kept on origin", b.stamp)
+            } else {
+                format!(
+                    "integration PR #{pr} could not be closed (status {:?}: {}) and is still open; branch integration/{} is kept on origin",
+                    closed.status,
+                    shown(&closed.stderr),
+                    b.stamp
+                )
+            }
+        }
+        None => format!("no integration PR was opened and nothing was pushed; the local branch integration/{} is kept in {}", b.stamp, env.worktree.display()),
+    };
+    Progress::Red(Red { what: shown_long(&what), included: b.included.clone(), left_out: b.left_out.clone(), state_left })
+}
+
+/// Records a stop in the store, redacted first (a token or the credentials of a URL never reach
+/// the database). While another stop is open the first is kept, nothing is written, and the note
+/// says so; so does a store that cannot be written.
+pub fn note_stop(store: &Store, stop: &Stop, pr: Option<u64>, head: Option<&str>, now: i64) -> Option<String> {
+    match store.open_stop() {
+        Ok(Some(first)) => return Some(format!("a stop is already open (at {}): the first was kept and this one was not recorded", first.step)),
+        Ok(None) => {}
+        Err(e) => return Some(format!("this stop was not recorded: the open stop cannot be read: {e}")),
+    }
+    let said = |text: &str| scrub_urls(&redact(text.trim(), &[]));
+    let reason = format!("{} (left: {})", said(&stop.why), said(&stop.state_left));
+    let row = MergeStop { id: 0, step: said(&stop.step), reason, integration_pr: pr, head: head.map(str::to_string), at: now, cleared_at: None };
+    match store.record_stop(&row) {
+        Ok(_) => None,
+        Err(e) => Some(format!("this stop was not recorded: {e}")),
+    }
+}
+
+/// Runs what the pass decided: a new batch, the resume of the open integration PR, or its throwing
+/// away. A stop is recorded (through `note_stop`) except the throw-away, which is no failure.
+pub fn run_dispatch(env: &Env, store: &mut Store, d: Dispatch) -> Progress {
+    let mut track = Track::default();
+    let (progress, guess) = match d {
+        Dispatch::No(why) => return Progress::Idle { why },
+        Dispatch::NothingApproved(number) => return nothing_approved(env, number),
+        Dispatch::Batch(list) => (launch(env, &list, Vec::new(), store, Born::Fresh, &mut track), None),
+        Dispatch::Resume { number, approved } => {
+            let progress = match lineage_of(store, number, env.now) {
+                Err(e) => Progress::Stopped(Stop {
+                    step: "Resume".to_string(),
+                    why: e,
+                    state_left: format!("integration PR #{number} is as it is; nothing was changed"),
+                }),
+                Ok(mut lineage) => match resume_tracked(env, number, &approved, &mut track) {
+                    Progress::Rebuild { drop } => match track.open.clone() {
+                        Some(old) => rebuild_tracked(env, &mut lineage, &old, drop, store, &mut track),
+                        None => Progress::Stopped(Stop {
+                            step: "Rebuild".to_string(),
+                            why: "the batch to rebuild is not known".to_string(),
+                            state_left: format!("integration PR #{number} is as it is"),
+                        }),
+                    },
+                    other => other,
+                },
+            };
+            (progress, Some(number))
+        }
+    };
+    match progress {
+        Progress::Stopped(mut stop) => {
+            let pr = track.open.as_ref().map(|o| o.pr).or(guess);
+            if let Some(note) = note_stop(store, &stop, pr, track.tip.as_deref(), env.now) {
+                stop.state_left = format!("{}; {note}", stop.state_left);
+            }
+            Progress::Stopped(stop)
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1427,6 +2013,7 @@ mod tests {
         attempts: HashMap<u64, Seq<Result<u32, String>>>,
         merge_read: Seq<Result<MergeRead, String>>,
         branches: HashMap<u64, Seq<Result<PrBranch, String>>>,
+        integration: HashMap<u64, Result<IntegrationPr, String>>,
     }
 
     impl IGh for FakeGh {
@@ -1456,6 +2043,9 @@ mod tests {
         }
         fn pr_branch(&self, pr: u64) -> Result<PrBranch, String> {
             self.branches.get(&pr).map(Seq::next).unwrap_or_else(|| Err(format!("no branch of #{pr}")))
+        }
+        fn integration_pr(&self, pr: u64) -> Result<IntegrationPr, String> {
+            self.integration.get(&pr).cloned().unwrap_or_else(|| Err(format!("no integration PR #{pr}")))
         }
     }
 
@@ -1494,6 +2084,7 @@ mod tests {
             attempts: HashMap::new(),
             merge_read: Seq::new(vec![Err("no merge read scripted".into())]),
             branches: HashMap::new(),
+            integration: HashMap::new(),
         }
     }
 
@@ -3014,5 +3605,469 @@ mod tests {
         let r = setup(b).go(|env, b| merge_now(env, b, B, TIP));
         assert!(matches!(r.result, Progress::Stopped(_)));
         assert_eq!(r.merges(), 0);
+    }
+
+    // ---- Resume, rebuild and throw away (Task 11) ----------------------------------------------
+
+    const OLD: u64 = 49;
+    const C1: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+    const C2: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
+    const CREATED: i64 = NOW - 10 * 60;
+
+    fn good_integration() -> IntegrationPr {
+        IntegrationPr {
+            user_type: "Bot".into(),
+            state: "open".into(),
+            draft: false,
+            base: "main".into(),
+            head_repo: REPO.into(),
+            head_ref: format!("integration/{STAMP}"),
+            head_sha: TIP.into(),
+            created_at: CREATED,
+        }
+    }
+
+    /// The body `open_pr` writes for `batch(..)`, with the CRLF a browser edit may leave.
+    fn body_of_batch() -> String {
+        format!("- #5 {} CLM-1 patch\r\n- #7 {} minor\r\n", head('a'), head('b'))
+    }
+
+    fn resume_setup() -> Setup {
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.integration.insert(B, Ok(good_integration()));
+        s.gh.bodies.insert(B, Ok(body_of_batch()));
+        s
+    }
+
+    /// The answers of a resume in which the branch is exactly the batch.
+    fn resume_over(l: &str) -> Option<CmdOut> {
+        let ok = Recorder::ok;
+        let w = format!("git -C {W} ");
+        Some(match l {
+            l if l == format!("git -C /m rev-parse origin/integration/{STAMP}") => ok(&format!("{TIP}\n")),
+            l if l == format!("git -C /m log --first-parent --format=%H origin/main..{TIP}") => ok(&format!("{C2}\n{C1}\n")),
+            l if l == format!("git -C /m rev-parse {C1}^1") => ok(&format!("{START}\n")),
+            l if l == format!("git -C /m worktree add --detach {W} {START}") => ok(""),
+            l if l == format!("{w}rev-parse --abbrev-ref HEAD") => ok("HEAD\n"),
+            l if l == format!("{w}rev-parse HEAD^{{tree}}") || l == format!("{w}rev-parse {TIP}^{{tree}}") => ok("3333\n"),
+            l if l.starts_with(&format!("{w}rev-list --count ")) => ok("3\n"),
+            l if l.starts_with(&format!("{w}merge-base --is-ancestor ")) => ok(""),
+            l if l == format!("{w}checkout -q -B integration/{STAMP} {TIP}") => ok(""),
+            _ => return None,
+        })
+    }
+
+    /// `special` first, then the answers of a clean resume.
+    fn with_resume(special: impl Fn(&str) -> Option<CmdOut> + 'static) -> impl Fn(&str) -> Option<CmdOut> + 'static {
+        move |l| special(l).or_else(|| resume_over(l))
+    }
+
+    fn resumed(s: Setup) -> Out<Progress> {
+        s.go(|env, _| resume(env, B, env.approved))
+    }
+
+    fn store_in(dir: &tempfile::TempDir) -> Store {
+        Store::open(&dir.path().join("merge.db")).unwrap()
+    }
+
+    fn nothing_changed(r: &Out<Progress>) {
+        for bad in ["git -C /m worktree add", "git -C /m worktree remove", "gh pr close", "python3 /m/.claude/factory/batch.py", "git -C /w/integration push"] {
+            assert!(!r.has(bad), "`{bad}` ran: {:?}", r.calls);
+        }
+    }
+
+    #[test]
+    fn resume_refuses_a_pr_not_opened_by_a_bot_or_from_a_fork() {
+        type Change = fn(&mut IntegrationPr);
+        let cases: [(&str, Change); 8] = [
+            ("a person's PR", |p| p.user_type = "User".into()),
+            ("a fork's PR", |p| p.head_repo = "mallory/cityloom".into()),
+            ("a closed PR", |p| p.state = "closed".into()),
+            ("a draft", |p| p.draft = true),
+            ("another base", |p| p.base = "release".into()),
+            ("another branch", |p| p.head_ref = "feature/x".into()),
+            ("a stamp that is not a stamp", |p| p.head_ref = "integration/2026-1205".into()),
+            ("a head that is not a full sha", |p| p.head_sha = "abc".into()),
+        ];
+        for (what, change) in cases {
+            let mut s = resume_setup();
+            let mut pr = good_integration();
+            change(&mut pr);
+            s.gh.integration.insert(B, Ok(pr));
+            let r = resumed(s.over(with_resume(|_| None)));
+            assert!(stopped(&r.result).step.starts_with("Resume"), "{what}: {:?}", r.result);
+            nothing_changed(&r);
+        }
+        let mut s = resume_setup();
+        s.gh.integration.insert(B, Err("gh: HTTP 502".into()));
+        let r = resumed(s.over(with_resume(|_| None)));
+        assert!(stopped(&r.result).why.contains("502"));
+        nothing_changed(&r);
+    }
+
+    #[test]
+    fn resume_refuses_a_body_with_an_unknown_line() {
+        let bad = |c: char| head(c);
+        let bodies = [
+            format!("- #5 {} CLM-1 patch\n- remember to merge this\n", bad('a')),
+            String::new(),
+            format!("- #5 {} CLM-1 major\n", bad('a')),
+            format!("- #5 {} CLM-1 patch\n- #5 {} CLM-1 patch\n", bad('a'), bad('b')),
+            format!("- #5 {} CLM-1 patch\n", "a".repeat(39)),
+            format!("- #5 {} CLM-1 patch\n", "A".repeat(40)),
+            format!("- #5 {} CLM-1 patch extra\n", bad('a')),
+        ];
+        for body in bodies {
+            let mut s = resume_setup();
+            s.gh.bodies.insert(B, Ok(body.clone()));
+            let r = resumed(s.over(with_resume(|_| None)));
+            assert!(stopped(&r.result).step.starts_with("Resume"), "{body:?}: {:?}", r.result);
+            nothing_changed(&r);
+        }
+        let mut s = resume_setup();
+        s.gh.bodies.insert(B, Err("gh: down".into()));
+        let r = resumed(s.over(with_resume(|_| None)));
+        assert!(matches!(r.result, Progress::Stopped(_)));
+        nothing_changed(&r);
+    }
+
+    #[test]
+    fn resume_proves_the_branch_by_tree_equality() {
+        let r = resumed(resume_setup().over(with_resume(|_| None)));
+        let Progress::Merged(m) = &r.result else { panic!("{:?}", r.result) };
+        assert_eq!((m.pr, m.version.as_str()), (B, "0.38.0"));
+        assert_eq!(m.included.iter().map(|i| (i.pr, i.level)).collect::<Vec<_>>(), [(5, Level::Patch), (7, Level::Minor)]);
+        let batch_py = "python3 /m/.claude/factory/batch.py";
+        let add = r.index(&format!("git -C /m worktree add --detach {W} {START}"));
+        let m5 = r.index(&format!("{batch_py} merge --repo {W} --head {} --message Merge #5 (CLM-1)", head('a')));
+        let m7 = r.index(&format!("{batch_py} merge --repo {W} --head {} --message Merge #7", head('b')));
+        let bump = r.index(&format!("{batch_py} bump --repo {W} --base {START} --level patch --level minor"));
+        let tree = r.index(&format!("git -C {W} rev-parse HEAD^{{tree}}"));
+        let tip_tree = r.index(&format!("git -C {W} rev-parse {TIP}^{{tree}}"));
+        let counts = r.index(&format!("git -C {W} rev-list --count HEAD --not {START} {} {}", head('a'), head('b')));
+        let counts_tip = r.index(&format!("git -C {W} rev-list --count {TIP} --not {START} {} {}", head('a'), head('b')));
+        let ancestors = r.index(&format!("git -C {W} merge-base --is-ancestor {} {TIP}", head('a')));
+        let checkout = r.index(&format!("git -C {W} checkout -q -B integration/{STAMP} {TIP}"));
+        let merge = r.index("gh pr merge");
+        assert!(add < m5 && m5 < m7 && m7 < bump, "{:?}", r.calls);
+        assert!(bump < tree && tree < tip_tree && bump < counts && counts < counts_tip && bump < ancestors, "{:?}", r.calls);
+        assert!(tip_tree < checkout && counts_tip < checkout && ancestors < checkout && checkout < merge, "{:?}", r.calls);
+        assert!(!r.has(&format!("{batch_py} level")), "the levels come from the body: {:?}", r.calls);
+        assert!(!r.has("git -C /w/integration push") && !r.has("gh pr create"));
+        assert_eq!(r.cmd("gh pr merge").args.iter().skip_while(|a| *a != "--match-head-commit").nth(1).map(String::as_str), Some(TIP));
+    }
+
+    #[test]
+    fn a_branch_holding_an_extra_commit_is_a_stop() {
+        let w = format!("git -C {W} ");
+        type Special = Box<dyn Fn(&str) -> Option<CmdOut>>;
+        let tip_tree = format!("{w}rev-parse {TIP}^{{tree}}");
+        let tip_count = format!("{w}rev-list --count {TIP} ");
+        let not_ancestor = format!("{w}merge-base --is-ancestor {} {TIP}", head('b'));
+        let cases: [(&str, Special); 3] = [
+            ("another tree", Box::new(move |l| (l == tip_tree).then(|| Recorder::ok("4444\n")))),
+            ("another count", Box::new(move |l| l.starts_with(&tip_count).then(|| Recorder::ok("4\n")))),
+            ("not an ancestor", Box::new(move |l| (l == not_ancestor).then(|| status(1, "", "")))),
+        ];
+        for (what, special) in cases {
+            let r = resumed(resume_setup().over(with_resume(special)));
+            let stop = stopped(&r.result);
+            assert_eq!(stop.step, "Resume item 8", "{what}");
+            assert!(stop.why.contains("did not make"), "{what}: {}", stop.why);
+            assert!(stop.state_left.contains("open"), "{}", stop.state_left);
+            for bad in ["gh pr merge", "gh pr close", "checkout -q -B"] {
+                assert!(!r.has(bad) && !r.calls.iter().any(|c| c.contains(bad)), "{what}: {:?}", r.calls);
+            }
+        }
+        // A merge that conflicts or is refused while proving is a stop too.
+        let r = resumed(resume_setup().over(with_resume(|l| l.contains("batch.py merge").then(|| status(1, "src/a.rs\n", "")))));
+        assert_eq!(stopped(&r.result).step, "Resume item 7");
+        assert!(!r.has("gh pr merge") && !r.has("gh pr close"));
+    }
+
+    #[test]
+    fn a_failed_check_is_judged_before_main_moving_can_rebuild_it_away() {
+        let main_moved = |l: &str| (l == "git -C /m rev-parse origin/main").then(|| Recorder::ok(&format!("{OTHER}\n")));
+        // A real failure: the proof still runs, then RED; item 6 is skipped, so `main` is not even read.
+        let mut s = resume_setup();
+        s.gh.checks = Seq::new(vec![Ok((red_run(77), String::new()))]);
+        s.gh.logs.insert(77, Ok("error[E0308]: mismatched types\ntest result: FAILED. 1 failed\n".to_string()));
+        let r = resumed(s.over(with_resume(main_moved)));
+        assert!(matches!(r.result, Progress::Red(_)), "{:?}", r.result);
+        assert!(r.has("git -C /m worktree add --detach"));
+        assert!(!r.has("git -C /m rev-parse origin/main"), "{:?}", r.calls);
+        // A log that was not read is a stop at once: no proof, no rebuild, nothing closed.
+        let mut s = resume_setup();
+        s.gh.checks = Seq::new(vec![Ok((red_run(77), String::new()))]);
+        s.gh.logs.insert(77, Err("gh: timeout".into()));
+        let r = resumed(s.over(with_resume(main_moved)));
+        assert_eq!(stopped(&r.result).step, "step 6, A failed check");
+        nothing_changed(&r);
+        // An infrastructure failure is re-run first, and the pass waits for the re-run.
+        let mut s = resume_setup();
+        s.gh.checks = Seq::new(vec![Ok((red_run(77), String::new()))]);
+        s.gh.logs.insert(77, Ok(INFRA_LOG.to_string()));
+        s.gh.attempts.insert(77, Seq::new(vec![Ok(1), Ok(2)]));
+        let r = resumed(s.over(with_resume(main_moved)));
+        assert_eq!(r.result, Progress::Waiting { pr: B, tip: TIP.to_string() });
+        assert!(r.has("gh run rerun 77 --failed") && r.notes == vec![B]);
+        assert!(!r.has("git -C /m worktree add"));
+    }
+
+    #[test]
+    fn red_is_taken_only_after_the_proof() {
+        let red_checks = || {
+            let mut s = resume_setup();
+            s.gh.checks = Seq::new(vec![Ok((red_run(77), String::new()))]);
+            s.gh.logs.insert(77, Ok("test result: FAILED. 1 failed\n".to_string()));
+            s
+        };
+        // The proof fails: a stop, and the PR stays open.
+        let tip_tree = format!("git -C {W} rev-parse {TIP}^{{tree}}");
+        let r = resumed(red_checks().over(with_resume(move |l| (l == tip_tree).then(|| Recorder::ok("4444\n")))));
+        assert_eq!(stopped(&r.result).step, "Resume item 8");
+        assert!(!r.has("gh pr close"), "{:?}", r.calls);
+        // The proof holds: RED closes the PR, keeping its branch, after the comparisons.
+        let r = resumed(red_checks().over(with_resume(|_| None)));
+        let Progress::Red(red) = &r.result else { panic!("{:?}", r.result) };
+        assert!(red.what.contains("test result: FAILED"), "{}", red.what);
+        assert_eq!(red.included.iter().map(|i| i.pr).collect::<Vec<_>>(), [5, 7]);
+        assert!(r.index(&format!("git -C {W} rev-parse {TIP}^{{tree}}")) < r.index("gh pr close"));
+        assert_eq!(r.cmd("gh pr close").args, ["pr", "close", "50", "--repo", REPO]);
+        assert!(!r.has("gh pr merge") && !r.has("checkout -q -B"));
+    }
+
+    #[test]
+    fn resume_after_main_moved_rebuilds_without_unlisted_prs() {
+        let main_moved = |l: &str| (l == "git -C /m rev-parse origin/main").then(|| Recorder::ok(&format!("{OTHER}\n")));
+        let mut s = resume_setup();
+        s.approved = vec![ApprovedPr { head: head('c'), ..approved(5, 'a', Some("CLM-1")) }];
+        let r = resumed(s.over(with_resume(main_moved)));
+        let Progress::Rebuild { drop } = &r.result else { panic!("{:?}", r.result) };
+        assert_eq!(drop.iter().map(|d| (d.pr, d.reason)).collect::<Vec<_>>(), [(5, LeftReason::HeadMoved), (7, LeftReason::NoLongerApproved)]);
+        assert!(!r.has("git -C /m worktree add"), "item 6 comes before the proof: {:?}", r.calls);
+        nothing_changed(&r);
+        // Everything still approved: a rebuild with nothing dropped.
+        let r = resumed(resume_setup().over(with_resume(main_moved)));
+        assert_eq!(r.result, Progress::Rebuild { drop: vec![] });
+        // A read of `main` that fails is a stop, not a rebuild.
+        let r = resumed(resume_setup().over(with_resume(|l| (l == "git -C /m rev-parse origin/main").then(|| status(128, "", "fatal")))));
+        assert!(matches!(r.result, Progress::Stopped(_)));
+    }
+
+    #[test]
+    fn resume_counts_ci_patience_from_the_prs_creation() {
+        let pending = || {
+            let mut s = resume_setup();
+            s.gh.checks = Seq::new(vec![Ok((vec![check("pending", "CI", 76), check("pass", "SonarCloud analysis", 77)], String::new()))]);
+            s
+        };
+        assert_eq!(resumed(pending().over(with_resume(|_| None))).result, Progress::Waiting { pr: B, tip: TIP.to_string() });
+        let mut s = pending();
+        s.gh.integration.insert(B, Ok(IntegrationPr { created_at: NOW - 121 * 60, ..good_integration() }));
+        let r = resumed(s.over(with_resume(|_| None)));
+        assert_eq!(stopped(&r.result).step, "step 6, Stop at CI");
+    }
+
+    fn open_batch(b: &Batch, pr: u64) -> OpenBatch {
+        OpenBatch { pr, stamp: "20261204-0900".into(), included: b.included.clone(), left_out: vec![] }
+    }
+
+    #[test]
+    fn the_fourth_rebuild_stops_with_three_rebuilds_used_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.begin_lineage(46, 1).unwrap();
+        for (old, new) in [(46, 47), (47, 48), (48, OLD)] {
+            store.note_rebuild(old, new, 2).unwrap();
+        }
+        let mut lineage = store.lineage_for(OLD).unwrap().unwrap();
+        assert_eq!(lineage.rebuilds, 3);
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.views.insert(OLD, Ok(open(TIP)));
+        let r = s
+            .over(|l| (l == "git -C /m worktree list --porcelain").then(|| Recorder::ok(&format!("worktree /m\n\nworktree {W}\nHEAD abc\n\n"))))
+            .go(|env, b| rebuild(env, &mut lineage, &open_batch(b, OLD), vec![], &mut store));
+        let stop = stopped(&r.result);
+        assert_eq!(stop.step, "Rebuild, three rebuilds used up");
+        assert_eq!(r.cmd("gh pr close").args, ["pr", "close", "49", "--repo", REPO, "--delete-branch"]);
+        assert!(r.has(&format!("git -C /m worktree remove --force {W}")) && r.has("git -C /m branch -D integration/20261204-0900"));
+        assert!(r.index("gh pr close") < r.index("git -C /m worktree remove"));
+        for bad in ["git -C /m worktree add", "python3 /m/.claude/factory/batch.py", "gh pr create", "just test"] {
+            assert!(!r.has(bad), "{bad}: {:?}", r.calls);
+        }
+        assert_eq!(store.lineage_for(OLD).unwrap().unwrap().rebuilds, 3, "a refused rebuild is not counted");
+    }
+
+    #[test]
+    fn a_rebuild_joins_the_new_pr_to_the_lineage_and_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.begin_lineage(47, 1).unwrap();
+        store.note_rebuild(47, 48, 2).unwrap();
+        store.note_rebuild(48, OLD, 3).unwrap();
+        let mut lineage = store.lineage_for(OLD).unwrap().unwrap();
+        assert_eq!(lineage.rebuilds, 2);
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.views.insert(OLD, Ok(open(TIP)));
+        let n = Rc::new(Cell::new(0));
+        let r = s
+            .over(move |l| {
+                (l == format!("git -C {W} rev-parse HEAD")).then(|| {
+                    n.set(n.get() + 1);
+                    Recorder::ok(&format!("{}\n", if n.get() == 1 { START } else { TIP }))
+                })
+            })
+            .go(|env, b| rebuild(env, &mut lineage, &open_batch(b, OLD), vec![], &mut store));
+        let Progress::Merged(m) = &r.result else { panic!("{:?}", r.result) };
+        assert_eq!(m.pr, B);
+        assert!(r.index("gh pr close") < r.index("git -C /m worktree add"), "the old PR is thrown away first: {:?}", r.calls);
+        assert_eq!(r.cmd("gh pr close").args, ["pr", "close", "49", "--repo", REPO, "--delete-branch"]);
+        let joined = store.lineage_for(B).unwrap().unwrap();
+        assert_eq!((joined.first_pr, joined.rebuilds), (47, 3));
+        assert_eq!(lineage.rebuilds, 3);
+        // A rebuild of a PR that is not open is a stop that closes nothing.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.views.insert(OLD, Ok(PrState { state: "CLOSED".into(), ..open(TIP) }));
+        let mut lineage = store.lineage_for(B).unwrap().unwrap();
+        lineage.rebuilds = 0;
+        let r = s.go(|env, b| rebuild(env, &mut lineage, &open_batch(b, OLD), vec![], &mut store));
+        assert_eq!(stopped(&r.result).step, "Rebuild");
+        assert!(!r.has("gh pr close") && !r.has("git -C /m worktree add"));
+    }
+
+    #[test]
+    fn nothing_approved_closes_the_pr_and_deletes_the_branch_and_leaves_a_foreign_worktree() {
+        let listed = |head: &'static str| {
+            move |l: &str| match l {
+                "git -C /m worktree list --porcelain" => Some(Recorder::ok(&format!("worktree /m\n\nworktree {W}\nHEAD abc\n\n"))),
+                l if l == format!("git -C {W} rev-parse --abbrev-ref HEAD") => Some(Recorder::ok(&format!("{head}\n"))),
+                _ => None,
+            }
+        };
+        let thrown = |s: Setup| s.go(|env, _| nothing_approved(env, B));
+        // Its own branch (or a detached HEAD): removed.
+        for at in [format!("integration/{STAMP}"), "HEAD".to_string()] {
+            let at: &'static str = Box::leak(at.into_boxed_str());
+            let r = thrown(resume_setup().over(listed(at)));
+            let stop = stopped(&r.result);
+            assert!(stop.step.contains("nothing approved") && stop.why.contains("approved list is empty"), "{stop:?}");
+            assert_eq!(r.cmd("gh pr close").args, ["pr", "close", "50", "--repo", REPO, "--delete-branch"]);
+            assert!(r.has(&format!("git -C /m worktree remove --force {W}")) && r.has(&format!("git -C /m branch -D integration/{STAMP}")));
+            assert!(r.index("gh pr close") < r.index("git -C /m worktree remove") && r.index("git -C /m worktree remove") < r.index("git -C /m branch -D"));
+        }
+        // Someone else's worktree is left, and the report says so.
+        let r = thrown(resume_setup().over(listed("feature/other")));
+        let stop = stopped(&r.result);
+        assert!(!r.has("git -C /m worktree remove"), "{:?}", r.calls);
+        assert!(stop.state_left.contains("feature/other") && stop.state_left.contains("left"), "{}", stop.state_left);
+        assert!(r.has(&format!("git -C /m branch -D integration/{STAMP}")));
+        // No local branch to delete: go on.
+        let r = thrown(resume_setup().over(|l| l.starts_with("git -C /m branch -D").then(|| status(1, "", "error: branch not found"))));
+        assert!(stopped(&r.result).step.contains("nothing approved"));
+        // Not the factory's PR, or a close that fails: nothing deleted.
+        let mut s = resume_setup();
+        s.gh.integration.insert(B, Ok(IntegrationPr { user_type: "User".into(), ..good_integration() }));
+        let r = thrown(s);
+        assert!(stopped(&r.result).step.starts_with("Resume"));
+        nothing_changed(&r);
+        let r = thrown(resume_setup().over(|l| l.starts_with("gh pr close").then(|| status(1, "", "no permission"))));
+        assert!(stopped(&r.result).why.contains("no permission"));
+        assert!(!r.has("git -C /m worktree remove") && !r.has("git -C /m branch -D"));
+    }
+
+    #[test]
+    fn red_keeps_the_integration_branch_and_the_kept_branch_is_in_state_left() {
+        let b = batch(Some("0.38.0"));
+        let r = setup(b.clone()).go(|env, b| red(env, b, Some(B), "just test: test result: FAILED".into()));
+        let Progress::Red(got) = &r.result else { panic!("{:?}", r.result) };
+        assert_eq!(got.included, b.included);
+        assert!(got.state_left.contains(&format!("#{B}")) && got.state_left.contains("kept") && got.state_left.contains(STAMP), "{}", got.state_left);
+        assert_eq!(r.cmd("gh pr close").args, ["pr", "close", "50", "--repo", REPO]);
+        assert!(!r.calls.iter().any(|c| c.contains("--delete-branch") || c.contains("branch -D") || c.contains("push")));
+        // Without a PR: nothing pushed, nothing closed, the local branch kept.
+        let r = setup(b).go(|env, b| red(env, b, None, "just test: test result: FAILED".into()));
+        let Progress::Red(got) = &r.result else { panic!("{:?}", r.result) };
+        assert!(got.state_left.contains("nothing was pushed") && got.state_left.contains(&format!("integration/{STAMP}")) && got.state_left.contains("kept"));
+        assert!(r.calls.is_empty(), "{:?}", r.calls);
+    }
+
+    #[test]
+    fn a_stop_is_recorded_with_redacted_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        let leaky = Stop {
+            step: "Resume item 7".into(),
+            why: "fetch of https://bot:hunter2secret@github.com/x failed with ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD and Bearer sekritvalue".into(),
+            state_left: "as it is".into(),
+        };
+        assert_eq!(note_stop(&store, &leaky, Some(B), Some(TIP), NOW), None);
+        let open = store.open_stop().unwrap().expect("a stop is open");
+        for secret in ["hunter2secret", "ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD", "sekritvalue"] {
+            assert!(!open.reason.contains(secret), "{}", open.reason);
+        }
+        assert_eq!((open.step.as_str(), open.integration_pr, open.head.as_deref(), open.at), ("Resume item 7", Some(B), Some(TIP), NOW));
+        // A second stop while one is open keeps the first and says so.
+        let second = Stop { step: "step 6.2".into(), why: "another".into(), state_left: String::new() };
+        let note = note_stop(&store, &second, Some(B), None, NOW + 1).expect("the second is reported");
+        assert!(note.contains("Resume item 7"), "{note}");
+        assert_eq!(store.open_stop().unwrap().unwrap().step, "Resume item 7");
+        // Through the dispatch: a stop of a resume is recorded, and says when it is not.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let mut s = resume_setup();
+        s.gh.integration.insert(B, Err("gh: HTTP 502 for https://bot:pw12345@api.github.com".into()));
+        let list = s.approved.clone();
+        let r = s.go(|env, _| run_dispatch(env, &mut store, Dispatch::Resume { number: B, approved: list }));
+        assert!(matches!(r.result, Progress::Stopped(_)), "{:?}", r.result);
+        let open = store.open_stop().unwrap().expect("recorded");
+        assert!(open.reason.contains("502") && !open.reason.contains("pw12345"), "{}", open.reason);
+        assert_eq!(open.integration_pr, Some(B));
+        let mut s = resume_setup();
+        s.gh.integration.insert(B, Err("again".into()));
+        let list = s.approved.clone();
+        let r = s.go(|env, _| run_dispatch(env, &mut store, Dispatch::Resume { number: B, approved: list }));
+        assert!(stopped(&r.result).state_left.contains("already open"), "{:?}", r.result);
+        assert!(store.open_stop().unwrap().unwrap().reason.contains("502"), "the first stop is kept");
+    }
+
+    #[test]
+    fn run_dispatch_maps_each_dispatch_row() {
+        // No: nothing runs.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let r = setup(batch(None)).go(|env, _| run_dispatch(env, &mut store, Dispatch::No("the deploy is not clear".into())));
+        assert_eq!(r.result, Progress::Idle { why: "the deploy is not clear".into() });
+        assert!(r.calls.is_empty() && store.open_stop().unwrap().is_none());
+        // NothingApproved: thrown away, and not recorded as a stop.
+        let r = resume_setup().go(|env, _| run_dispatch(env, &mut store, Dispatch::NothingApproved(B)));
+        assert!(stopped(&r.result).step.contains("nothing approved"));
+        assert!(r.has("gh pr close 50") && store.open_stop().unwrap().is_none(), "a throw-away is no stop");
+        // Resume: the proof, then the merge; the lineage of the PR is begun.
+        let s = resume_setup().over(with_resume(|_| None));
+        let list = s.approved.clone();
+        let r = s.go(|env, _| run_dispatch(env, &mut store, Dispatch::Resume { number: B, approved: list }));
+        assert!(matches!(r.result, Progress::Merged(_)), "{:?}", r.result);
+        assert_eq!(store.lineage_for(B).unwrap().unwrap().rebuilds, 0);
+        // Resume with main moved: rebuilt through the store, the new PR joining the lineage (the number is the same here).
+        // Batch: built, tested, opened, waited on and merged; its lineage begins at the new PR.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let s = setup(batch(Some("0.38.0")));
+        let list = s.approved.clone();
+        let n = Rc::new(Cell::new(0));
+        let r = s
+            .over(move |l| {
+                (l == format!("git -C {W} rev-parse HEAD")).then(|| {
+                    n.set(n.get() + 1);
+                    Recorder::ok(&format!("{}\n", if n.get() == 1 { START } else { TIP }))
+                })
+            })
+            .go(|env, _| run_dispatch(env, &mut store, Dispatch::Batch(list)));
+        let Progress::Merged(m) = &r.result else { panic!("{:?}", r.result) };
+        assert_eq!(m.pr, B);
+        assert!(r.index("git -C /m worktree add") < r.index("gh pr create") && r.index("gh pr create") < r.index("gh pr merge"));
+        let lineage = store.lineage_for(B).unwrap().unwrap();
+        assert_eq!((lineage.first_pr, lineage.rebuilds), (B, 0));
     }
 }
