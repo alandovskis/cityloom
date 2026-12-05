@@ -13,7 +13,7 @@ use crate::config::RunnerConfig;
 pub struct StationCommand {
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
-    /// Appears inside the prompt argument, so `pkill -f <marker>` matches this run's `claude` and nothing else.
+    /// Starts the prompt argument, so `pkill -f <marker>` matches this run's `claude` and nothing else.
     pub marker: String,
 }
 
@@ -70,7 +70,8 @@ pub fn build(station: Station, prompt: &str, schema: &str, cfg: &RunnerConfig, r
     }
 
     let mut argv: Vec<String> = ["claude", "-p"].map(String::from).to_vec();
-    argv.push(format!("{prompt}\n\n{marker}"));
+    // First, not last: procps `pgrep`/`pkill` match a command line cut at 4096 bytes, and a prompt is far longer.
+    argv.push(format!("{marker}\n\n{prompt}"));
     argv.extend(["--output-format", "stream-json", "--verbose", "--json-schema"].map(String::from));
     argv.push(schema.to_string());
     argv.extend(["--setting-sources", "project", "--strict-mcp-config", "--model"].map(String::from));
@@ -186,7 +187,7 @@ mod tests {
         let mut expected = vec![
             s("claude"),
             s("-p"),
-            s(&format!("Judge it.\n\ntreadle-run:run-1:{NONCE}:end")),
+            s(&format!("treadle-run:run-1:{NONCE}:end\n\nJudge it.")),
             s("--output-format"),
             s("stream-json"),
             s("--verbose"),
@@ -296,6 +297,18 @@ mod tests {
         // Another nonce, another marker.
         let d = build(Station::Triage, "p", SCHEMA, &cfg(), "run-1", "fedcba9876543210fedcba9876543210").unwrap();
         assert_ne!(a.marker, d.marker);
+    }
+
+    #[test]
+    fn the_marker_sits_in_the_first_bytes_of_the_command_line_whatever_the_prompt_length() {
+        // procps pgrep/pkill match a command line cut at 4096 bytes: a marker at the end of an 8 KB prompt is never seen.
+        let prompt = "x".repeat(8192);
+        let cmd = build(Station::Triage, &prompt, SCHEMA, &cfg(), "run-1", NONCE).unwrap();
+        let cmdline = cmd.argv[..3].join(" ");
+        assert!(cmdline.starts_with("claude -p "), "{cmdline}");
+        let at = cmdline.find(&cmd.marker).expect("the marker is in the command line");
+        assert!(at < 200, "the marker starts at byte {at}");
+        assert!(cmdline[..at + cmd.marker.len()].len() < 4096);
     }
 
     #[test]
