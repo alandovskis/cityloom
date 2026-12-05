@@ -1,3 +1,6 @@
+// Tasks 10 to 12 (the merge pass) use these; until then only their tests do.
+#[cfg_attr(not(test), expect(dead_code))]
+mod batch_cmd;
 mod claude_cmd;
 mod cleanup;
 mod config;
@@ -18,6 +21,8 @@ mod runner;
 mod sandbox;
 mod selfcheck;
 mod shadow;
+#[cfg_attr(not(test), expect(dead_code))]
+mod shell;
 mod site;
 mod source;
 mod source_repo;
