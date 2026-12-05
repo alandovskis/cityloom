@@ -65,21 +65,29 @@ pub struct RunnerConfig {
     pub claude_allowed_tools: Vec<String>,
 }
 
-/// What a read-only station may use unless `claude_allowed_tools` says otherwise: reading, searching and read-only git
-/// and shell commands. Never bare `Bash`, which would allow every command.
-pub const DEFAULT_ALLOWED_TOOLS: [&str; 12] = [
+/// What a read-only station may use unless `claude_allowed_tools` says otherwise: reading, searching and a few read-only
+/// git and shell commands. Never bare `Bash`, which would allow every command, and no `git grep` (its `-O` runs a
+/// command; `Grep` covers searching). The patterns use the `Bash(git *)` spelling `claude --help` documents.
+///
+/// Limits of this list, which the station's other defences cover instead:
+/// - `Read` and `cat` can read any file the sandbox's uid can see (for example `/proc/self/environ`); only the sandbox
+///   and `claude_cmd::filtered_env` keep a secret out of reach, not this list.
+/// - It relies on Claude Code splitting a compound command (`a && b`, `a; b`, pipes) and checking each part against the
+///   allow and deny rules. That is unverified live.
+/// - `git diff`, `git show` and `git log` write a file with `--output` and run drivers with `--ext-diff` and
+///   `--textconv`; `claude_cmd` denies those options for every read-only station.
+pub const DEFAULT_ALLOWED_TOOLS: [&str; 11] = [
     "Read",
     "Glob",
     "Grep",
-    "Bash(git log:*)",
-    "Bash(git grep:*)",
-    "Bash(git show:*)",
-    "Bash(git diff:*)",
-    "Bash(git status:*)",
-    "Bash(ls:*)",
-    "Bash(cat:*)",
-    "Bash(head:*)",
-    "Bash(wc:*)",
+    "Bash(git log *)",
+    "Bash(git show *)",
+    "Bash(git diff *)",
+    "Bash(git status *)",
+    "Bash(ls *)",
+    "Bash(cat *)",
+    "Bash(head *)",
+    "Bash(wc *)",
 ];
 
 use serde::Deserialize;
@@ -180,22 +188,23 @@ fn parse_runner(section: Option<&toml::Value>) -> Result<RunnerConfig, Vec<Strin
         }
         ok
     });
-    let number = |key: &str, problems: &mut Vec<String>| match table.get(key) {
+    // A whole number from 1 to `max`, or one problem naming the key.
+    let number = |key: &str, max: u64, problems: &mut Vec<String>| match table.get(key) {
         None => {
             problems.push(format!("runner.{key} is missing"));
             None
         }
         Some(v) => {
-            let n = v.as_integer().filter(|n| *n > 0).map(|n| n as u64);
+            let n = v.as_integer().and_then(|n| u64::try_from(n).ok()).filter(|n| (1..=max).contains(n));
             if n.is_none() {
-                problems.push(format!("runner.{key} must be a whole number above 0"));
+                problems.push(format!("runner.{key} must be a whole number from 1 to {max}"));
             }
             n
         }
     };
-    let cpus = number("cpus", &mut problems).and_then(|n| u32::try_from(n).ok());
-    let timeout_seconds = number("timeout_seconds", &mut problems);
-    let restricted_uid = number("restricted_uid", &mut problems).and_then(|n| u32::try_from(n).ok());
+    let cpus = number("cpus", u32::MAX.into(), &mut problems).and_then(|n| u32::try_from(n).ok());
+    let timeout_seconds = number("timeout_seconds", i64::MAX as u64, &mut problems);
+    let restricted_uid = number("restricted_uid", u32::MAX.into(), &mut problems).and_then(|n| u32::try_from(n).ok());
     let claude_allowed_tools = match table.get("claude_allowed_tools") {
         None => Some(DEFAULT_ALLOWED_TOOLS.iter().map(|t| t.to_string()).collect()),
         Some(toml::Value::Array(items)) => {
@@ -599,7 +608,7 @@ mod tests {
         assert_eq!((r.model.as_str(), r.cpus, r.memory.as_str(), r.timeout_seconds), ("claude-sonnet-5-5", 2, "4g", 900));
         assert_eq!((r.source_repo.as_path(), r.restricted_uid), (Path::new("/srv/cityloom"), 2001));
         assert!(r.claude_allowed_tools.contains(&"Read".to_string()));
-        assert!(r.claude_allowed_tools.contains(&"Bash(git log:*)".to_string()));
+        assert!(r.claude_allowed_tools.contains(&"Bash(git log *)".to_string()));
         assert!(r.claude_allowed_tools.iter().all(|t| t != "Bash" && t != "Write" && t != "Edit"));
     }
 
@@ -614,6 +623,19 @@ mod tests {
             assert_eq!(problems.iter().filter(|p| p.starts_with(&format!("runner.{key} "))).count(), 1, "{key}: {problems:?}");
         }
         assert_eq!(problems.len(), 7, "{problems:?}");
+    }
+
+    #[test]
+    fn a_number_too_big_for_a_u32_is_one_problem_naming_the_key() {
+        let (dir, token) = setup();
+        let body = GOOD_RUNNER.replace("cpus = 2", "cpus = 4294967296").replace("restricted_uid = 2001", "restricted_uid = 9999999999");
+        let toml = toml_for(dir.path(), &runner_toml(&token, &body));
+        let cfg = load(dir.path(), &toml).expect("loads");
+        let problems = cfg.runner().unwrap_err();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        for key in ["cpus", "restricted_uid"] {
+            assert_eq!(problems.iter().filter(|p| p.starts_with(&format!("runner.{key} "))).count(), 1, "{key}: {problems:?}");
+        }
     }
 
     #[test]
