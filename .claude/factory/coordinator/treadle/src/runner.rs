@@ -18,7 +18,7 @@ use treadle_core::facts::IssueKey;
 use treadle_core::provider::{Outcome, Station};
 use treadle_core::triage;
 
-use crate::claude_cmd::{StationCommand, build, new_nonce, station_prompt};
+use crate::claude_cmd::{StationCommand, UNSET_ENV, build, new_nonce, station_prompt};
 use crate::config::RunnerConfig;
 use crate::sandbox::{ExecUser, Sandbox, SandboxError, SandboxSpec};
 use crate::store::{StationAttempt, Store};
@@ -233,11 +233,12 @@ fn prepare(cfg: &RunnerConfig, job: &StationJob, started_at: i64) -> Result<(Str
     Ok((name, command, check))
 }
 
-/// The run's argument vector: `build`'s, behind `env -u ANTHROPIC_API_KEY` so the key is gone even if the sandbox's
-/// environment holds one (the subscription sign-in must be what is used). `env` replaces itself with `claude`, so
-/// `pkill -f 'claude -p .*<marker>'` still matches the process's command line.
+/// The run's argument vector: `build`'s, behind `env -u NAME ...` for each of [`UNSET_ENV`], so those variables are
+/// gone even if the sandbox's environment holds them (the subscription sign-in must be what is used). `env` replaces
+/// itself with `claude`, so `pkill -f 'claude -p .*<marker>'` still matches the process's command line.
 fn claude_argv(command: &StationCommand) -> Vec<String> {
-    ["env", "-u", "ANTHROPIC_API_KEY"].iter().map(|s| s.to_string()).chain(command.argv.iter().cloned()).collect()
+    let unset = UNSET_ENV.iter().flat_map(|name| ["-u".to_string(), name.to_string()]);
+    std::iter::once("env".to_string()).chain(unset).chain(command.argv.iter().cloned()).collect()
 }
 
 /// Everything between creating the sandbox and removing it.
@@ -646,8 +647,8 @@ mod tests {
         assert_eq!(env, vec![("HOME".to_string(), "/home/station".to_string())]);
         assert_eq!(workdir.as_deref(), Some("/srv/repo"));
         assert_eq!(name, run.sandbox);
-        assert_eq!(&argv[..5], ["env", "-u", "ANTHROPIC_API_KEY", "claude", "-p"]);
-        assert!(argv[5].contains(PROMPT_TEXT) && argv[5].contains("Judge the issue.") && !argv[5].contains("name: triage"));
+        assert_eq!(&argv[..11], ["env", "-u", "ANTHROPIC_API_KEY", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN", "-u", "MCP_SENTINEL_TOKEN_NAME", "claude", "-p"]);
+        assert!(argv[11].contains(PROMPT_TEXT) && argv[11].contains("Judge the issue.") && !argv[11].contains("name: triage"));
     }
 
     #[test]
@@ -663,7 +664,7 @@ mod tests {
         assert_eq!(&argv[..3], ["pkill", "-TERM", "-f"]);
         assert!(argv[3].starts_with("claude -p .*treadle-run:CLM-12:") && argv[3].ends_with(":end"));
         // The marker in the pattern is the one in Claude's prompt.
-        let prompt = execs_of(&fake, ExecUser::Uid(2001)).remove(0)[5].clone();
+        let prompt = execs_of(&fake, ExecUser::Uid(2001)).remove(0)[11].clone();
         assert!(prompt.contains(argv[3].strip_prefix("claude -p .*").unwrap()));
         assert_eq!(calls[n - 1], Call::Remove(run.sandbox.clone()));
         // Nothing else waited on the sandbox after the timeout.
@@ -848,7 +849,7 @@ mod tests {
         assert_ne!(a.sandbox, b.sandbox);
         assert!(a.sandbox.starts_with("treadle-triage-500-") && b.sandbox.starts_with("treadle-triage-500-"));
         // The fragment is its own draw: the marker nonce is not in the name.
-        let prompt_marker = |fake: &Fake| execs_of(fake, ExecUser::Uid(2001))[0][5].rsplit_once("treadle-run:").unwrap().1.to_string();
+        let prompt_marker = |fake: &Fake| execs_of(fake, ExecUser::Uid(2001))[0][11].rsplit_once("treadle-run:").unwrap().1.to_string();
         let fake = Fake::answering(done(stream(VALID, "[]", false, "ok")));
         let c = one(&fake);
         let nonce = prompt_marker(&fake).split(':').nth(1).unwrap().to_string();
@@ -856,22 +857,22 @@ mod tests {
     }
 
     #[test]
-    fn claude_runs_behind_env_unsetting_the_api_key_and_pkill_still_matches_it() {
+    fn claude_runs_behind_env_unsetting_the_host_credential_variables_and_pkill_still_matches_it() {
         let (_dir, store) = new_store();
         let fake = Fake::answering(done(stream(VALID, "[]", false, "ok")));
         run(&fake, &store, NONE);
         let argv = execs_of(&fake, ExecUser::Uid(2001)).remove(0);
-        assert_eq!(&argv[..4], ["env", "-u", "ANTHROPIC_API_KEY", "claude"]);
+        assert_eq!(&argv[..10], ["env", "-u", "ANTHROPIC_API_KEY", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN", "-u", "MCP_SENTINEL_TOKEN_NAME", "claude"]);
         // `env` execs claude, so the process's command line is `claude -p <prompt> ... ` (the kernel joins argv with
         // spaces). The pattern `claude -p .*<marker>` is a regex: literal text, any characters, literal text.
-        let cmdline = argv[3..].join(" ");
+        let cmdline = argv[9..].join(" ");
         let marker = cmdline.split("treadle-run:").nth(1).and_then(|m| m.split_whitespace().next()).map(|m| format!("treadle-run:{m}")).unwrap();
         let stop = stop_command(&marker);
         let (head, tail) = stop[3].split_once(".*").unwrap();
         let start = cmdline.find(head).expect("the cmdline starts with the pattern's head");
         assert!(cmdline[start + head.len()..].contains(tail), "the marker follows the head");
         // The wrapper's own line, which `env` replaces, would also match: no extra process matches differently.
-        assert!(!argv[..3].join(" ").contains(head));
+        assert!(!argv[..9].join(" ").contains(head));
     }
 
     #[test]

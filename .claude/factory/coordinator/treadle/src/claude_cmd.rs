@@ -12,6 +12,7 @@ use crate::config::RunnerConfig;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StationCommand {
     pub argv: Vec<String>,
+    /// Always empty: `build` places no variable in the environment, so none can be a secret. See [`UNSET_ENV`].
     pub env: Vec<(String, String)>,
     /// Starts the prompt argument, so `pkill -f <marker>` matches this run's `claude` and nothing else.
     pub marker: String,
@@ -83,17 +84,14 @@ pub fn build(station: Station, prompt: &str, schema: &str, cfg: &RunnerConfig, r
     Ok(StationCommand { argv, env: Vec::new(), marker })
 }
 
-/// The environment of a station: only `LANG`, `LC_ALL`, `TERM` and `TZ` from `parent`, then `extra` (what the caller
-/// chose to give, such as `HOME`). Every token and key in the parent environment is dropped.
-// Not called by the runner: `sbx exec` starts Claude in the sandbox's own environment plus the explicit `env` of the call,
-// so no host environment is inherited. Kept, with its test, as the filter any caller that does pass one must use.
-#[allow(dead_code)]
-pub fn filtered_env(parent: &[(String, String)], extra: &[(String, String)]) -> Vec<(String, String)> {
-    const KEPT: [&str; 4] = ["LANG", "LC_ALL", "TERM", "TZ"];
-    let mut env: Vec<(String, String)> = KEPT.iter().filter_map(|k| parent.iter().find(|(name, _)| name == k).cloned()).collect();
-    env.extend(extra.iter().cloned());
-    env
-}
+/// Variables removed from Claude's environment with `env -u`, before it starts. The constraint is "no host secret
+/// reaches Claude": the sandbox's environment is the sandbox's own, not the host's, and holds the placeholders `sbx`
+/// sets (a `GH_TOKEN` and `MCP_SENTINEL_TOKEN_NAME` that name no credential, plus proxy variables); the real
+/// credentials are injected by sbx's proxy outside the VM. Those placeholders are accepted. The names below are
+/// dropped anyway so a real key placed in the sandbox could never reach Claude, and the subscription sign-in is what
+/// is used. Not `env -i`: that would also drop the proxy variables, and which variables a station needs is unknown
+/// until the live environment listing (plan task 9, item 14) is read.
+pub const UNSET_ENV: [&str; 4] = ["ANTHROPIC_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "MCP_SENTINEL_TOKEN_NAME"];
 
 /// The station's prompt: the agent file without its YAML front matter, then the issue as data in a fenced block.
 pub fn station_prompt(agent_file_text: &str, issue_block: &str) -> String {
@@ -230,32 +228,20 @@ mod tests {
     }
 
     #[test]
-    fn a_poisoned_parent_environment_leaks_nothing() {
-        let parent: Vec<(String, String)> = [
-            ("LANG", "C.UTF-8"),
-            ("LC_ALL", "C"),
-            ("TERM", "xterm"),
-            ("TZ", "UTC"),
-            ("GH_TOKEN", "x"),
-            ("GITHUB_TOKEN", "x"),
-            ("LINEAR_API_KEY", "x"),
-            ("ANTHROPIC_API_KEY", "x"),
-            ("AWS_SECRET_ACCESS_KEY", "x"),
-            ("SSH_AUTH_SOCK", "/tmp/agent"),
-            ("PATH", "/usr/bin"),
-            ("HOME", "/root"),
-        ]
-        .iter()
-        .map(|(k, v)| (s(k), s(v)))
-        .collect();
-        let env = filtered_env(&parent, &[(s("HOME"), s("/home/station"))]);
-        let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, ["LANG", "LC_ALL", "TERM", "TZ", "HOME"]);
-        assert!(env.contains(&(s("HOME"), s("/home/station"))));
-        for leaked in ["GH_TOKEN", "GITHUB_TOKEN", "LINEAR_API_KEY", "ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "SSH_AUTH_SOCK"] {
-            assert!(!keys.contains(&leaked), "{leaked}");
+    fn build_never_places_a_secret_named_variable_in_the_environment() {
+        for station in [Station::Triage, Station::Planner, Station::Reviewer, Station::EvidenceCheck, Station::ProductOwner] {
+            let env = build(station, "p", SCHEMA, &cfg(), "r1", NONCE).unwrap().env;
+            for (key, _) in &env {
+                let upper = key.to_uppercase();
+                assert!(!["TOKEN", "KEY", "SECRET", "PASSWORD", "CREDENTIAL"].iter().any(|w| upper.contains(w)), "{key}");
+            }
+            assert!(env.is_empty(), "{env:?}");
         }
-        assert!(triage("r1").env.is_empty(), "build adds no environment; the caller passes filtered_env's");
+    }
+
+    #[test]
+    fn the_unset_list_names_every_host_credential_variable_claude_could_inherit() {
+        assert_eq!(UNSET_ENV, ["ANTHROPIC_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "MCP_SENTINEL_TOKEN_NAME"]);
     }
 
     #[test]

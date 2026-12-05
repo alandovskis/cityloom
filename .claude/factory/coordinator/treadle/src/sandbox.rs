@@ -45,7 +45,7 @@ pub trait Sandbox {
     fn create(&self, spec: &SandboxSpec) -> Result<(), SandboxError>;
     /// Runs `argv` in the sandbox. `env` values are visible in the host process
     /// list for the lifetime of the `sbx` process; that is acceptable only
-    /// because `filtered_env` passes non-secret variables. A secret must never
+    /// because callers pass non-secret variables (such as `HOME`). A secret must never
     /// be put here. `workdir` is the directory inside the sandbox.
     fn exec(
         &self,
