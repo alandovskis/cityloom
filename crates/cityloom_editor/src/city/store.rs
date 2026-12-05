@@ -36,6 +36,13 @@ pub enum ScenarioFailure {
     NotKept,
 }
 
+/// The roads around an area as kept under `CONTEXT_KEY`, with the checksum of the roads they were made with.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptContext {
+    checksum: Option<String>,
+    lines: Vec<Vec<[f64; 2]>>,
+}
+
 #[derive(Clone)]
 pub struct CityStore {
     storage: Rc<dyn Storage>,
@@ -148,14 +155,17 @@ impl CityStore {
     /// the area's roads were kept with, so that they are read only while those roads stand. Marks nothing for the
     /// sync. Says whether they were kept.
     pub fn keep_context(&self, lines: &[Vec<[f64; 2]>], checksum: Option<&str>) -> bool {
-        let _ = (lines, checksum);
-        todo!()
+        let r6 = |v: f64| (v * 1e6).round() / 1e6;
+        let lines = lines.iter().map(|line| line.iter().map(|p| [r6(p[0]), r6(p[1])]).collect()).collect();
+        let record = KeptContext { checksum: checksum.filter(|c| !c.is_empty()).map(str::to_string), lines };
+        serde_json::to_string(&record).is_ok_and(|json| self.storage.remember(&self.key(CONTEXT_KEY), &json))
     }
 
     /// The roads around the area, as kept with the roads the store holds now: None where none are kept, what is kept
     /// cannot be read, or it was kept with other roads (another checksum than the network's).
     pub fn context(&self) -> Option<Vec<Vec<[f64; 2]>>> {
-        todo!()
+        let record: KeptContext = serde_json::from_str(&self.storage.recall(&self.key(CONTEXT_KEY))?).ok()?;
+        (record.checksum.filter(|c| !c.is_empty()) == self.checksum()).then_some(record.lines)
     }
 
     /// Whether the area's street network is kept.
