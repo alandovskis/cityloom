@@ -3,6 +3,7 @@ mod cleanup;
 mod config;
 mod deploy_github;
 mod deploy_pass;
+mod faults_gate;
 mod gitfacts;
 mod github;
 mod intake_queue;
