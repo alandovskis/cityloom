@@ -197,7 +197,11 @@ and hand-backs to Linear. `treadle merge clear --config <treadle.toml> [--root <
   takes the same lock, and exits 1 without clearing when a pass holds it: run it again when the pass has ended.
 - Exit codes (`merge once`): 0 the pass finished, another pass holds the lock, or a batch waits for CI; 1 an error, a
   stopped batch or an open stop; 2 refused (the owner, `[merge]`, the configuration, a linked worktree as `--root`, a
-  missing host tool, usage); 130 stopped by Ctrl-C or SIGTERM, between two steps. `merge clear`: 0, 1 (lock held), 2.
+  missing host tool, usage); 130 stopped by Ctrl-C or SIGTERM. `merge clear`: 0, 1 (lock held), 2. What 130 promises: the running command
+  (`just test`, a read) is stopped with its process group, and no push, `gh pr create` or `gh pr merge` starts after the signal; the run
+  ends with the state left said (`stopped by signal, nothing merged`) and resumable, a PR left open waiting for the next
+  pass. What it does not: a push, a `gh pr create` or a `gh pr merge` already running is let finish (it is not rolled
+  back, and its result is read and reported as always), and a second signal ends Treadle at once.
 - The pushes and the merge are the only effects that cannot be undone. The merge is made as the person (`gh` without the
   App token) with `--match-head-commit`, only while `origin/main` is still where the batch started. `gh` and `git` reads
   have no timeout of their own.

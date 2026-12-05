@@ -133,6 +133,9 @@ pub struct Env<'a> {
     /// Seconds since the epoch, read when it is used: a step may have run for hours since the pass began, so
     /// the batch's stamp, CI patience and the times the store keeps are never from the pass's start.
     pub clock: &'a dyn Fn() -> i64,
+    /// Whether Treadle was asked to stop (Ctrl-C or SIGTERM). The run asks before each command that cannot be
+    /// undone (the push, `gh pr create`, `gh pr merge`) and never starts one after the signal.
+    pub interrupted: &'a dyn Fn() -> bool,
     pub sleep: &'a dyn Fn(Duration),
     /// `owner/name`.
     pub repo: &'a str,
@@ -307,6 +310,11 @@ impl Env<'_> {
         (self.clock)()
     }
 
+    /// Whether Treadle was asked to stop.
+    fn signalled(&self) -> bool {
+        (self.interrupted)()
+    }
+
     fn git(&self, dir: &Path, args: &[&str], timeout: Duration) -> CmdOut {
         if let Some(bad) = args.iter().find(|a| FORBIDDEN_VERBS.contains(a)) {
             return CmdOut { stdout: String::new(), stderr: format!("treadle never runs git {bad}"), status: None };
@@ -315,6 +323,19 @@ impl Env<'_> {
         let mut argv = vec!["-C", dir.as_ref()];
         argv.extend_from_slice(args);
         self.shell.run(&Cmd::new("git", &argv, timeout))
+    }
+
+    /// `git`, as a command a signal does not cut in half (a push).
+    fn git_shielded(&self, dir: &Path, args: &[&str], timeout: Duration) -> CmdOut {
+        if let Some(bad) = args.iter().find(|a| FORBIDDEN_VERBS.contains(a)) {
+            return CmdOut { stdout: String::new(), stderr: format!("treadle never runs git {bad}"), status: None };
+        }
+        let dir = dir.to_string_lossy();
+        let mut argv = vec!["-C", dir.as_ref()];
+        argv.extend_from_slice(args);
+        let mut cmd = Cmd::new("git", &argv, timeout);
+        cmd.shielded = true;
+        self.shell.run(&cmd)
     }
 
     /// Standard output of a git command that must exit 0.
@@ -807,12 +828,17 @@ pub fn test_and_push(env: &Env, b: &Batch) -> Result<Tip, Progress> {
     let c = Ctx { env, b };
     let (w, m) = (&env.worktree, &env.main_dir);
     let stop = |step: &str, why: String| Progress::Stopped(c.stop(step, why, c.local_state()));
+    // A signal ends the run before anything is pushed: nothing is wrong, so no stop is recorded.
+    let signalled = || Progress::Idle { why: format!("stopped by signal, nothing merged: {}", c.local_state()) };
 
     // 5.1 The setup.
     let mut db = Cmd::new("just", &["db"], CARGO_TIMEOUT);
     db.env_remove = no_secrets();
     db.cwd = Some(m.clone());
     let db = env.shell.run(&db);
+    if env.signalled() {
+        return Err(signalled());
+    }
     let url = match (db.status, database_url(&db.stdout)) {
         (Some(0), Some(url)) => url,
         _ => {
@@ -826,6 +852,9 @@ pub fn test_and_push(env: &Env, b: &Batch) -> Result<Tip, Progress> {
     npm.env_remove = no_secrets();
     npm.cwd = Some(w.join("tests/e2e"));
     let npm = env.shell.run(&npm);
+    if env.signalled() {
+        return Err(signalled());
+    }
     if npm.status != Some(0) {
         return Err(stop("step 5.1", format!("npm ci failed (status {:?}): {}", npm.status, shown(&npm.stderr))));
     }
@@ -849,6 +878,10 @@ pub fn test_and_push(env: &Env, b: &Batch) -> Result<Tip, Progress> {
     format.env_remove = no_secrets();
     let test_out = env.shell.run(&test);
     let format_out = env.shell.run(&format);
+    // A test run that was stopped by the signal has failed nothing: it is not read as a failure.
+    if env.signalled() {
+        return Err(signalled());
+    }
     let test_log = format!("{}{}", test_out.stdout, test_out.stderr);
     let format_log = format!("{}{}", format_out.stdout, format_out.stderr);
     // The logs are written to the private scratch directory, which the command deletes when the pass ends; the
@@ -898,8 +931,11 @@ pub fn test_and_push(env: &Env, b: &Batch) -> Result<Tip, Progress> {
     }
 
     // 5.6 Push the integration branch, and nothing else.
+    if env.signalled() {
+        return Err(signalled());
+    }
     let target = format!("HEAD:refs/heads/integration/{}", b.stamp);
-    let pushed = env.git(w, &["push", "origin", &target], FETCH_TIMEOUT);
+    let pushed = env.git_shielded(w, &["push", "origin", &target], FETCH_TIMEOUT);
     if pushed.status != Some(0) {
         let why = format!("git push failed (status {:?}): {}", pushed.status, shown(&pushed.stderr));
         // A push cut off by its time limit may have reached `origin`.
@@ -942,6 +978,11 @@ pub fn open_pr(env: &Env, b: &Batch, _tip: &Tip) -> Result<u64, Stop> {
     };
     let body_file = env.scratch.join("integration-body.md");
     write_private(&body_file, &body).map_err(|e| stop("step 5.7", format!("the body cannot be written to {}: {e}", body_file.display())))?;
+    // A signal ends the run before the PR is made. The branch is on origin and no PR was opened: the stop says so.
+    if env.signalled() {
+        let _ = std::fs::remove_file(&body_file);
+        return Err(c.stop("step 5.9", "stopped by signal, nothing merged", format!("{}; the next run looks for an open integration PR", c.pushed_state())));
+    }
     let token = env.batch.app_token().map_err(|e| stop("step 5.9", format!("no token of the App, so nothing was opened: {e}")));
     let created = token.map(|token| {
         let branch = format!("integration/{}", b.stamp);
@@ -951,6 +992,7 @@ pub fn open_pr(env: &Env, b: &Batch, _tip: &Tip) -> Result<u64, Stop> {
         );
         create.env = vec![("GH_TOKEN".to_string(), token.expose().to_string())];
         create.secret_env = vec!["GH_TOKEN".to_string()];
+        create.shielded = true;
         (env.shell.run(&create), token)
     });
     let _ = std::fs::remove_file(&body_file);
@@ -1270,11 +1312,9 @@ pub fn merge_now(env: &Env, b: &Batch, pr: u64, tip: &str) -> Progress {
                     reason: LeftReason::NoLongerApproved,
                     output: format!("changes requested: {} {}", blocking.len(), blocking.join(",")),
                 }),
-                Approval::Waits(Wait::NoApprovalOfThisHead) => dropped.push(LeftOut {
-                    pr: n,
-                    reason: LeftReason::NoLongerApproved,
-                    output: "no person's approval of its head".to_string(),
-                }),
+                Approval::Waits(Wait::NoApprovalOfThisHead) => {
+                    dropped.push(LeftOut { pr: n, reason: LeftReason::NoLongerApproved, output: "no person's approval of its head".to_string() })
+                }
             }
         }
         if !dropped.is_empty() {
@@ -1301,8 +1341,13 @@ fn merge_and_close(c: &Ctx, pr: u64, tip: &str) -> Progress {
         Ok(_) => return Progress::Rebuild { drop: Vec::new() },
         Err(e) => return stop("step 8", e),
     }
+    // A signal ends the pass here with the PR open: the next pass resumes it and merges it if it still may.
+    if env.signalled() {
+        return Progress::Waiting { pr, tip: tip.to_string() };
+    }
     let mut merge = c.gh_cmd(&["pr", "merge", &pr.to_string(), "--repo", repo, "--merge", "--match-head-commit", tip, "--delete-branch"], GH_TIMEOUT);
     merge.env_remove = vec!["GH_TOKEN".to_string(), "GITHUB_TOKEN".to_string()];
+    merge.shielded = true;
     let merged = env.shell.run(&merge);
     // Then, whether it succeeded or not.
     let read = match env.gh.merge_read(pr) {
@@ -2193,6 +2238,7 @@ mod tests {
             worktree: PathBuf::from(W),
             scratch: dir.path().to_path_buf(),
             clock: &clock,
+            interrupted: &|| false,
             sleep: &sleep,
             repo: REPO,
             approved: prs,
@@ -2819,6 +2865,8 @@ mod tests {
         over: Over,
         /// The clock of the run: a test advances it from `over`, as time passes during a long step.
         clock: Rc<Cell<i64>>,
+        /// Whether Treadle was asked to stop: a test sets it from `over`, as a signal arrives during a step.
+        signalled: Rc<Cell<bool>>,
     }
 
     fn setup(b: Batch) -> Setup {
@@ -2831,7 +2879,16 @@ mod tests {
         for i in &b.included {
             gh.branches.insert(i.pr, Seq::new(vec![merged_branch(i.head.as_bytes()[0] as char, &format!("alex/pr-{}", i.pr))]));
         }
-        Setup { b, gh, rerun_used: false, rerun_at: None, approved, over: Box::new(|_| None), clock: Rc::new(Cell::new(NOW)) }
+        Setup {
+            b,
+            gh,
+            rerun_used: false,
+            rerun_at: None,
+            approved,
+            over: Box::new(|_| None),
+            clock: Rc::new(Cell::new(NOW)),
+            signalled: Rc::new(Cell::new(false)),
+        }
     }
 
     impl Setup {
@@ -2841,8 +2898,10 @@ mod tests {
         }
 
         fn go<T>(self, f: impl FnOnce(&Env, &Batch) -> T) -> Out<T> {
-            let Setup { b, gh, rerun_used, rerun_at, approved, over, clock } = self;
+            let Setup { b, gh, rerun_used, rerun_at, approved, over, clock, signalled } = self;
             let clock_now = move || clock.get();
+            let asked = signalled.clone();
+            let interrupted = move || asked.get();
             let batch_for_defaults = b.clone();
             let shell = sim(move |l| over(l).or_else(|| flow_defaults(l, &batch_for_defaults)));
             let dir = tempfile::tempdir().unwrap();
@@ -2859,6 +2918,7 @@ mod tests {
                 worktree: PathBuf::from(W),
                 scratch: scratch.clone(),
                 clock: &clock_now,
+                interrupted: &interrupted,
                 sleep: &sleep,
                 repo: REPO,
                 approved: &approved,
@@ -3512,6 +3572,69 @@ mod tests {
         assert_eq!(stop.step, "step 7.4");
         assert!(stop.why.contains("#5"), "{}", stop.why);
         assert_eq!(r.merges(), 0);
+    }
+
+    // A signal during a run: nothing that cannot be undone starts after it.
+
+    /// A shell that sets the signal when the command is run, and kills it as the real one does.
+    fn signalled_at(s: Setup, prefix: &'static str) -> Setup {
+        let flag = s.signalled.clone();
+        s.over(move |l| {
+            l.starts_with(prefix).then(|| {
+                flag.set(true);
+                CmdOut { stdout: String::new(), stderr: crate::shell::INTERRUPTED_MARK.to_string(), status: None }
+            })
+        })
+    }
+
+    #[test]
+    fn a_signal_during_the_test_run_pushes_nothing_and_is_no_broken_setup() {
+        let r = signalled_at(setup(batch(Some("0.38.0"))), "just test").go(|env, b| test_and_push(env, b));
+        let Err(Progress::Idle { why }) = &r.result else { panic!("{:?}", r.result) };
+        assert!(why.contains("stopped by signal, nothing merged") && why.contains("nothing was pushed"), "{why}");
+        assert!(!r.calls.iter().any(|c| c.contains(" push ") || c.starts_with("gh pr ")), "{:?}", r.calls);
+        // A signal that arrives while the setup runs, or just before the push, stops it the same way.
+        for at in ["just db", "npm ci", "just format-check"] {
+            let r = signalled_at(setup(batch(Some("0.38.0"))), at).go(|env, b| test_and_push(env, b));
+            assert!(matches!(&r.result, Err(Progress::Idle { .. })), "{at}: {:?}", r.result);
+            assert!(!r.calls.iter().any(|c| c.contains(" push ")), "{at}: {:?}", r.calls);
+        }
+    }
+
+    #[test]
+    fn a_signal_before_the_pr_is_created_creates_nothing() {
+        let s = setup(batch(Some("0.38.0")));
+        s.signalled.set(true);
+        let r = s.go(|env, b| open_pr(env, b, &Tip(TIP.to_string())));
+        let stop = r.result.as_ref().unwrap_err();
+        assert!(stop.why.contains("stopped by signal, nothing merged"), "{stop:?}");
+        assert!(stop.state_left.contains("is on origin") && stop.state_left.contains("no integration PR was opened"), "{stop:?}");
+        assert!(!r.has("gh pr create"), "{:?}", r.calls);
+    }
+
+    #[test]
+    fn a_signal_before_the_merge_waits_with_the_pr_open_and_never_merges() {
+        // It arrives while the checks of 7.4 are read.
+        let s = setup(batch(Some("0.38.0")));
+        let flag = s.signalled.clone();
+        let r = s
+            .over(move |l| {
+                (l == "git -C /m fetch -q origin").then(|| {
+                    flag.set(true);
+                    Recorder::ok("")
+                })
+            })
+            .go(|env, b| merge_now(env, b, B, TIP));
+        assert_eq!(r.result, Progress::Waiting { pr: B, tip: TIP.to_string() });
+        assert_eq!(r.merges(), 0);
+        // The push, the PR and the merge are the commands a signal does not cut in half.
+        let s = setup(batch(Some("0.38.0")));
+        let r = s.go(|env, b| merge_now(env, b, B, TIP));
+        assert!(r.cmd("gh pr merge").shielded);
+        let r = setup(batch(Some("0.38.0"))).go(|env, b| open_pr(env, b, &Tip(TIP.to_string())));
+        assert!(r.cmd("gh pr create").shielded);
+        let r = setup(batch(Some("0.38.0"))).go(|env, b| test_and_push(env, b));
+        assert!(r.cmd("git -C /w/integration push").shielded);
     }
 
     #[test]

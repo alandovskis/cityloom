@@ -1076,6 +1076,8 @@ pub struct RealIntegrate<'a> {
     pub repo: &'a str,
     /// Read each time the run needs the time.
     pub clock: &'a dyn Fn() -> i64,
+    /// Whether Treadle was asked to stop: the run checks it before each command that cannot be undone.
+    pub interrupted: &'a dyn Fn() -> bool,
     pub sleep: &'a dyn Fn(Duration),
     pub test_timeout: Duration,
     pub db_path: PathBuf,
@@ -1105,6 +1107,7 @@ impl IntegrateRunner for RealIntegrate<'_> {
             worktree: self.worktree.clone(),
             scratch: self.scratch.clone(),
             clock: self.clock,
+            interrupted: self.interrupted,
             sleep: self.sleep,
             repo: self.repo,
             approved: &approved,
@@ -1768,10 +1771,12 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupt_is_exit_130_and_never_inside_a_step() {
-        // The signal arrives while the integration run is under way. The run is not cut short (`integrate` has no flag
-        // to ask), and the pass asks the flag only between its reads and steps, never once the run has begun: the merged
-        // records of the finished run are posted all the same. The exit code 130 is `main`'s (`exit_code`).
+    fn an_interrupt_is_exit_130_and_the_pass_never_cuts_a_run_short() {
+        // The signal arrives while the integration run is under way. The pass has no way to stop the run and asks
+        // the flag only between its own reads and steps, never once the run has begun: the run asks it itself, before
+        // each command that cannot be undone (`integrate`'s tests), and what it reports is recorded all the same. Here
+        // the run had already merged when it ended, so the merged records are posted. The exit code 130 is `main`'s
+        // (`exit_code`).
         let w = two();
         *w.progress.borrow_mut() = merged(vec![included(1), included(2)], vec![]);
         let signalled = std::rc::Rc::new(Cell::new(false));
@@ -1808,6 +1813,32 @@ mod tests {
         assert!(r.outcome.as_deref().is_some_and(|o| o.starts_with("Merged: #50")), "{:?}", r.outcome);
         let merged_comments = writes(&w).into_iter().filter(|x| x.contains("Factory \u{b7} merged")).count();
         assert_eq!(merged_comments, 2, "{:?}", writes(&w));
+    }
+
+    #[test]
+    fn a_run_that_stopped_itself_on_the_signal_reports_nothing_merged_and_records_nothing() {
+        let w = two();
+        *w.progress.borrow_mut() = Progress::Idle { why: "stopped by signal, nothing merged: nothing was pushed".to_string() };
+        let signalled = std::rc::Rc::new(Cell::new(false));
+        let flag = signalled.clone();
+        *w.on_run.borrow_mut() = Some(Box::new(move |_| flag.set(true)));
+        let flag = signalled.clone();
+        let interrupted = move || flag.get();
+        let cfg = cfg();
+        let r = merge_once(&MergeEnv {
+            cfg: &cfg,
+            reads: &w,
+            writer: &w,
+            integrate: &w,
+            store: None,
+            now: 1_000,
+            interrupted: &interrupted,
+            dry_run: false,
+            preflight: &|| Ok(()),
+        });
+        assert_eq!((r.merged, r.errors.len()), (0, 0), "{r:?}");
+        assert!(r.outcome.as_deref().is_some_and(|o| o.contains("stopped by signal, nothing merged")), "{:?}", r.outcome);
+        assert!(writes(&w).iter().all(|x| !x.contains("Factory \u{b7} merged")), "{:?}", writes(&w));
     }
 
     fn run_preflighted(w: &World, store: Option<&Store>, dry_run: bool, preflight: &dyn Fn() -> Result<(), String>) -> MergeReport {
@@ -2040,6 +2071,7 @@ mod tests {
             scratch: PathBuf::from("/s"),
             repo: "o/r",
             clock: &|| 1,
+            interrupted: &|| false,
             sleep,
             test_timeout: Duration::from_secs(1),
             db_path: db,

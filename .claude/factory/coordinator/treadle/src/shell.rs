@@ -21,6 +21,10 @@ pub struct Cmd {
     pub timeout: Duration,
     /// Names of environment variables whose values are never logged.
     pub secret_env: Vec<String>,
+    /// A command past its point of no return (a push, a pull request created or merged): an interrupt of
+    /// Treadle does not kill it half-way, since that would leave it neither done nor undone. Its caller
+    /// checks for the interrupt before starting it.
+    pub shielded: bool,
 }
 
 impl Cmd {
@@ -33,6 +37,7 @@ impl Cmd {
             env: Vec::new(),
             timeout,
             secret_env: Vec::new(),
+            shielded: false,
         }
     }
 }
@@ -63,10 +68,17 @@ pub trait Shell {
     fn run(&self, cmd: &Cmd) -> CmdOut;
 }
 
+/// What the standard error of a command that Treadle's interrupt ended says.
+pub const INTERRUPTED_MARK: &str = "treadle was interrupted (Ctrl-C or SIGTERM): the command was stopped";
+
 /// How long after the program exits its output pipes may stay open.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
-pub struct RealShell;
+pub struct RealShell {
+    /// Whether Treadle was asked to stop (`sandbox::interrupted`). The commands run in their own process
+    /// groups, so the terminal's Ctrl-C never reaches them: this is how one that is running is stopped.
+    pub interrupted: fn() -> bool,
+}
 
 struct Drain {
     bytes: Arc<Mutex<Vec<u8>>>,
@@ -103,6 +115,10 @@ fn kill_group(pid: libc::pid_t) {
 
 impl Shell for RealShell {
     fn run(&self, cmd: &Cmd) -> CmdOut {
+        // An interrupt that is already there starts nothing.
+        if !cmd.shielded && (self.interrupted)() {
+            return CmdOut { stdout: String::new(), stderr: INTERRUPTED_MARK.to_string(), status: None };
+        }
         let mut command = Command::new(&cmd.program);
         command.args(&cmd.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // Its own process group, so a timeout stops the program's children too.
@@ -126,10 +142,15 @@ impl Shell for RealShell {
         let stdout = drain(child.stdout.take());
         let stderr = drain(child.stderr.take());
         let deadline = Instant::now() + cmd.timeout;
+        let mut stopped = false;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.code().or(Some(-1)),
                 Ok(None) if Instant::now() >= deadline => break None,
+                Ok(None) if !cmd.shielded && (self.interrupted)() => {
+                    stopped = true;
+                    break None;
+                }
                 Ok(None) => thread::sleep(Duration::from_millis(10)),
                 Err(_) => break None,
             }
@@ -145,7 +166,11 @@ impl Shell for RealShell {
         if !finished {
             kill_group(pid);
         }
-        CmdOut { stdout: text(&stdout.bytes), stderr: text(&stderr.bytes), status }
+        let mut stderr = text(&stderr.bytes);
+        if stopped {
+            stderr.push_str(INTERRUPTED_MARK);
+        }
+        CmdOut { stdout: text(&stdout.bytes), stderr, status }
     }
 }
 
@@ -179,11 +204,17 @@ impl Shell for Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// The real shell with an interrupt that never comes.
+    fn real() -> RealShell {
+        RealShell { interrupted: || false }
+    }
 
     #[test]
     fn real_shell_kills_a_command_that_times_out() {
         let started = Instant::now();
-        let out = RealShell.run(&Cmd::new("sleep", &["30"], Duration::from_secs(1)));
+        let out = real().run(&Cmd::new("sleep", &["30"], Duration::from_secs(1)));
         assert_eq!(out.status, None);
         assert!(started.elapsed() < Duration::from_secs(10));
     }
@@ -192,7 +223,7 @@ mod tests {
     fn real_shell_kills_the_children_of_a_command_that_times_out() {
         let started = Instant::now();
         // The shell's child holds the pipes; the group kill must free them.
-        let out = RealShell.run(&Cmd::new("sh", &["-c", "sleep 30 & wait"], Duration::from_secs(1)));
+        let out = real().run(&Cmd::new("sh", &["-c", "sleep 30 & wait"], Duration::from_secs(1)));
         assert_eq!(out.status, None);
         assert!(started.elapsed() < Duration::from_millis(1900));
     }
@@ -205,7 +236,7 @@ mod tests {
             Cmd::new("sh", &["-c", "printf '%s|%s' \"${TREADLE_SHELL_TEST_GONE-unset}\" \"${TREADLE_SHELL_TEST_ADDED-unset}\""], Duration::from_secs(10));
         cmd.env_remove = vec!["TREADLE_SHELL_TEST_GONE".to_string()];
         cmd.env = vec![("TREADLE_SHELL_TEST_ADDED".to_string(), "yes".to_string())];
-        let out = RealShell.run(&cmd);
+        let out = real().run(&cmd);
         assert_eq!((out.status, out.stdout.as_str()), (Some(0), "unset|yes"));
     }
 
@@ -214,7 +245,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut cmd = Cmd::new("sh", &["-c", "pwd; echo err >&2; exit 3"], Duration::from_secs(10));
         cmd.cwd = Some(dir.path().to_path_buf());
-        let out = RealShell.run(&cmd);
+        let out = real().run(&cmd);
         assert_eq!(out.status, Some(3));
         assert_eq!(out.stderr.trim(), "err");
         assert_eq!(std::fs::canonicalize(out.stdout.trim()).unwrap(), std::fs::canonicalize(dir.path()).unwrap());
@@ -222,7 +253,7 @@ mod tests {
 
     #[test]
     fn a_program_that_cannot_be_run_has_no_status() {
-        let out = RealShell.run(&Cmd::new("/nonexistent/treadle-program", &[], Duration::from_secs(1)));
+        let out = real().run(&Cmd::new("/nonexistent/treadle-program", &[], Duration::from_secs(1)));
         assert_eq!(out.status, None);
         assert!(out.stderr.contains("cannot be run"));
     }
@@ -240,5 +271,41 @@ mod tests {
     #[should_panic(expected = "unscripted command")]
     fn the_recorder_panics_on_an_unscripted_command() {
         Recorder::new(vec![]).run(&Cmd::new("git", &[], Duration::from_secs(1)));
+    }
+
+    static STOP: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn an_interrupt_kills_a_running_command_and_its_children_at_once() {
+        let shell = RealShell { interrupted: || STOP.load(Ordering::SeqCst) };
+        let stopper = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(300));
+            STOP.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let out = shell.run(&Cmd::new("sh", &["-c", "sleep 30 & wait"], Duration::from_secs(60)));
+        stopper.join().unwrap();
+        STOP.store(false, Ordering::SeqCst);
+        assert_eq!(out.status, None);
+        assert!(out.stderr.contains(INTERRUPTED_MARK), "{}", out.stderr);
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_command_is_not_started_once_the_interrupt_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let out = RealShell { interrupted: || true }.run(&Cmd::new("touch", &[marker.to_str().unwrap()], Duration::from_secs(5)));
+        assert_eq!(out.status, None);
+        assert!(out.stderr.contains(INTERRUPTED_MARK));
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_shielded_command_runs_to_its_end_whatever_the_interrupt() {
+        let mut cmd = Cmd::new("sh", &["-c", "sleep 0.3; echo done"], Duration::from_secs(10));
+        cmd.shielded = true;
+        let out = RealShell { interrupted: || true }.run(&cmd);
+        assert_eq!((out.status, out.stdout.trim()), (Some(0), "done"));
     }
 }

@@ -634,6 +634,7 @@ fn merge_pass_once<R: github::GhRunner>(
         scratch: scratch.0.clone(),
         repo: &cfg.repo,
         clock: deps.now,
+        interrupted: deps.interrupted,
         sleep: deps.sleep,
         test_timeout: std::time::Duration::from_secs(u64::from(merge.test_timeout_minutes) * 60),
         db_path: cfg.db_path.clone(),
@@ -684,7 +685,7 @@ fn run_merge(args: &Args, command: MergeCmd) -> Result<bool, String> {
     let deps = MergeDeps {
         linear_url: linear::LINEAR_URL,
         gh: &|| github::Gh,
-        shell: &shell::RealShell,
+        shell: &shell::RealShell { interrupted: sandbox::interrupted },
         install_handlers: &sandbox::install_signal_handlers,
         interrupted: &sandbox::interrupted,
         sleep: &std::thread::sleep,
