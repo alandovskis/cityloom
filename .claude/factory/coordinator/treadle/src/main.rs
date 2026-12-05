@@ -344,13 +344,74 @@ fn pass_lock(path: &Path, out: &mut dyn Write) -> Result<Option<lock::PassLock>,
     Ok(lock)
 }
 
-/// Why the pass stopped short, as a fixed phrase for the `intake_passes` row (never an issue's text).
+/// Why the pass ended other than cleanly, as a fixed phrase for the `intake_passes` row (never an issue's text).
 fn stopped_on(report: &intake_pass::IntakeReport, interrupted: bool) -> Option<String> {
     match (interrupted, report.errors.len()) {
         (true, _) => Some("interrupted".to_string()),
         (false, 0) => None,
-        (false, n) => Some(format!("{n} error{}", if n == 1 { "" } else { "s" })),
+        (false, n) => Some(format!("finished with {n} error{}", if n == 1 { "" } else { "s" })),
     }
+}
+
+/// Where a finished pass is recorded and read back: the `Store`, or a fake in the tests.
+trait PassLog {
+    fn record(&self, pass: &store::IntakePass) -> Result<(), String>;
+    fn last(&self) -> Result<Option<store::IntakePass>, String>;
+}
+
+impl PassLog for store::Store {
+    fn record(&self, pass: &store::IntakePass) -> Result<(), String> {
+        self.record_intake_pass(pass).map(|_| ()).map_err(|e| e.to_string())
+    }
+    fn last(&self) -> Result<Option<store::IntakePass>, String> {
+        self.last_intake_pass().map_err(|e| e.to_string())
+    }
+}
+
+/// What follows `intake_once`: prints the report; for a live pass (`log` is `Some`) records its row and prints the
+/// status line. Answers whether the pass succeeded: not when it had errors, nor when its row could not be written.
+fn finish_pass(
+    report: &intake_pass::IntakeReport,
+    dry_run: bool,
+    (started_at, ended_at): (i64, i64),
+    interrupted: bool,
+    log: Option<&dyn PassLog>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> bool {
+    let (text, mut ok) = intake_pass::render_report(report, dry_run);
+    let _ = write!(out, "{text}");
+    // A dry run leaves no row.
+    let Some(log) = log.filter(|_| !dry_run) else { return ok };
+    let row = store::IntakePass {
+        started_at,
+        ended_at,
+        taken: report.taken,
+        planned: report.planned,
+        handed_back: report.handed_back,
+        stopped_on: stopped_on(report, interrupted),
+    };
+    match log.record(&row).and_then(|()| log.last()) {
+        Ok(last) => {
+            let _ = writeln!(out, "{}", status::last_intake_pass_line(last.as_ref()));
+        }
+        Err(e) => {
+            let _ = writeln!(err, "the pass could not be recorded: {e}");
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// The start of a live pass: the lock first, and only then the database, so a pass that finds the lock held
+/// creates and migrates nothing. `None` (after saying so on `out`) means another pass is running.
+fn begin_live_pass(db_path: &Path, out: &mut dyn Write) -> Result<Option<(lock::PassLock, store::Store)>, String> {
+    if let Some(parent) = lock_path(db_path).parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{} cannot be created: {e}", parent.display()))?;
+    }
+    let Some(lock) = pass_lock(&lock_path(db_path), out)? else { return Ok(None) };
+    let store = store::Store::open(db_path).map_err(|e| e.to_string())?;
+    Ok(Some((lock, store)))
 }
 
 /// Stands in for the stations and the faults gate of a dry run, which calls neither.
@@ -382,16 +443,15 @@ fn run_intake(args: &Args, opts: &intake_pass::IntakeOpts) -> Result<bool, Strin
     let now = || SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0);
     let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
 
-    // A dry run opens no database and takes no lock: it leaves nothing behind.
-    let store = open_store(&cfg.db_path, opts.dry_run)?;
-    let _lock = if opts.dry_run {
-        None
-    } else {
-        match pass_lock(&lock_path(&cfg.db_path), &mut out)? {
-            Some(lock) => Some(lock),
+    // A dry run opens no database and takes no lock: it leaves nothing behind. A live pass takes the lock, then
+    // opens the database.
+    let (mut _lock, mut store) = (None, None);
+    if !opts.dry_run {
+        match begin_live_pass(&cfg.db_path, &mut out)? {
+            Some((l, st)) => (_lock, store) = (Some(l), Some(st)),
             None => return Ok(true),
         }
-    };
+    }
 
     let sbx = sandbox::Sbx::new(sandbox::Process);
     let (mut claude, mut gate) = (None, None);
@@ -434,28 +494,8 @@ fn run_intake(args: &Args, opts: &intake_pass::IntakeOpts) -> Result<bool, Strin
     let started_at = now();
     let report = intake_pass::intake_once(&env, &sources, opts);
     let ended_at = now();
-    let (text, mut ok) = intake_pass::render_report(&report, opts.dry_run);
-    let _ = write!(out, "{text}");
-    if let Some(store) = &store {
-        let row = store::IntakePass {
-            started_at,
-            ended_at,
-            taken: report.taken,
-            planned: report.planned,
-            handed_back: report.handed_back,
-            stopped_on: stopped_on(&report, sandbox::interrupted()),
-        };
-        match store.record_intake_pass(&row).and_then(|_| store.last_intake_pass()) {
-            Ok(last) => {
-                let _ = writeln!(out, "{}", status::last_intake_pass_line(last.as_ref()));
-            }
-            Err(e) => {
-                let _ = writeln!(err, "the pass could not be recorded: {e}");
-                ok = false;
-            }
-        }
-    }
-    Ok(ok)
+    let log = store.as_ref().map(|st| st as &dyn PassLog);
+    Ok(finish_pass(&report, opts.dry_run, (started_at, ended_at), sandbox::interrupted(), log, &mut out, &mut err))
 }
 
 fn run(args: &[String]) -> Result<bool, String> {
@@ -739,8 +779,98 @@ mod tests {
         assert_eq!(stopped_on(&clean, false), None);
         assert_eq!(stopped_on(&clean, true).as_deref(), Some("interrupted"));
         let failed = intake_pass::IntakeReport { errors: vec!["CLM-1: secret detail".into(), "x".into()], ..clean };
-        assert_eq!(stopped_on(&failed, false).as_deref(), Some("2 errors"));
+        assert_eq!(stopped_on(&failed, false).as_deref(), Some("finished with 2 errors"));
+        let one = intake_pass::IntakeReport { errors: vec!["x".into()], ..Default::default() };
+        assert_eq!(stopped_on(&one, false).as_deref(), Some("finished with 1 error"));
         assert_eq!(stopped_on(&failed, true).as_deref(), Some("interrupted"));
+    }
+
+    #[derive(Default)]
+    struct FakeLog {
+        rows: std::cell::RefCell<Vec<store::IntakePass>>,
+        fail: bool,
+    }
+
+    impl PassLog for FakeLog {
+        fn record(&self, pass: &store::IntakePass) -> Result<(), String> {
+            if self.fail {
+                return Err("disk full".to_string());
+            }
+            self.rows.borrow_mut().push(pass.clone());
+            Ok(())
+        }
+        fn last(&self) -> Result<Option<store::IntakePass>, String> {
+            Ok(self.rows.borrow().last().cloned())
+        }
+    }
+
+    fn finish(report: &intake_pass::IntakeReport, dry_run: bool, interrupted: bool, log: Option<&FakeLog>) -> (bool, String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let ok = finish_pass(report, dry_run, (10, 20), interrupted, log.map(|l| l as &dyn PassLog), &mut out, &mut err);
+        (ok, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn a_live_pass_records_its_row_and_prints_the_report_and_the_status_line() {
+        let report = intake_pass::IntakeReport {
+            taken: 2,
+            planned: 1,
+            handed_back: 1,
+            room: "room for 3".into(),
+            lines: vec!["CLM-1 t: plan posted".into()],
+            ..Default::default()
+        };
+        let log = FakeLog::default();
+        let (ok, out, err) = finish(&report, false, false, Some(&log));
+        assert!(ok && err.is_empty(), "{err}");
+        assert_eq!(log.rows.borrow().clone(), vec![store::IntakePass { started_at: 10, ended_at: 20, taken: 2, planned: 1, handed_back: 1, stopped_on: None }]);
+        assert!(out.starts_with("Intake: 2 taken, 1 planned, 1 handed back") && out.contains("CLM-1 t: plan posted"), "{out}");
+        assert!(out.trim_end().ends_with("2 taken, 1 planned, 1 handed back"), "{out}");
+        assert!(out.contains("Treadle intake · last pass"), "{out}");
+    }
+
+    #[test]
+    fn a_dry_run_records_no_row_and_prints_no_status_line() {
+        let report = intake_pass::IntakeReport { room: "room for 3".into(), ..Default::default() };
+        let log = FakeLog::default();
+        // Even when a log is at hand, a dry run leaves no row.
+        let (ok, out, _) = finish(&report, true, false, Some(&log));
+        assert!(ok && log.rows.borrow().is_empty());
+        assert!(out.contains("dry run") && !out.contains("Treadle intake"), "{out}");
+        let (ok, _, _) = finish(&report, true, false, None);
+        assert!(ok);
+    }
+
+    #[test]
+    fn errors_or_an_unwritable_row_make_the_pass_exit_1_and_an_interrupt_is_recorded() {
+        let failed = intake_pass::IntakeReport { errors: vec!["CLM-1: boom".into()], ..Default::default() };
+        let log = FakeLog::default();
+        let (ok, out, _) = finish(&failed, false, false, Some(&log));
+        assert!(!ok && out.contains("error: CLM-1: boom"), "{out}");
+        assert_eq!(log.rows.borrow()[0].stopped_on.as_deref(), Some("finished with 1 error"));
+        let log = FakeLog::default();
+        finish(&intake_pass::IntakeReport::default(), false, true, Some(&log));
+        assert_eq!(log.rows.borrow()[0].stopped_on.as_deref(), Some("interrupted"));
+        // A clean pass whose row cannot be written is not a success.
+        let broken = FakeLog { fail: true, ..Default::default() };
+        let (ok, out, err) = finish(&intake_pass::IntakeReport::default(), false, false, Some(&broken));
+        assert!(!ok && err.contains("the pass could not be recorded: disk full"), "{err}");
+        assert!(!out.contains("Treadle intake"), "{out}");
+    }
+
+    #[test]
+    fn a_held_lock_creates_and_migrates_no_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state").join("treadle.db");
+        let (first_lock, _store) = begin_live_pass(&db, &mut Vec::new()).unwrap().unwrap();
+        std::fs::remove_file(&db).unwrap();
+        let mut out = Vec::new();
+        assert!(begin_live_pass(&db, &mut out).unwrap().is_none());
+        assert_eq!(String::from_utf8(out).unwrap(), "another pass is running\n");
+        assert!(!db.exists(), "a pass that finds the lock held must not open the database");
+        drop(first_lock);
+        let (_lock, _store) = begin_live_pass(&db, &mut Vec::new()).unwrap().unwrap();
+        assert!(db.exists());
     }
 
     #[test]
