@@ -204,7 +204,7 @@ and hand-backs to Linear. `treadle merge clear --config <treadle.toml> [--root <
 
 First live pass: run `--dry-run` against the real PRs, then set the owner and `[merge] enabled = true` and run one pass
 with a single approved PR, watched. A failure there is a bug to fix, not a reason to merge by hand around it. Roll back by
-setting `"merge": "skill"` again; change the owner between passes, and when no integration PR is open.
+setting `"merge": "skill"` again; set the owner to `skill` between passes, with no stop open (read its State left, put it right, run `treadle merge clear` first) and no batch mid-run: an open Treadle stop lives only in Treadle's database, and the skill cannot see it.
 
 Schedule it with launchd (`treadle.merge.plist.example`, every 600 seconds) or cron, for example (`just`, `npm` and
 `docker` must be on that `PATH`, and `gh` logged in as the person; no `GH_TOKEN` is set, since the merge is the
@@ -217,6 +217,6 @@ person's):
 Unproven until the first live pass: `batch.py` run by Treadle; `just db` (Docker) from a launchd or cron environment;
 `npm ci`; the `gh` shapes of `pr checks --json`, `run list` and `api .../reviews`; `gh pr merge` as the person from a
 process whose environment holds the App token; `<main checkout>/../worktrees/integration` as the shared worktree path
-with a session that still uses it. The integration-branch design has never been watched live on `main`, and Treadle
+with a session that still uses it; under launchd, `gh` reaching its credential (keychain) from the agent's session. The integration-branch design has never been watched live on `main`, and Treadle
 ports it faithfully (a bug in the runbook is ported with it); the **Resume** path for an open batch has never run live.
 `Waiting` and Resume's re-proof recompute the batch on every pass, which costs minutes.
