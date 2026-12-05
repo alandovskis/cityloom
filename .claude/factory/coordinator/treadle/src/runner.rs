@@ -837,6 +837,20 @@ mod tests {
         assert!(invalid.result.is_none());
     }
 
+    #[test]
+    fn the_intake_reads_a_bad_model_answer_from_the_reasons_this_runner_gives() {
+        use crate::intake_pass::is_bad_answer;
+        let (_dir, store) = new_store();
+        let missing = run(&Fake::answering(done(stream("null", "[]", false, "just words"))), &store, &[]);
+        let invalid = run(&Fake::answering(done(stream(r#"{"verdict":"maybe"}"#, "[]", false, "ok"))), &store, &[]);
+        assert!(is_bad_answer(&reason(&missing)), "{}", reason(&missing));
+        assert!(is_bad_answer(&reason(&invalid)), "{}", reason(&invalid));
+        let nonzero = Ok(ExecOutput { status: 3, stdout: stream(VALID, "[]", false, "ok"), stderr: String::new() });
+        assert!(!is_bad_answer(&reason(&run(&Fake::answering(nonzero), &store, &[]))));
+        let denied = run(&Fake::answering(done(stream(VALID, r#"[{"tool_name":"Write"}]"#, false, "ok"))), &store, &[]);
+        assert!(!is_bad_answer(&reason(&denied)), "{}", reason(&denied));
+    }
+
     fn planner_job<'a>(issue: &'a IssueKey) -> StationJob<'a> {
         StationJob { station: Station::Planner, schema: None, ..job(issue, NONE) }
     }

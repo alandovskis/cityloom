@@ -164,10 +164,15 @@ fn looks_secret(run: &str) -> bool {
     sk_key || long_mixed
 }
 
-/// Redacts secrets, then trims to the reason limit. Known secret values are
+/// Redacts secrets, then trims to the reason limit (see [`redact`]).
+pub fn sanitise(text: &str, secrets: &[String]) -> String {
+    redact(text, secrets).chars().take(REASON_MAX_CHARS).collect()
+}
+
+/// Redacts secrets and keeps the whole text. Known secret values are
 /// replaced exactly; then `sk-` keys, long letter-and-digit runs, and the
 /// value following a keyword such as `Bearer`, `token=` or `x-api-key:`.
-pub fn sanitise(text: &str, secrets: &[String]) -> String {
+pub fn redact(text: &str, secrets: &[String]) -> String {
     let mut text = text.to_string();
     for secret in secrets.iter().filter(|s| !s.is_empty()) {
         text = text.replace(secret.as_str(), REDACTED);
@@ -197,7 +202,7 @@ pub fn sanitise(text: &str, secrets: &[String]) -> String {
             out.push_str(&run);
         }
     }
-    out.chars().take(REASON_MAX_CHARS).collect()
+    out
 }
 
 #[cfg(test)]
@@ -363,5 +368,14 @@ mod tests {
     fn a_normal_sentence_is_left_intact() {
         let out = r#"{"type":"result","is_error":true,"result":"The build failed on step 3 of 7."}"#;
         assert_eq!(reason_of(out), "Claude reported an error (exit 1): The build failed on step 3 of 7.");
+    }
+
+    #[test]
+    fn redact_keeps_a_long_text_whole_and_sanitise_still_clips() {
+        let secret = vec!["hunter2-the-secret".to_string()];
+        let long = format!("{} hunter2-the-secret", "word ".repeat(100));
+        let redacted = redact(&long, &secret);
+        assert!(redacted.len() > 400 && !redacted.contains("hunter2"));
+        assert_eq!(sanitise(&long, &secret).chars().count(), 200);
     }
 }

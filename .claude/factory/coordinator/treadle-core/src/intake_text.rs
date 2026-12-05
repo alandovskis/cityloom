@@ -20,6 +20,29 @@ pub fn triage_feasible(flow: Flow, from_state: &str, r: &TriageResult) -> String
     )
 }
 
+/// Reads a `triage_feasible` body back: the flow and the three texts (build, test, exercise).
+/// The layout is the one `triage_feasible` writes: the header, `Flow:`, `From:`, then the three
+/// `## How to ...` headings. The FIRST occurrence of each heading, in order, ends the section before it, so a
+/// text that itself holds a later heading line is cut there; `None` for a body that does not have that layout.
+pub fn parse_feasible(body: &str) -> Option<(Flow, [String; 3])> {
+    let mut lines = body.lines().filter(|l| !l.trim().is_empty());
+    if lines.next()?.trim_end() != "**Factory \u{b7} triage: feasible**" {
+        return None;
+    }
+    let flow = match lines.next()?.strip_prefix("Flow: ")?.trim_end() {
+        "code" => Flow::Code,
+        "docs" => Flow::Docs,
+        "tests" => Flow::Tests,
+        _ => return None,
+    };
+    lines.next()?.strip_prefix("From: ")?;
+    let rest = body.split_once("\n## How to build\n")?.1;
+    let (build, rest) = rest.split_once("\n## How to test\n")?;
+    let (test, exercise) = rest.split_once("\n## How to exercise\n")?;
+    let text = |t: &str| t.trim().to_string();
+    Some((flow, [text(build), text(test), text(exercise)]))
+}
+
 /// A station's hand-back: the header, then the question or reason.
 pub fn handed_back(station: &str, text: &str) -> String {
     format!("**Factory \u{b7} handed back** ({station})\n\n{}\n", text.trim())
@@ -102,5 +125,34 @@ mod tests {
         let h = handed_back("plan", "**Factory \u{b7} plan**");
         assert_eq!(kind(&h), Some(RecordKind::HandedBack { station: "plan".into() }));
         assert!(h.ends_with("\n\n**Factory \u{b7} plan**\n"));
+    }
+
+    #[test]
+    fn parse_feasible_round_trips_all_three_flows() {
+        for flow in [Flow::Code, Flow::Docs, Flow::Tests] {
+            let t = triage_feasible(flow, "Todo", &result(flow));
+            assert_eq!(parse_feasible(&t), Some((flow, ["build it".to_string(), "test it".to_string(), "exercise it".to_string()])));
+        }
+    }
+
+    #[test]
+    fn parse_feasible_takes_the_first_heading_of_each_in_order() {
+        // Chosen: a heading line inside the build text ends the build section there. The texts a model writes
+        // do not hold these headings; a cut text is better than a wrong flow.
+        let mut r = result(Flow::Code);
+        r.how_to_build = "a\n## How to test\nnot the test".into();
+        let (_, texts) = parse_feasible(&triage_feasible(Flow::Code, "Todo", &r)).unwrap();
+        assert_eq!(texts[0], "a");
+        assert_eq!(texts[1], "not the test\n\n## How to test\ntest it".trim());
+    }
+
+    #[test]
+    fn parse_feasible_is_none_for_a_malformed_body() {
+        let good = triage_feasible(Flow::Code, "Todo", &result(Flow::Code));
+        assert_eq!(parse_feasible(""), None);
+        assert_eq!(parse_feasible(&good.replace("Flow: code", "Flow: mystery")), None);
+        assert_eq!(parse_feasible(&good.replace("From: Todo\n", "")), None);
+        assert_eq!(parse_feasible(&good.replace("## How to exercise", "## Exercise")), None);
+        assert_eq!(parse_feasible(&handed_back("triage", "q")), None);
     }
 }
