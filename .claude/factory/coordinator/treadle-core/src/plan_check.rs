@@ -62,36 +62,46 @@ fn sections(plan: &str) -> (Vec<Section<'_>>, bool) {
     (found, in_fence)
 }
 
-fn item_start(line: &str) -> bool {
-    let line = line.trim_start();
-    if line.starts_with("- ") || line.starts_with("* ") {
-        return true;
+/// The line without its list marker (`-`, `*`, `+` or `1.`, then a space), or
+/// the line itself.
+fn strip_marker(line: &str) -> &str {
+    let line = line.trim();
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(rest) = line.strip_prefix(marker) {
+            return rest.trim_start();
+        }
     }
     let digits = line.chars().take_while(char::is_ascii_digit).count();
-    digits > 0 && line[digits..].starts_with(". ")
+    match line[digits..].strip_prefix(". ") {
+        Some(rest) if digits > 0 => rest.trim_start(),
+        _ => line,
+    }
 }
 
-/// The list items outside code fences, each with its continuation lines.
+/// The items outside code fences: each non-blank line that is not indented
+/// under an earlier one, with its marker stripped, and its indented
+/// continuation lines.
 fn items(body: &[&str]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut in_fence = false;
-    let mut open = false;
     for line in body {
         if is_fence(line) {
             in_fence = !in_fence;
-            open = false;
-        } else if in_fence {
-        } else if item_start(line) {
-            found.push(line.trim().to_string());
-            open = true;
-        } else if line.trim().is_empty() {
-            open = false;
-        } else if open && let Some(last) = found.last_mut() {
-            last.push(' ');
-            last.push_str(line.trim());
+        } else if in_fence || line.trim().is_empty() {
+        } else if line.starts_with(char::is_whitespace) && !found.is_empty() && !is_marked(line) {
+            if let Some(last) = found.last_mut() {
+                last.push(' ');
+                last.push_str(line.trim());
+            }
+        } else {
+            found.push(strip_marker(line).to_string());
         }
     }
     found
+}
+
+fn is_marked(line: &str) -> bool {
+    strip_marker(line).len() != line.trim().len()
 }
 
 fn has_content(body: &[&str]) -> bool {
@@ -102,15 +112,28 @@ fn mentions(text: &str, word: &str) -> bool {
     text.to_lowercase().contains(&word.to_lowercase())
 }
 
-/// A word that looks like a file: a path, or a name with an extension.
+const KNOWN_EXTENSIONS: [&str; 16] = ["rs", "toml", "md", "mdx", "json", "ts", "tsx", "js", "css", "ftl", "py", "sh", "yml", "yaml", "html", "sql"];
+
+/// A word that looks like a file: a path whose last segment has an extension,
+/// or a bare name with a known extension.
 fn names_a_file(item: &str) -> bool {
     item.split_whitespace().any(|token| {
-        let token = token.trim_matches(|c: char| "`,;:()[]\"'".contains(c));
-        let token = token.trim_end_matches('.');
-        if token.contains('/') {
-            return true;
+        let token = token.trim_matches(|c: char| "`,;:()[]\"'!?*_.".contains(c));
+        if token.contains("://") {
+            return false;
         }
-        token.rsplit_once('.').is_some_and(|(name, ext)| !name.is_empty() && !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+        let last = token.rsplit('/').next().unwrap_or("");
+        let Some((name, ext)) = last.rsplit_once('.') else {
+            return false;
+        };
+        if name.is_empty() {
+            return false;
+        }
+        if token.contains('/') {
+            (1..=6).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) && ext.chars().any(|c| c.is_ascii_alphabetic())
+        } else {
+            KNOWN_EXTENSIONS.contains(&ext)
+        }
     })
 }
 
@@ -166,7 +189,11 @@ fn section_problems(flow: Flow, section: &Section, problems: &mut Vec<String>) {
             need(has_content(body), "is empty");
         }
         "Slice dependencies" => {
-            let none = body.iter().find(|line| !line.trim().is_empty()).is_some_and(|line| line.trim().to_lowercase().starts_with("none"));
+            let none = listed.first().is_some_and(|first| {
+                let word: String =
+                    first.trim_start_matches(|c: char| "*_`".contains(c) || c.is_whitespace()).chars().take_while(|c| c.is_alphabetic()).collect();
+                word.eq_ignore_ascii_case("none")
+            });
             if !none {
                 need(!listed.is_empty(), "must say None or list its dependencies");
                 need(
@@ -187,7 +214,7 @@ fn section_problems(flow: Flow, section: &Section, problems: &mut Vec<String>) {
         "Release" => {
             let text = body.join("\n");
             if flow == Flow::Tests {
-                need(mentions(&text, "patch"), "must say patch");
+                need(mentions(&text, "patch") && !mentions(&text, "minor") && !mentions(&text, "major"), "must say patch");
             } else {
                 need(mentions(&text, "minor") || mentions(&text, "patch"), "must say minor or patch");
             }
@@ -203,11 +230,17 @@ fn section_problems(flow: Flow, section: &Section, problems: &mut Vec<String>) {
 /// Whether a `## Tests` item names a browser test.
 pub fn has_browser_test(plan: &str) -> bool {
     let (found, _) = sections(plan);
-    found
-        .iter()
-        .filter(|s| s.heading == "Tests")
-        .flat_map(|s| items(&s.body))
-        .any(|item| mentions(&item, "browser") || mentions(&item, "playwright") || mentions(&item, "tests/e2e/"))
+    found.iter().filter(|s| s.heading == "Tests").flat_map(|s| items(&s.body)).any(|item| is_browser_item(&item))
+}
+
+/// An item whose kind (its text before the first `:` or `,`) is `browser`, or
+/// that names a spec under `tests/e2e/` or Playwright as a word.
+fn is_browser_item(item: &str) -> bool {
+    let kind = item.split([':', ',']).next().unwrap_or("");
+    let kind = kind.trim_matches(|c: char| "*_`".contains(c) || c.is_whitespace());
+    kind.eq_ignore_ascii_case("browser")
+        || mentions(item, "tests/e2e/")
+        || item.split(|c: char| !c.is_alphanumeric()).any(|word| word.eq_ignore_ascii_case("playwright"))
 }
 
 #[cfg(test)]
@@ -332,7 +365,7 @@ mod tests {
 
     #[test]
     fn tests_must_list_at_least_one_test() {
-        let plan = replace(CODE, "- model: a.rs, a_test", "No tests, sorry.");
+        let plan = replace(CODE, "- model: a.rs, a_test\n", "");
         assert_eq!(check_plan(Flow::Code, &plan), vec!["## Tests must list at least one test"]);
         let plan = replace(CODE, "- model: a.rs, a_test", "1. model: a.rs");
         assert!(check_plan(Flow::Code, &plan).is_empty());
@@ -378,14 +411,30 @@ mod tests {
 
     // has_browser_test
 
+    fn tests_with(item: &str) -> String {
+        replace(CODE, "- model: a.rs, a_test", item)
+    }
+
     #[test]
     fn a_browser_test_in_tests_is_found() {
-        for word in ["browser", "Playwright", "tests/e2e/a.spec.ts"] {
-            let plan = replace(CODE, "- model: a.rs, a_test", &format!("- model: a\n- {word} (ui)"));
-            assert!(has_browser_test(&plan), "{word}");
+        for item in [
+            "- browser: tests/street.spec.ts, name (ui)",
+            "- Browser, tests/street.spec.ts, name (ui)",
+            "- **browser**: x",
+            "- model: a\n- model: tests/e2e/a.spec.ts (ui)",
+            "- model: a\n- model: run under Playwright (ui)",
+            "browser: a plain line",
+        ] {
+            assert!(has_browser_test(&tests_with(item)), "{item}");
         }
-        let plan = replace(CODE, "- model: a.rs, a_test", "- model: a\n  wrapped in a BROWSER");
-        assert!(has_browser_test(&plan));
+    }
+
+    #[test]
+    fn a_native_test_naming_browser_things_is_not_a_browser_test() {
+        for item in ["- model: a.rs, uses browser_ports", "- component: view/tests.rs, BrowserPage renders", "- view-model: a.rs, Playwrights is not the tool"]
+        {
+            assert!(!has_browser_test(&tests_with(item)), "{item}");
+        }
     }
 
     #[test]
@@ -393,5 +442,109 @@ mod tests {
         let plan = replace(CODE, "One thing.", "A browser Playwright tests/e2e/ change.");
         assert!(!has_browser_test(&plan));
         assert!(!has_browser_test(CODE));
+    }
+
+    // fences, line ends and heading shapes
+
+    #[test]
+    fn tilde_and_indented_fences_hide_headings() {
+        for fence in ["~~~", "  ```", "   ~~~"] {
+            let plan = replace(CODE, "## Strings\nNone\n\n", &format!("{fence}\n## Strings\n{}\n\n", fence.trim_start()));
+            assert!(has(&check_plan(Flow::Code, &plan), "## Strings is missing"), "{fence}");
+        }
+    }
+
+    #[test]
+    fn crlf_input_passes() {
+        let plan = CODE.replace('\n', "\r\n");
+        assert_eq!(check_plan(Flow::Code, &plan), Vec::<String>::new());
+        let plan = TESTS.replace('\n', "\r\n");
+        assert_eq!(check_plan(Flow::Tests, &plan), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_heading_with_trailing_spaces_counts() {
+        let plan = replace(CODE, "## Where\n", "## Where   \n");
+        assert_eq!(check_plan(Flow::Code, &plan), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_deeper_heading_is_not_a_section() {
+        let plan = replace(CODE, "## Where", "### Where");
+        assert!(has(&check_plan(Flow::Code, &plan), "## Where is missing"));
+    }
+
+    #[test]
+    fn a_longer_heading_is_not_the_required_one() {
+        let plan = replace(CODE, "## Change\n", "## Changes\n");
+        let problems = check_plan(Flow::Code, &plan);
+        assert!(has(&problems, "## Change is missing"));
+        assert!(has(&problems, "unexpected heading ## Changes"));
+        let plan = replace(CODE, "## Change\n", "## Chang\n");
+        assert!(has(&check_plan(Flow::Code, &plan), "## Change is missing"));
+    }
+
+    #[test]
+    fn two_json_blocks_in_faults_fail() {
+        let plan = replace(TESTS, "```\n\n## Release", "```\n```json\n{}\n```\n\n## Release");
+        assert!(has(&check_plan(Flow::Tests, &plan), "## Faults"));
+    }
+
+    #[test]
+    fn a_tests_release_must_say_patch_only() {
+        for level in ["minor", "major", "minor, not patch"] {
+            let plan = replace(TESTS, "## Release\npatch", &format!("## Release\n{level}"));
+            assert!(has(&check_plan(Flow::Tests, &plan), "## Release"), "{level}");
+        }
+        assert!(check_plan(Flow::Tests, TESTS).is_empty());
+    }
+
+    // items
+
+    #[test]
+    fn a_plain_line_or_a_plus_bullet_is_a_test() {
+        for item in ["+ model: a.rs, a_test", "model: a.rs, a_test", "2. model: a.rs"] {
+            assert!(check_plan(Flow::Code, &tests_with(item)).is_empty(), "{item}");
+        }
+    }
+
+    #[test]
+    fn none_in_any_form_passes_but_nonetheless_does_not() {
+        for none in ["None", "- None", "**None**", "None.", "none", "* None, as nothing is new"] {
+            let plan = replace(CODE, "None\n\n## Tests", &format!("{none}\n\n## Tests"));
+            assert!(check_plan(Flow::Code, &plan).is_empty(), "{none}");
+        }
+        for not in ["Nonetheless a dependency.", "Nonexistent", ""] {
+            let plan = replace(CODE, "None\n\n## Tests", &format!("{not}\n\n## Tests"));
+            assert!(has(&check_plan(Flow::Code, &plan), "## Slice dependencies"), "{not}");
+        }
+    }
+
+    // names_a_file
+
+    #[test]
+    fn what_looks_like_a_file_counts() {
+        for text in
+            ["see `Cargo.toml`.", "(see a.rs).", "in src/a/b.rs", "in src/a/b.rs, then", "web/app.css;", "docs/page.mdx.", "x.ftl", "tests/e2e/a.spec.ts"]
+        {
+            assert!(names_a_file(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn what_only_looks_like_a_file_does_not_count() {
+        for text in [
+            "e.g. a thing",
+            "i.e. so",
+            "version 0.37 now",
+            "use and/or here",
+            "see https://example.com/page.html",
+            "no file here.",
+            "v1.2",
+            "src/a/",
+            "docs/1.2",
+        ] {
+            assert!(!names_a_file(text), "{text}");
+        }
     }
 }
