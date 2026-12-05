@@ -543,7 +543,7 @@ impl Drop for Scratch {
 struct NoIntegrate;
 
 impl merge_pass::IntegrateRunner for NoIntegrate {
-    fn run(&self, _: treadle_core::merge_plan::Dispatch) -> integrate::Progress {
+    fn run(&self, _: treadle_core::merge_plan::Dispatch, _: &[treadle_core::merge_plan::ApprovedPr]) -> integrate::Progress {
         integrate::Progress::Idle { why: "a dry run runs no integration".to_string() }
     }
 }

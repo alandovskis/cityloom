@@ -86,7 +86,9 @@ pub trait MergeSources {
 /// The integration run, behind a trait so that the pass test needs no git. The real one is
 /// `integrate::run_dispatch`.
 pub trait IntegrateRunner {
-    fn run(&self, d: Dispatch) -> Progress;
+    /// `approved` is the pass's own list, read again just before the dispatch; `d` is what the plan decided from
+    /// it. The run holds them against each other and stops where they differ.
+    fn run(&self, d: Dispatch, approved: &[ApprovedPr]) -> Progress;
 }
 
 pub struct MergeEnv<'a> {
@@ -650,7 +652,7 @@ impl Pass<'_, '_> {
         }
         self.r.dispatch = text;
         self.r.dispatched = true;
-        let progress = self.env.integrate.run(d);
+        let progress = self.env.integrate.run(d, &list);
         self.handle(progress, &list)
     }
 
@@ -1084,12 +1086,8 @@ pub struct RealIntegrate<'a> {
 }
 
 impl IntegrateRunner for RealIntegrate<'_> {
-    fn run(&self, d: Dispatch) -> Progress {
-        // `Env::approved` is the very list the dispatch carries, so `run_dispatch`'s equality check holds.
-        let approved: Vec<ApprovedPr> = match &d {
-            Dispatch::Batch(list) | Dispatch::Resume { approved: list, .. } => list.clone(),
-            Dispatch::No(_) | Dispatch::NothingApproved(_) => Vec::new(),
-        };
+    fn run(&self, d: Dispatch, approved: &[ApprovedPr]) -> Progress {
+        // `Env::approved` is the pass's own list, not the dispatch's: `run_dispatch` holds the two against each other.
         if let Dispatch::No(why) = d {
             return Progress::Idle { why };
         }
@@ -1110,7 +1108,7 @@ impl IntegrateRunner for RealIntegrate<'_> {
             interrupted: self.interrupted,
             sleep: self.sleep,
             repo: self.repo,
-            approved: &approved,
+            approved,
             rerun: &rerun,
             test_timeout: self.test_timeout,
         };
@@ -1421,7 +1419,7 @@ mod tests {
     }
 
     impl IntegrateRunner for World {
-        fn run(&self, d: Dispatch) -> Progress {
+        fn run(&self, d: Dispatch, _approved: &[ApprovedPr]) -> Progress {
             self.calls.borrow_mut().push(d);
             if let Some(hook) = self.on_run.borrow().as_ref() {
                 hook(self);
@@ -2088,7 +2086,7 @@ mod tests {
                 .unwrap();
         let sleep = |_: Duration| {};
         let run = real(&shell, &gh, &batch, dir.path().join("db"), &sleep);
-        assert!(matches!(run.run(Dispatch::No("because".into())), Progress::Idle { why } if why == "because"));
+        assert!(matches!(run.run(Dispatch::No("because".into()), &[]), Progress::Idle { why } if why == "because"));
         assert!(shell.calls.borrow().is_empty() && !dir.path().join("db").exists());
     }
 
@@ -2105,7 +2103,7 @@ mod tests {
         let sleep = |_: Duration| {};
         let run = real(&shell, &gh, &batch, blocker.join("db"), &sleep);
         let list = vec![ApprovedPr { number: 10, head: H1.into(), issue: Some("CLM-1".into()), login: "sam".into() }];
-        assert!(matches!(run.run(Dispatch::Batch(list)), Progress::Stopped(s) if s.step == "Start"));
+        assert!(matches!(run.run(Dispatch::Batch(list.clone()), &list), Progress::Stopped(s) if s.step == "Start"));
         assert!(shell.calls.borrow().is_empty());
     }
 
@@ -2122,9 +2120,32 @@ mod tests {
         let sleep = |_: Duration| {};
         let run = real(&shell, &gh, &batch, dir.path().join("db"), &sleep);
         let list = vec![ApprovedPr { number: 10, head: H1.into(), issue: Some("CLM-1".into()), login: "sam".into() }];
-        let Progress::Stopped(stop) = run.run(Dispatch::Batch(list)) else { panic!() };
+        let Progress::Stopped(stop) = run.run(Dispatch::Batch(list.clone()), &list) else { panic!() };
         assert_ne!(stop.step, "Dispatch", "{stop:?}");
         assert!(dir.path().join("db").exists());
+    }
+
+    #[test]
+    fn the_real_run_stops_when_the_dispatch_is_not_the_list_the_pass_read() {
+        // The pass's own list is the one the run's `Env::approved` holds; the dispatch comes from the plan. Where
+        // they differ (a PR, or a head) the run stops at "Dispatch" before it runs a command.
+        let dir = tempfile::tempdir().unwrap();
+        let shell = crate::shell::Recorder::new(vec![]);
+        let batch = BatchPy { shell: &shell, factory_dir: PathBuf::from("/m/.claude/factory") };
+        let gh =
+            MergeReads::new("o/r".into(), "main".into(), |_: &[String]| -> Result<String, SourceError> { panic!("no gh call") }, PathBuf::from("/nonexistent"))
+                .unwrap();
+        let sleep = |_: Duration| {};
+        let run = real(&shell, &gh, &batch, dir.path().join("db"), &sleep);
+        let pr = |n: u64, head: &str| ApprovedPr { number: n, head: head.into(), issue: Some("CLM-1".into()), login: "sam".into() };
+        let read = vec![pr(10, H1)];
+        for planned in [vec![pr(10, H2)], vec![pr(10, H1), pr(11, H2)], Vec::new()] {
+            let Progress::Stopped(stop) = run.run(Dispatch::Batch(planned), &read) else { panic!() };
+            assert_eq!(stop.step, "Dispatch");
+            let Progress::Stopped(stop) = run.run(Dispatch::Resume { number: 50, approved: vec![pr(10, H2)] }, &read) else { panic!() };
+            assert_eq!(stop.step, "Dispatch");
+        }
+        assert!(shell.calls.borrow().is_empty(), "{:?}", shell.calls.borrow());
     }
 
     // ---- fix round 1: a failed read never lets a dispatch happen ----

@@ -1962,9 +1962,10 @@ fn same_list(a: &[ApprovedPr], b: &[ApprovedPr]) -> bool {
 /// away. A stop is recorded (through `note_stop`), the throw-away of **Nothing approved** that went
 /// well (`Progress::ThrownAway`) is not: it is no failure. A failed one is.
 ///
-/// Contract for the caller: `Env.approved` (read by `merge_now` and `rebuild`) must be the very list
-/// the dispatch carries. A dispatch whose list differs from it, in any PR or head, is a STOP before
-/// anything runs, never a guess about which list is right.
+/// Contract for the caller: `Env.approved` (read by `merge_now` and `rebuild`) is the pass's own list, read
+/// again just before the dispatch, and the dispatch is what the plan decided from it; the two must hold the same
+/// PRs at the same heads. A dispatch whose list differs from it, in any PR or head, is a STOP before anything runs,
+/// never a guess about which list is right.
 pub fn run_dispatch(env: &Env, store: &mut Store, d: Dispatch) -> Progress {
     let mut track = Track::default();
     let listed = match &d {
