@@ -499,7 +499,8 @@ pub fn intake_once(env: &IntakeEnv, src: &IntakeSources, opts: &IntakeOpts) -> I
         }
     }
     let [team] = teams.as_slice() else {
-        report.errors.push(format!("intake reads one Linear team; the projects name {}: {}", teams.len(), teams.join(", ")));
+        let named = if teams.is_empty() { "none".to_string() } else { teams.join(", ") };
+        report.errors.push(format!("intake reads one Linear team; the projects name {} (teams: {named})", teams.len()));
         return report;
     };
     let mut seen = match resume_owned(env, src, team, opts.dry_run, &mut report) {
@@ -1370,6 +1371,86 @@ mod tests {
         }
     }
 
+    // The plan's hand-back is posted once.
+
+    fn plan_question(created_at: i64) -> Comment {
+        Comment { created_at, ..comment(TRUSTED, &handed_back("plan", "Which page?")) }
+    }
+
+    fn ask_again(issue: IssueText) -> Planned {
+        plan_run(issue, Flow::Code, vec![plan_ok("QUESTION: Which page?")], vec![])
+    }
+
+    #[test]
+    fn a_plan_hand_back_already_posted_and_unanswered_is_not_posted_again() {
+        let got = ask_again(issue_with_labels(&["S-needs-review"], vec![plan_question(5)]));
+        assert_eq!(got.end, PlanEnd::HandedBack("Which page?".into()));
+        assert!(got.writes.is_empty(), "{:?}", got.writes);
+        // A hand-back of another station does not count as this one.
+        let triage_ask = Comment { created_at: 5, ..comment(TRUSTED, &handed_back("triage", "Which page?")) };
+        let got = ask_again(issue_with_labels(&["S-needs-review"], vec![triage_ask]));
+        assert_eq!(got.writes.len(), 1);
+    }
+
+    #[test]
+    fn a_comment_after_the_plan_hand_back_makes_it_ask_again() {
+        for author in ["u-2", TRUSTED] {
+            let later = Comment { created_at: 9, ..comment(author, "the second page") };
+            let got = ask_again(issue_with_labels(&["S-needs-review"], vec![plan_question(5), later]));
+            assert_eq!(got.writes, [format!("comment CLM-7 {}", handed_back("plan", "Which page?"))]);
+        }
+    }
+
+    #[test]
+    fn the_label_is_still_added_when_the_plan_hand_back_comment_is_skipped() {
+        let got = ask_again(issue(vec![plan_question(5)]));
+        assert_eq!(got.writes, ["label CLM-7 S-needs-review".to_string()]);
+        // The feasible label is never removed by a plan's hand-back.
+        let got = ask_again(issue_with_labels(&["S-feasible"], vec![]));
+        assert!(got.writes.iter().all(|w| !w.starts_with("unlabel")), "{:?}", got.writes);
+    }
+
+    #[test]
+    fn a_secret_in_a_faults_report_a_setup_command_or_the_problems_is_redacted_in_the_hand_back() {
+        let secret = "hunter2-the-secret".to_string();
+        let cfg = config(vec![]);
+        let trust = Trust::new([TRUSTED.to_string()]);
+        let leaky = format!("{CODE}\n## {secret}\nx\n");
+        let cases: Vec<(Flow, Vec<Ran<String>>, Vec<FaultsOutcome>)> = vec![
+            (
+                Flow::Tests,
+                vec![plan_ok(TESTS), plan_ok(TESTS)],
+                vec![FaultsOutcome::Failed(format!("FAIL {secret}")), FaultsOutcome::Failed(format!("FAIL {secret}"))],
+            ),
+            (Flow::Tests, vec![plan_ok(TESTS)], vec![FaultsOutcome::NeedsSetup(format!("cargo install --token {secret}"))]),
+            (Flow::Code, vec![plan_ok(&leaky), plan_ok(&leaky)], vec![]),
+        ];
+        for (flow, plans, faults) in cases {
+            let reader = SeqReader::one(issue(vec![]));
+            let writer = FakeWriter::default();
+            let stations = FakeStations::planning(plans);
+            let gate = FakeFaults::answering(faults);
+            let now = || 0;
+            let secrets = [secret.clone()];
+            let env = IntakeEnv {
+                cfg: &cfg,
+                trust: &trust,
+                issues: &reader,
+                writer: &writer,
+                stations: &stations,
+                faults: &gate,
+                now: &now,
+                secrets: &secrets,
+                dry_run: false,
+            };
+            let end = plan_issue(&env, "CLM-7", flow, &texts());
+            let PlanEnd::HandedBack(text) = &end else { panic!("{end:?}") };
+            assert!(!text.contains(&secret) && text.contains("[redacted]"), "{text}");
+            let writes = writer.calls.borrow().clone();
+            assert!(writes.len() == 2 && writes.iter().all(|w| !w.contains(&secret)), "{writes:?}");
+        }
+    }
+
     // The pass.
 
     /// The queue's facts: one scripted answer per ask of the intake state's candidates (the last repeats).
@@ -1458,7 +1539,19 @@ mod tests {
         max: Option<u32>,
         dry_run: bool,
     ) -> Pass {
-        let mut cfg = config(vec![crate::testutil::project("p", false)]);
+        pass_in(vec![crate::testutil::project("p", false)], queue, issues, triage, plans, max, dry_run)
+    }
+
+    fn pass_in(
+        projects: Vec<crate::config::ProjectConfig>,
+        queue: FakeQueue,
+        issues: Vec<Vec<IssueText>>,
+        triage: Vec<Ran<Option<TriageResult>>>,
+        plans: Vec<Ran<String>>,
+        max: Option<u32>,
+        dry_run: bool,
+    ) -> Pass {
+        let mut cfg = config(projects);
         cfg.caps_in_flight = 5;
         let trust = Trust::new([TRUSTED.to_string()]);
         let reader = SeqReader::new(issues);
@@ -1492,8 +1585,31 @@ mod tests {
         assert_eq!((got.report.taken, got.report.planned, got.report.handed_back), (1, 1, 0));
         assert!(got.report.errors.is_empty(), "{:?}", got.report.errors);
         assert_eq!(got.writes.len(), 4, "{:?}", got.writes);
-        assert!(got.writes[3].starts_with("comment CLM-1 **Factory \u{b7} plan**"));
+        assert_eq!(got.writes[0], "label CLM-1 S-feasible");
+        assert!(got.writes[1].starts_with("comment CLM-1 **Factory \u{b7} triage: feasible**"), "{}", got.writes[1]);
         assert_eq!(got.writes[2], "state CLM-1 In Progress");
+        assert_eq!(got.writes[3], format!("comment CLM-1 {}", intake_text::plan(CODE)));
+    }
+
+    #[test]
+    fn no_project_or_two_teams_is_an_error_and_nothing_is_asked_or_written() {
+        use crate::testutil::project_in;
+        for (projects, wanted) in [
+            (vec![], "the projects name 0 (teams: none)"),
+            (vec![project_in("a", "Cityloom"), project_in("b", "Other")], "the projects name 2 (teams: Cityloom, Other)"),
+        ] {
+            let q = FakeQueue::new(vec![vec![cand(1, "Todo", &[])]]);
+            let got = pass_in(projects, q, vec![], vec![], vec![], None, false);
+            assert_eq!(got.report.errors.len(), 1, "{:?}", got.report);
+            assert!(got.report.errors[0].contains("intake reads one Linear team") && got.report.errors[0].contains(wanted), "{:?}", got.report.errors);
+            assert_eq!(got.queue_asks, 0);
+            assert!(got.writes.is_empty() && got.calls.is_empty());
+            assert!(!render_report(&got.report, false).1);
+        }
+        // Two projects of one team are fine.
+        let q = FakeQueue::new(vec![vec![]]);
+        let got = pass_in(vec![project_in("a", "Cityloom"), project_in("b", "Cityloom")], q, vec![], vec![], vec![], None, false);
+        assert!(got.report.errors.is_empty(), "{:?}", got.report);
     }
 
     #[test]
