@@ -528,9 +528,24 @@ mod tests {
 
     #[test]
     fn what_looks_like_a_file_counts() {
-        for text in
-            ["see `Cargo.toml`.", "(see a.rs).", "in src/a/b.rs", "in src/a/b.rs, then", "web/app.css;", "docs/page.mdx.", "x.ftl", "tests/e2e/a.spec.ts"]
-        {
+        for text in [
+            "see `Cargo.toml`.",
+            "(see a.rs).",
+            "in src/a/b.rs",
+            "in src/a/b.rs, then",
+            "web/app.css;",
+            "docs/page.mdx.",
+            "x.ftl",
+            "tests/e2e/a.spec.ts",
+            "src/a.rs:42",
+            "src/a.rs::Foo",
+            "src/a.rs#L10",
+            "Cargo.toml:3",
+            "src/a.rs's",
+            "Cargo.lock",
+            "notes.txt",
+            "x.mjs",
+        ] {
             assert!(names_a_file(text), "{text}");
         }
     }
@@ -539,6 +554,8 @@ mod tests {
     fn what_only_looks_like_a_file_does_not_count() {
         for text in [
             "e.g. a thing",
+            "e.g.:",
+            "0.37:foo.rs",
             "i.e. so",
             "version 0.37 now",
             "use and/or here",
