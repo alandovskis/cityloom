@@ -39,7 +39,7 @@ pub struct Config {
 
 impl Config {
     /// The `[runner]` settings, or one problem per missing or bad key.
-    // Nothing calls this until the runner lands.
+    // Used by the CLI that Task 8 wires.
     #[allow(dead_code)]
     pub fn runner(&self) -> Result<&RunnerConfig, &[String]> {
         self.runner.as_ref().map_err(Vec::as_slice)

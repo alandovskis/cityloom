@@ -1,0 +1,129 @@
+//! The repository a station's sandbox clones. It is a disposable clone that the coordinator owns (`runner.source_repo`),
+//! never the person's checkout: `refresh` only ever touches the path it is given.
+
+// The runner is reached from the binary only once Task 8 wires the CLI.
+#![allow(dead_code)]
+
+use std::path::Path;
+use std::time::Duration;
+
+use crate::sandbox::CommandRunner;
+
+const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
+const GIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Brings the clone at `path` up to date with `remote` and returns the commit `origin/main` is at. A missing clone is
+/// made with `git clone`; an existing one is fetched. No shell is used, and `remote` may not look like an option.
+pub fn refresh(path: &Path, remote: &str, runner: &dyn CommandRunner) -> Result<String, String> {
+    // `--` guards `git clone`, but a remote that looks like an option is refused outright; `ext::` and its kin run a
+    // command as a transport.
+    if remote.is_empty() || remote.starts_with('-') || remote.contains("::") {
+        return Err(format!("the remote {remote:?} is not a repository address"));
+    }
+    let shown = path.to_string_lossy().to_string();
+    if path.join(".git").is_dir() {
+        git(runner, &["-C", &shown, "fetch", "--prune", "origin"], GIT_TIMEOUT)?;
+    } else {
+        git(runner, &["clone", "--", remote, &shown], CLONE_TIMEOUT)?;
+    }
+    let output = git(runner, &["-C", &shown, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"], GIT_TIMEOUT)?;
+    let sha = output.trim();
+    if (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(sha.to_string())
+    } else {
+        Err(format!("origin/main did not resolve to a commit: {sha:?}"))
+    }
+}
+
+/// Runs `git` with an argument vector and returns its stdout; a failure names the verb, the status and the first line
+/// of stderr.
+fn git(runner: &dyn CommandRunner, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let verb = args.iter().find(|a| matches!(**a, "clone" | "fetch" | "rev-parse")).copied().unwrap_or("git");
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let output = runner.run("git", &args, None, timeout).map_err(|e| format!("git {verb} did not finish: {e:?}"))?;
+    if output.status != 0 {
+        let line = output.stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        return Err(format!("git {verb} exited {}: {line}", output.status));
+    }
+    Ok(output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::{ExecOutput, SandboxError};
+    use std::cell::RefCell;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// Records every call; every answer is success, and `rev-parse` answers a commit.
+    #[derive(Default)]
+    struct Fake {
+        calls: RefCell<Vec<(String, Vec<String>)>>,
+        fail_with: Option<ExecOutput>,
+    }
+
+    impl CommandRunner for Fake {
+        fn run(&self, program: &str, args: &[String], stdin: Option<&str>, _timeout: Duration) -> Result<ExecOutput, SandboxError> {
+            assert!(stdin.is_none());
+            self.calls.borrow_mut().push((program.to_string(), args.to_vec()));
+            if let Some(failure) = &self.fail_with {
+                return Ok(failure.clone());
+            }
+            let stdout = if args.iter().any(|a| a == "rev-parse") { format!("{SHA}\n") } else { String::new() };
+            Ok(ExecOutput { status: 0, stdout, stderr: String::new() })
+        }
+    }
+
+    fn strings(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn source_repo_refresh_clones_then_fetches_and_never_touches_another_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo");
+        let shown = path.to_string_lossy().to_string();
+        let fake = Fake::default();
+
+        // Missing: a clone, into exactly this path.
+        assert_eq!(refresh(&path, "https://example.com/o/r.git", &fake).unwrap(), SHA);
+        assert_eq!(fake.calls.borrow()[0], ("git".to_string(), strings(&["clone", "--", "https://example.com/o/r.git", &shown])),);
+
+        // Present: a fetch, with git run inside this path only.
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        let fake = Fake::default();
+        assert_eq!(refresh(&path, "https://example.com/o/r.git", &fake).unwrap(), SHA);
+        let calls = fake.calls.borrow();
+        assert_eq!(calls[0], ("git".to_string(), strings(&["-C", &shown, "fetch", "--prune", "origin"])));
+        assert_eq!(calls[1], ("git".to_string(), strings(&["-C", &shown, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])));
+        // Every path in every call is this one.
+        for (program, args) in calls.iter() {
+            assert_eq!(program, "git");
+            for arg in args.iter().filter(|a| a.starts_with('/')) {
+                assert!(Path::new(arg).starts_with(&path), "{arg} is outside {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_option_like_or_transport_remote_is_refused_before_any_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        for remote in ["--upload-pack=touch /tmp/x", "-oProxy", "", "ext::sh -c id"] {
+            assert!(refresh(&dir.path().join("repo"), remote, &fake).is_err(), "{remote:?}");
+        }
+        assert!(fake.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_failing_git_command_is_an_error_and_a_non_commit_answer_is_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let failing = Fake { fail_with: Some(ExecOutput { status: 128, stdout: String::new(), stderr: "fatal: no\nmore".into() }), ..Fake::default() };
+        let error = refresh(&dir.path().join("repo"), "https://example.com/o/r.git", &failing).unwrap_err();
+        assert!(error.contains("git clone") && error.contains("128") && error.contains("fatal: no"), "{error}");
+
+        let odd = Fake { fail_with: Some(ExecOutput { status: 0, stdout: "not a sha\n".into(), stderr: String::new() }), ..Fake::default() };
+        assert!(refresh(&dir.path().join("repo"), "https://example.com/o/r.git", &odd).is_err());
+    }
+}

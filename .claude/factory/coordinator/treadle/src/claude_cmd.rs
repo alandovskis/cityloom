@@ -4,7 +4,7 @@
 //! with `--verbose`, `--json-schema` without `$schema`, `--setting-sources project`, `--strict-mcp-config`, and never
 //! `--bare` (it ignores the subscription token).
 
-// Nothing calls these until the runner lands.
+// The runner calls these; the binary reaches the runner only once Task 8 wires the CLI.
 #![allow(dead_code)]
 
 use treadle_core::provider::Station;

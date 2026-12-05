@@ -163,7 +163,7 @@ fn looks_secret(run: &str) -> bool {
 /// Redacts secrets, then trims to the reason limit. Known secret values are
 /// replaced exactly; then `sk-` keys, long letter-and-digit runs, and the
 /// value following a keyword such as `Bearer`, `token=` or `x-api-key:`.
-fn sanitise(text: &str, secrets: &[String]) -> String {
+pub fn sanitise(text: &str, secrets: &[String]) -> String {
     let mut text = text.to_string();
     for secret in secrets.iter().filter(|s| !s.is_empty()) {
         text = text.replace(secret.as_str(), REDACTED);

@@ -2,7 +2,7 @@
 //! `sbx` argument vectors and reads the answers; a `CommandRunner` runs them,
 //! so tests use a recording fake and never touch a real sandbox.
 
-// Later tasks of the runner use the interface; the binary does not yet.
+// The runner uses the interface; the binary reaches the runner only once Task 8 wires the CLI.
 #![allow(dead_code)]
 
 use std::io::{Read, Write};
