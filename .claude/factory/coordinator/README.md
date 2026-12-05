@@ -159,3 +159,10 @@ sandbox image; `claude --json-schema` accepting the triage schema and the planne
 compound-command behaviour; the Linear GraphQL fields for children and inverse relations; `sbx exec` passing argv
 intact; `sbx create --clone` cloning HEAD; `selfcheck.sh`. The planner may also be denied `cargo mutants` in the tests
 flow, in which case that run fails and writes nothing.
+
+## Running the merge loop
+
+`treadle merge once [--dry-run]` and `treadle merge clear` (both `--config <treadle.toml> [--root <repository>]`) are the
+merge loop's commands. Today they only check their refusals (`owners.json` `"merge": "treadle"` and `[merge] enabled =
+true`; `--dry-run` needs neither) and then say they are not wired yet; `owners.json` stays `"merge": "skill"`. The
+`[merge]` keys are in `treadle.example.toml`.

@@ -44,7 +44,9 @@ const USAGE: &str = "usage:
   treadle deploy once [--apply] --config <treadle.toml> [--root <repository>]
   treadle station run triage <ISSUE> --config <treadle.toml> [--root <repository>]
   treadle triage compare [--limit <N>] --config <treadle.toml> [--root <repository>]
-  treadle intake once [--max <N>] [--dry-run] --config <treadle.toml> [--root <repository>]";
+  treadle intake once [--max <N>] [--dry-run] --config <treadle.toml> [--root <repository>]
+  treadle merge once [--dry-run] --config <treadle.toml> [--root <repository>]
+  treadle merge clear --config <treadle.toml> [--root <repository>]";
 
 /// The exit code of a station command that Ctrl-C or SIGTERM ended (128 + SIGINT, as a shell reports it).
 const EXIT_INTERRUPTED: u8 = 130;
@@ -65,6 +67,17 @@ struct Args {
     triage: Option<triage_cmd::TriageCmd>,
     /// `intake once`.
     intake: Option<intake_pass::IntakeOpts>,
+    /// `merge once` or `merge clear`.
+    merge: Option<MergeCmd>,
+}
+
+/// The merge loop's commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeCmd {
+    /// One pass; with `dry_run` it takes no lock, opens no database and runs no command with an effect.
+    Once { dry_run: bool },
+    /// Clears a stopped batch's record so the next pass may start again.
+    Clear,
 }
 
 /// `station run triage <ISSUE>` and `triage compare [--limit N]`.
@@ -96,7 +109,7 @@ fn parse_triage(args: &[String]) -> Result<Args, String> {
         _ => return Err(format!("station run triage needs an issue identifier such as CLM-12\n{USAGE}")),
     };
     let config = config.ok_or_else(|| format!("--config is required\n{USAGE}"))?;
-    Ok(Args { status_file: None, config, root, deploy: false, apply: false, triage: Some(triage), intake: None })
+    Ok(Args { status_file: None, config, root, deploy: false, apply: false, triage: Some(triage), intake: None, merge: None })
 }
 
 /// `intake once [--max N] [--dry-run]`.
@@ -119,10 +132,35 @@ fn parse_intake(args: &[String]) -> Result<Args, String> {
         }
     }
     let config = config.ok_or_else(|| format!("--config is required\n{USAGE}"))?;
-    Ok(Args { status_file: None, config, root, deploy: false, apply: false, triage: None, intake: Some(opts) })
+    Ok(Args { status_file: None, config, root, deploy: false, apply: false, triage: None, intake: Some(opts), merge: None })
+}
+
+/// `merge once [--dry-run]` and `merge clear`.
+fn parse_merge(args: &[String]) -> Result<Args, String> {
+    let once = match (args.first().map(String::as_str), args.get(1).map(String::as_str)) {
+        (Some("merge"), Some("once")) => true,
+        (Some("merge"), Some("clear")) => false,
+        _ => return Err(USAGE.to_string()),
+    };
+    let mut rest = args.iter().skip(2);
+    let (mut config, mut root, mut dry_run) = (None, PathBuf::from("."), false);
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--config" => config = Some(PathBuf::from(rest.next().ok_or("--config needs a file")?)),
+            "--root" => root = PathBuf::from(rest.next().ok_or("--root needs a folder")?),
+            "--dry-run" if once => dry_run = true,
+            other => return Err(format!("unexpected argument {other}\n{USAGE}")),
+        }
+    }
+    let config = config.ok_or_else(|| format!("--config is required\n{USAGE}"))?;
+    let merge = if once { MergeCmd::Once { dry_run } } else { MergeCmd::Clear };
+    Ok(Args { status_file: None, config, root, deploy: false, apply: false, triage: None, intake: None, merge: Some(merge) })
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
+    if args.first().map(String::as_str) == Some("merge") {
+        return parse_merge(args);
+    }
     if args.first().map(String::as_str) == Some("intake") {
         return parse_intake(args);
     }
@@ -154,7 +192,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         return Err(format!("compare needs a status file\n{USAGE}"));
     }
     let config = config.ok_or_else(|| format!("--config is required\n{USAGE}"))?;
-    Ok(Args { status_file, config, root, deploy, apply, triage: None, intake: None })
+    Ok(Args { status_file, config, root, deploy, apply, triage: None, intake: None, merge: None })
 }
 
 /// Runs one pass against the real sources. The token is read only once the
@@ -327,6 +365,39 @@ fn intake_refusal(root: &Path, cfg: &Config, dry_run: bool) -> Result<(), String
         Ok(intake) if intake.enabled => Ok(()),
         Ok(_) => Err("the pass is refused: [intake] enabled is not true in the configuration".to_string()),
         Err(problems) => Err(format!("the pass is refused: the [intake] section has problems: {}", problems.join("; "))),
+    }
+}
+
+/// Why a merge command may not run, or `Ok`. A live pass needs `owners.json` to give the merge loop to Treadle and
+/// `[merge] enabled = true`, so the skill and Treadle never both act; a dry run needs neither (it takes no lock, opens
+/// no database and runs no command with an effect).
+fn merge_refusal(cfg: &Config, root: &Path, dry_run: bool) -> Result<(), String> {
+    if dry_run {
+        return Ok(());
+    }
+    match config::owner(root, "merge")?.as_str() {
+        "treadle" => {}
+        owner => {
+            return Err(format!(
+                "the pass is refused: .claude/factory/owners.json gives the merge loop to \"{owner}\", not \"treadle\"; run with --dry-run, or change the owner at takeover"
+            ));
+        }
+    }
+    match cfg.merge() {
+        Ok(merge) if merge.enabled => Ok(()),
+        Ok(_) => Err("the pass is refused: [merge] enabled is not true in the configuration".to_string()),
+        Err(problems) => Err(format!("the pass is refused: the [merge] section has problems: {}", problems.join("; "))),
+    }
+}
+
+/// `treadle merge once` and `treadle merge clear`. Task 13 wires the pass; until then each says so.
+fn run_merge(args: &Args, command: MergeCmd) -> Result<bool, String> {
+    let cfg = config::load(&args.root, &args.config).map_err(|problems| problems.join("\n"))?;
+    let dry_run = matches!(command, MergeCmd::Once { dry_run: true });
+    merge_refusal(&cfg, &args.root, dry_run)?;
+    match command {
+        MergeCmd::Once { .. } => Err("merge once is not wired yet".to_string()),
+        MergeCmd::Clear => Err("merge clear is not wired yet".to_string()),
     }
 }
 
@@ -503,6 +574,9 @@ fn run(args: &[String]) -> Result<bool, String> {
     let args = parse(args)?;
     if let Some(opts) = &args.intake {
         return run_intake(&args, opts);
+    }
+    if let Some(command) = args.merge {
+        return run_merge(&args, command);
     }
     if let Some(command) = &args.triage {
         // Exit codes 0 and 1 are the commands' own; a refusal is the `Err` below (exit 2).
@@ -692,6 +766,83 @@ mod tests {
         std::fs::create_dir_all(dir.path().join(".claude/factory")).unwrap();
         std::fs::write(dir.path().join(".claude/factory/owners.json"), format!(r#"{{"intake": "{owner}"}}"#)).unwrap();
         dir
+    }
+
+    fn cfg_with_merge(enabled: bool) -> Config {
+        let mut cfg = testutil::config(vec![testutil::project("p1", false)]);
+        cfg.merge = Ok(config::MergeConfig { enabled, integration_dir: PathBuf::from("/srv/w"), test_timeout_minutes: 180 });
+        cfg
+    }
+
+    fn root_with_merge_owner(owner: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".claude/factory")).unwrap();
+        std::fs::write(dir.path().join(".claude/factory/owners.json"), format!(r#"{{"merge": "{owner}"}}"#)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parse_merge_once_and_clear() {
+        let a = parse(&v(&["merge", "once", "--dry-run", "--config", "t.toml"])).unwrap();
+        assert_eq!((a.merge, a.root, a.config), (Some(MergeCmd::Once { dry_run: true }), PathBuf::from("."), PathBuf::from("t.toml")));
+        let a = parse(&v(&["merge", "once", "--config", "t.toml", "--root", "r"])).unwrap();
+        assert_eq!((a.merge, a.root), (Some(MergeCmd::Once { dry_run: false }), PathBuf::from("r")));
+        let a = parse(&v(&["merge", "clear", "--config", "t.toml"])).unwrap();
+        assert_eq!(a.merge, Some(MergeCmd::Clear));
+        assert!(a.intake.is_none() && a.triage.is_none() && !a.deploy);
+        // `merge once` takes no --max, `merge clear` no --dry-run; both need --config and a known word.
+        assert!(parse(&v(&["merge", "once", "--max", "1", "--config", "t.toml"])).unwrap_err().contains("unexpected argument --max"));
+        assert!(parse(&v(&["merge", "clear", "--dry-run", "--config", "t.toml"])).is_err());
+        assert!(parse(&v(&["merge", "once"])).unwrap_err().contains("--config is required"));
+        assert!(parse(&v(&["merge", "--config", "t.toml"])).is_err());
+        assert!(parse(&v(&["merge", "bogus", "--config", "t.toml"])).is_err());
+    }
+
+    #[test]
+    fn merge_refusal_needs_owner_treadle_and_enabled() {
+        let skill = root_with_merge_owner("skill");
+        let e = merge_refusal(&cfg_with_merge(true), skill.path(), false).unwrap_err();
+        assert!(e.contains("owners.json") && e.contains("\"skill\"") && e.contains("merge loop"), "{e}");
+        let treadle = root_with_merge_owner("treadle");
+        assert_eq!(merge_refusal(&cfg_with_merge(true), treadle.path(), false), Ok(()));
+        let e = merge_refusal(&cfg_with_merge(false), treadle.path(), false).unwrap_err();
+        assert!(e.contains("[merge] enabled"), "{e}");
+        // A missing or bad [merge] section is refused with its problems, not read as "off".
+        let e = merge_refusal(&testutil::config(vec![]), treadle.path(), false).unwrap_err();
+        assert!(e.contains("[merge] section has problems"), "{e}");
+    }
+
+    #[test]
+    fn merge_refusal_dry_run_needs_neither() {
+        // No owners.json at all, and merge not enabled.
+        let none = tempfile::tempdir().unwrap();
+        assert_eq!(merge_refusal(&cfg_with_merge(false), none.path(), true), Ok(()));
+        assert_eq!(merge_refusal(&testutil::config(vec![]), none.path(), true), Ok(()));
+        let skill = root_with_merge_owner("skill");
+        assert_eq!(merge_refusal(&cfg_with_merge(true), skill.path(), true), Ok(()));
+    }
+
+    #[test]
+    fn a_missing_or_malformed_owners_file_refuses_a_live_merge_pass() {
+        let none = tempfile::tempdir().unwrap();
+        let e = merge_refusal(&cfg_with_merge(true), none.path(), false).unwrap_err();
+        assert!(e.contains("cannot be read"), "{e}");
+        let bad = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(bad.path().join(".claude/factory")).unwrap();
+        std::fs::write(bad.path().join(".claude/factory/owners.json"), "{not json").unwrap();
+        assert!(merge_refusal(&cfg_with_merge(true), bad.path(), false).unwrap_err().contains("not valid JSON"));
+        // An owners file without the merge key is an error, never a default.
+        let intake_only = root_with_owner(Some("treadle"));
+        assert!(merge_refusal(&cfg_with_merge(true), intake_only.path(), false).unwrap_err().contains("no owner for the merge loop"));
+    }
+
+    #[test]
+    fn owners_json_has_merge_skill() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../owners.json");
+        let owners: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(owners["merge"], "skill");
+        assert_eq!(owners["deploy"], "skill");
+        assert_eq!(owners["intake"], "skill");
     }
 
     #[test]
