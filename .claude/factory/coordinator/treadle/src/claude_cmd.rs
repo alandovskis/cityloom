@@ -4,9 +4,6 @@
 //! with `--verbose`, `--json-schema` without `$schema`, `--setting-sources project`, `--strict-mcp-config`, and never
 //! `--bare` (it ignores the subscription token).
 
-// The runner calls these; the binary reaches the runner only once Task 8 wires the CLI.
-#![allow(dead_code)]
-
 use treadle_core::provider::Station;
 
 use crate::config::RunnerConfig;
@@ -87,6 +84,9 @@ pub fn build(station: Station, prompt: &str, schema: &str, cfg: &RunnerConfig, r
 
 /// The environment of a station: only `LANG`, `LC_ALL`, `TERM` and `TZ` from `parent`, then `extra` (what the caller
 /// chose to give, such as `HOME`). Every token and key in the parent environment is dropped.
+// Not called by the runner: `sbx exec` starts Claude in the sandbox's own environment plus the explicit `env` of the call,
+// so no host environment is inherited. Kept, with its test, as the filter any caller that does pass one must use.
+#[allow(dead_code)]
 pub fn filtered_env(parent: &[(String, String)], extra: &[(String, String)]) -> Vec<(String, String)> {
     const KEPT: [&str; 4] = ["LANG", "LC_ALL", "TERM", "TZ"];
     let mut env: Vec<(String, String)> = KEPT.iter().filter_map(|k| parent.iter().find(|(name, _)| name == k).cloned()).collect();
@@ -135,6 +135,7 @@ mod tests {
             memory: "4g".to_string(),
             timeout_seconds: 900,
             source_repo: PathBuf::from("/srv/repo"),
+            source_remote: "https://example.com/o/r.git".to_string(),
             restricted_uid: 2001,
             claude_allowed_tools: crate::config::DEFAULT_ALLOWED_TOOLS.iter().map(|t| t.to_string()).collect(),
         }

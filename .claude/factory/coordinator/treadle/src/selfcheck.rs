@@ -2,9 +2,6 @@
 //! `scripts/selfcheck.sh` in it as the restricted user, and removes the sandbox. Stations stay off unless every
 //! check passed; anything unexpected counts as a failure (the check fails closed).
 
-// Task 8 wires the CLI that runs this; until then only the tests reach it.
-#![allow(dead_code)]
-
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::Path;
@@ -287,6 +284,7 @@ mod tests {
             memory: "4g".to_string(),
             timeout_seconds: 900,
             source_repo: PathBuf::from("/srv/repo"),
+            source_remote: "https://example.com/o/r.git".to_string(),
             restricted_uid: 2001,
             claude_allowed_tools: Vec::new(),
         }

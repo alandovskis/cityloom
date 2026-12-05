@@ -137,14 +137,14 @@ impl Store {
         Ok(())
     }
 
-    /// Records one station run; every run is a row of its own.
-    pub fn record_attempt(&self, a: &StationAttempt) -> Result<(), StoreError> {
+    /// Records one station run; every run is a row of its own. Returns the row's id.
+    pub fn record_attempt(&self, a: &StationAttempt) -> Result<i64, StoreError> {
         self.db.execute(
             "INSERT INTO station_attempts (repo, issue, station, provider, model, sandbox, outcome, detail, started_at, ended_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![a.repo, a.issue, a.station, a.provider, a.model, a.sandbox, a.outcome, a.detail, a.started_at, a.ended_at],
         )?;
-        Ok(())
+        Ok(self.db.last_insert_rowid())
     }
 
     /// The stored station attempts, oldest first.

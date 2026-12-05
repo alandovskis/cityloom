@@ -27,6 +27,10 @@ pub struct Config {
     pub done_state: String,
     /// `linear.labels.feasible`.
     pub feasible_label: String,
+    /// `linear.labels.needsReview`.
+    pub needs_review_label: String,
+    /// `linear.labels.needsSetup`.
+    pub needs_setup_label: String,
     /// `linear.labels.deployFailed`.
     pub deploy_failed_label: String,
     pub projects: Vec<ProjectConfig>,
@@ -39,8 +43,6 @@ pub struct Config {
 
 impl Config {
     /// The `[runner]` settings, or one problem per missing or bad key.
-    // Used by the CLI that Task 8 wires.
-    #[allow(dead_code)]
     pub fn runner(&self) -> Result<&RunnerConfig, &[String]> {
         self.runner.as_ref().map_err(Vec::as_slice)
     }
@@ -59,6 +61,8 @@ pub struct RunnerConfig {
     pub timeout_seconds: u64,
     /// The repository a station's sandbox clones. No default: it is the operator's.
     pub source_repo: PathBuf,
+    /// The git remote the coordinator's disposable clone (`source_repo`) fetches. No default: it is the operator's.
+    pub source_remote: String,
     /// The numeric uid a station's Claude runs as inside the sandbox.
     pub restricted_uid: u32,
     /// `--allowedTools` for a station that only reads: in headless mode a tool outside this list is denied.
@@ -188,6 +192,14 @@ fn parse_runner(section: Option<&toml::Value>) -> Result<RunnerConfig, Vec<Strin
         }
         ok
     });
+    // `git clone` and `git fetch` take it as an address: never something that reads as an option or a transport.
+    let source_remote = text("source_remote", &mut problems).filter(|r| {
+        let ok = !r.starts_with('-') && !r.contains("::") && !r.chars().any(char::is_whitespace);
+        if !ok {
+            problems.push("runner.source_remote must be a repository address (no spaces, not starting with -, no ::)".to_string());
+        }
+        ok
+    });
     // A whole number from 1 to `max`, or one problem naming the key.
     let number = |key: &str, max: u64, problems: &mut Vec<String>| match table.get(key) {
         None => {
@@ -224,12 +236,26 @@ fn parse_runner(section: Option<&toml::Value>) -> Result<RunnerConfig, Vec<Strin
             None
         }
     };
-    match (model, cpus, memory, timeout_seconds, source_repo, restricted_uid, claude_allowed_tools) {
-        (Some(model), Some(cpus), Some(memory), Some(timeout_seconds), Some(source_repo), Some(restricted_uid), Some(claude_allowed_tools))
-            if problems.is_empty() =>
-        {
-            Ok(RunnerConfig { model, cpus, memory, timeout_seconds, source_repo: PathBuf::from(source_repo), restricted_uid, claude_allowed_tools })
-        }
+    match (model, cpus, memory, timeout_seconds, source_repo, source_remote, restricted_uid, claude_allowed_tools) {
+        (
+            Some(model),
+            Some(cpus),
+            Some(memory),
+            Some(timeout_seconds),
+            Some(source_repo),
+            Some(source_remote),
+            Some(restricted_uid),
+            Some(claude_allowed_tools),
+        ) if problems.is_empty() => Ok(RunnerConfig {
+            model,
+            cpus,
+            memory,
+            timeout_seconds,
+            source_repo: PathBuf::from(source_repo),
+            source_remote,
+            restricted_uid,
+            claude_allowed_tools,
+        }),
         _ => Err(problems),
     }
 }
@@ -272,6 +298,7 @@ pub fn load(root: &Path, treadle_toml: &Path) -> Result<Config, Vec<String>> {
     for key in ["needsReview", "needsSetup", "deployFailed", "blocked"] {
         wait_labels.push(if key == "deployFailed" { deploy_failed_label.clone() } else { text(f, &format!("linear.labels.{key}"), &mut problems) });
     }
+    let (needs_review_label, needs_setup_label) = (wait_labels[0].clone(), wait_labels[1].clone());
     let feasible_label = text(f, "linear.labels.feasible", &mut problems);
     let repo = text(f, "github.repo", &mut problems);
     let worktrees = text(f, "worktrees", &mut problems);
@@ -356,6 +383,8 @@ pub fn load(root: &Path, treadle_toml: &Path) -> Result<Config, Vec<String>> {
         main_checkout: root.to_path_buf(),
         done_state,
         feasible_label,
+        needs_review_label,
+        needs_setup_label,
         deploy_failed_label,
         projects,
         db_path,
@@ -504,7 +533,7 @@ mod tests {
         let cfg = load(dir.path(), &toml).expect("loads");
         assert_eq!(cfg.done_state, "Done");
         assert_eq!(cfg.place.working, "In Progress");
-        assert_eq!(cfg.feasible_label, "feasible");
+        assert_eq!((cfg.feasible_label.as_str(), cfg.needs_review_label.as_str(), cfg.needs_setup_label.as_str()), ("feasible", "needs-review", "needs-setup"));
         assert_eq!(cfg.deploy_failed_label, "deploy-failed");
         assert_eq!(cfg.main_checkout, dir.path());
     }
@@ -582,8 +611,7 @@ mod tests {
         format!("{}\n[runner]\n{runner}", good_toml(token))
     }
 
-    const GOOD_RUNNER: &str =
-        "model = \"claude-sonnet-5-5\"\ncpus = 2\nmemory = \"4g\"\ntimeout_seconds = 900\nsource_repo = \"/srv/cityloom\"\nrestricted_uid = 2001\n";
+    const GOOD_RUNNER: &str = "model = \"claude-sonnet-5-5\"\ncpus = 2\nmemory = \"4g\"\ntimeout_seconds = 900\nsource_repo = \"/srv/cityloom\"\nsource_remote = \"https://example.com/o/r.git\"\nrestricted_uid = 2001\n";
 
     #[test]
     fn a_missing_runner_section_is_one_config_problem_per_key() {
@@ -593,10 +621,10 @@ mod tests {
         let cfg = load(dir.path(), &toml).expect("loads without [runner]");
         let problems = cfg.runner().unwrap_err();
         // The default list has no problem; every other key has exactly one.
-        for key in ["model", "cpus", "memory", "timeout_seconds", "source_repo", "restricted_uid"] {
+        for key in ["model", "cpus", "memory", "timeout_seconds", "source_repo", "source_remote", "restricted_uid"] {
             assert_eq!(problems.iter().filter(|p| **p == format!("runner.{key} is missing")).count(), 1, "{problems:?}");
         }
-        assert_eq!(problems.len(), 6, "{problems:?}");
+        assert_eq!(problems.len(), 7, "{problems:?}");
     }
 
     #[test]
@@ -607,6 +635,7 @@ mod tests {
         let r = cfg.runner().expect("runner");
         assert_eq!((r.model.as_str(), r.cpus, r.memory.as_str(), r.timeout_seconds), ("claude-sonnet-5-5", 2, "4g", 900));
         assert_eq!((r.source_repo.as_path(), r.restricted_uid), (Path::new("/srv/cityloom"), 2001));
+        assert_eq!(r.source_remote, "https://example.com/o/r.git");
         assert!(r.claude_allowed_tools.contains(&"Read".to_string()));
         assert!(r.claude_allowed_tools.contains(&"Bash(git log *)".to_string()));
         assert!(r.claude_allowed_tools.iter().all(|t| t != "Bash" && t != "Write" && t != "Edit"));
@@ -615,14 +644,14 @@ mod tests {
     #[test]
     fn each_bad_runner_key_is_one_problem() {
         let (dir, token) = setup();
-        let body = "model = \" \"\ncpus = 0\nmemory = \"lots\"\ntimeout_seconds = \"soon\"\nsource_repo = \"relative/path\"\nrestricted_uid = -1\nclaude_allowed_tools = [\"Read\", \"Bash\"]\n";
+        let body = "model = \" \"\ncpus = 0\nmemory = \"lots\"\ntimeout_seconds = \"soon\"\nsource_repo = \"relative/path\"\nsource_remote = \"--upload-pack=x\"\nrestricted_uid = -1\nclaude_allowed_tools = [\"Read\", \"Bash\"]\n";
         let toml = toml_for(dir.path(), &runner_toml(&token, body));
         let cfg = load(dir.path(), &toml).expect("a bad [runner] does not stop 2a commands");
         let problems = cfg.runner().unwrap_err();
-        for key in ["model", "cpus", "memory", "timeout_seconds", "source_repo", "restricted_uid", "claude_allowed_tools"] {
+        for key in ["model", "cpus", "memory", "timeout_seconds", "source_repo", "source_remote", "restricted_uid", "claude_allowed_tools"] {
             assert_eq!(problems.iter().filter(|p| p.starts_with(&format!("runner.{key} "))).count(), 1, "{key}: {problems:?}");
         }
-        assert_eq!(problems.len(), 7, "{problems:?}");
+        assert_eq!(problems.len(), 8, "{problems:?}");
     }
 
     #[test]

@@ -1,9 +1,6 @@
 //! The repository a station's sandbox clones. It is a disposable clone that the coordinator owns (`runner.source_repo`),
 //! never the person's checkout: `refresh` only ever touches the path it is given.
 
-// The runner is reached from the binary only once Task 8 wires the CLI.
-#![allow(dead_code)]
-
 use std::path::Path;
 use std::time::Duration;
 

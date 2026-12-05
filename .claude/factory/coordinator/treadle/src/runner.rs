@@ -9,9 +9,6 @@
 //! does not exist: `claude -p ... --model x` after the name reached "sandbox not found", not "unknown flag"), so
 //! Claude's own `-p` and `--` flags pass through untouched and no `--` is added.
 
-// The binary reaches the runner only once Task 8 wires the CLI.
-#![allow(dead_code)]
-
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
@@ -47,6 +44,8 @@ pub struct StationRun {
     pub denials: Vec<String>,
     /// The sandbox the run used (empty when it failed before one was made).
     pub sandbox: String,
+    /// The `station_attempts` row of the run (`None` when the row could not be written).
+    pub attempt_id: Option<i64>,
 }
 
 /// What a station is asked, apart from how it is run.
@@ -390,10 +389,14 @@ fn finish(store: &Store, cfg: &RunnerConfig, job: &StationJob, sandbox: String, 
         started_at,
         ended_at,
     };
-    if let Err(e) = store.record_attempt(&attempt) {
-        eprintln!("treadle: the attempt of {} was not recorded: {e}", job.issue.identifier);
-    }
-    StationRun { outcome: body.outcome, result: body.result, model: body.model, denials: body.denials, sandbox }
+    let attempt_id = match store.record_attempt(&attempt) {
+        Ok(id) => Some(id),
+        Err(e) => {
+            eprintln!("treadle: the attempt of {} was not recorded: {e}", job.issue.identifier);
+            None
+        }
+    };
+    StationRun { outcome: body.outcome, result: body.result, model: body.model, denials: body.denials, sandbox, attempt_id }
 }
 
 /// What a start-up sweep did.
@@ -531,6 +534,7 @@ mod tests {
             memory: "4g".to_string(),
             timeout_seconds: 900,
             source_repo: PathBuf::from("/srv/repo"),
+            source_remote: "https://example.com/o/r.git".to_string(),
             restricted_uid: 2001,
             claude_allowed_tools: crate::config::DEFAULT_ALLOWED_TOOLS.iter().map(|t| t.to_string()).collect(),
         }
