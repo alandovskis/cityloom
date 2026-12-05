@@ -13,6 +13,8 @@ One pass of the factory's merge loop (README, **Four loops**): it reads every fa
 
 README, **Before a pass**, steps 1 to 4: the configuration, the App's token (to read the PRs), `git fetch` and the database (the `integrate` agent runs the tests again), Linear.
 
+If `.claude/factory/owners.json` says `"merge": "treadle"`, say so and stop this pass: Treadle owns the merge loop (README, **Four loops**).
+
 ## 1. Read where everything is
 
 While an `integrate` agent this session dispatched is still running, a pass only reads and reports: it posts nothing, moves or hands back no issue and dispatches nothing. Take that agent's report when it ends (section 5). With none running, take these four, in order.
