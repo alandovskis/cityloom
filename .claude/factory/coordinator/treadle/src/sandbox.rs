@@ -631,10 +631,21 @@ mod tests {
         let pid: libc::pid_t = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         // SAFETY: signal 0 only checks that the process exists.
-        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
+        // A killed orphan can linger as a zombie when PID 1 never reaps (a CI container): that is dead.
+        let running = || {
+            // SAFETY: signal 0 only checks that the process exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return false;
+            }
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat.rsplit(')').next().map(|rest| !rest.trim_start().starts_with('Z')).unwrap_or(true),
+                Err(_) => true,
+            }
+        };
+        while running() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the child {pid} is still running");
+        assert!(!running(), "the child {pid} is still running");
     }
 
     #[test]
