@@ -10,6 +10,9 @@ mod intake_pass;
 mod intake_queue;
 mod linear;
 mod lock;
+// Task 12 (the merge pass) and Task 13 (the command) use it; until then only its tests do.
+#[cfg_attr(not(test), expect(dead_code))]
+mod merge_github;
 mod projects;
 mod runner;
 mod sandbox;

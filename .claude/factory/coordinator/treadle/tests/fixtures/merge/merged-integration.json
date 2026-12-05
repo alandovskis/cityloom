@@ -1,0 +1,46 @@
+[
+ {
+  "number": 301,
+  "url": "https://github.com/alandovskis/cityloom/pull/301",
+  "title": "Release 0.40.0: CLM-5, CLM-6",
+  "headRefName": "integration/20261201-1000",
+  "isCrossRepository": false,
+  "mergeCommit": {
+   "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "body": "Batch.\n\n- #101 1111111111111111111111111111111111111111 CLM-5 minor\n- #102 2222222222222222222222222222222222222222 CLM-6 patch\n"
+ },
+ {
+  "number": 302,
+  "url": "https://github.com/alandovskis/cityloom/pull/302",
+  "title": "Release: docs",
+  "headRefName": "integration/20261202-0900",
+  "isCrossRepository": false,
+  "mergeCommit": {
+   "oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "body": "- #103 3333333333333333333333333333333333333333 none\r\n"
+ },
+ {
+  "number": 303,
+  "url": "https://github.com/alandovskis/cityloom/pull/303",
+  "title": "Release 0.41.0",
+  "headRefName": "integration/20261203-0900",
+  "isCrossRepository": true,
+  "mergeCommit": {
+   "oid": "cccccccccccccccccccccccccccccccccccccccc"
+  },
+  "body": "- #104 4444444444444444444444444444444444444444 CLM-7 patch\n"
+ },
+ {
+  "number": 304,
+  "url": "https://github.com/alandovskis/cityloom/pull/304",
+  "title": "A feature",
+  "headRefName": "alex/clm-8-x",
+  "isCrossRepository": false,
+  "mergeCommit": {
+   "oid": "dddddddddddddddddddddddddddddddddddddddd"
+  },
+  "body": "words"
+ }
+]

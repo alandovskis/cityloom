@@ -14,6 +14,31 @@ use crate::source::{BranchPrs, PrSource, SourceError};
 /// tests can feed recorded JSON without running `gh`.
 pub trait GhRunner {
     fn run(&self, args: &[String]) -> Result<String, SourceError>;
+
+    /// Like `run`, with the standard error of a command that succeeded. A runner that cannot
+    /// say gives an empty one.
+    fn run_with_stderr(&self, args: &[String]) -> Result<(String, String), SourceError> {
+        self.run(args).map(|stdout| (stdout, String::new()))
+    }
+
+    /// For the one command whose exit status says nothing (`gh pr checks` exits non-zero for a
+    /// failing or pending check, and when there is none): its standard output and standard
+    /// error, however it exited. A command that could not be run, or that failed having said
+    /// nothing on either, is an error. Callers judge what the two streams say.
+    fn run_lenient(&self, args: &[String]) -> Result<(String, String), SourceError> {
+        self.run_with_stderr(args)
+    }
+}
+
+/// Both streams of a finished command, whatever its exit status; a failure that printed nothing
+/// is an error, since nothing says what it read.
+pub(crate) fn read_lenient(output: std::process::Output) -> Result<(String, String), SourceError> {
+    let stdout = String::from_utf8(output.stdout).map_err(|e| SourceError::Malformed(e.to_string()))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() && stdout.trim().is_empty() && stderr.trim().is_empty() {
+        return Err(SourceError::Command(format!("gh failed ({}) and said nothing", output.status)));
+    }
+    Ok((stdout, stderr))
 }
 
 impl<F: Fn(&[String]) -> Result<String, SourceError>> GhRunner for F {
@@ -32,6 +57,18 @@ impl GhRunner for Gh {
             return Err(SourceError::Command(format!("gh {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim())));
         }
         String::from_utf8(output.stdout).map_err(|e| SourceError::Malformed(e.to_string()))
+    }
+
+    fn run_with_stderr(&self, args: &[String]) -> Result<(String, String), SourceError> {
+        let output = Command::new("gh").args(args).output().map_err(|e| SourceError::Command(format!("gh cannot be run: {e}")))?;
+        if !output.status.success() {
+            return Err(SourceError::Command(format!("gh {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim())));
+        }
+        read_lenient(output)
+    }
+
+    fn run_lenient(&self, args: &[String]) -> Result<(String, String), SourceError> {
+        read_lenient(Command::new("gh").args(args).output().map_err(|e| SourceError::Command(format!("gh cannot be run: {e}")))?)
     }
 }
 
