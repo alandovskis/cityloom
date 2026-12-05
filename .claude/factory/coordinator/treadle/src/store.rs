@@ -93,6 +93,9 @@ pub struct Store {
     db: Connection,
 }
 
+/// How long a write waits for a lock another pass holds (rusqlite's own default is 5 s; this is set on purpose).
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10_000);
+
 impl Store {
     /// Opens the database, creating it (and its folder) when it is missing.
     pub fn open(path: &Path) -> Result<Store, StoreError> {
@@ -100,6 +103,8 @@ impl Store {
             std::fs::create_dir_all(parent).map_err(|e| StoreError(format!("{} cannot be created: {e}", parent.display())))?;
         }
         let db = Connection::open(path)?;
+        // The intake and deploy passes share this file: wait for the other's write instead of failing at once.
+        db.busy_timeout(BUSY_TIMEOUT)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS decisions (
                 repo TEXT NOT NULL,
@@ -252,6 +257,14 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_store_waits_ten_seconds_for_a_lock_another_pass_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        let ms: i64 = store.db.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(ms, 10_000);
+    }
 
     fn decision(n: u32, at: i64) -> Decision {
         Decision {

@@ -121,7 +121,7 @@ them in sandboxes, checks each plan and posts the `**Factory · ...**` records, 
 - It is **live by default**. It refuses (exit 2) unless `.claude/factory/owners.json` says `"intake": "treadle"` and the
   configuration has `[intake] enabled = true`. This differs from `deploy once`'s `--apply` on purpose: the owner switch
   is the guard. `owners.json` stays `"intake": "skill"` until the person switches it after the first watched pass.
-- `--max N` takes at most N new issues in the pass (issues a stopped pass left between triage and plan are planned first).
+- `--max N` takes at most N new issues in the pass, every issue taken counting, handed back or not (issues a stopped pass left between triage and plan are planned first and do not count).
 - `--dry-run` needs neither the owner nor `[intake] enabled`. It writes nothing (no Linear write, no database row), takes
   no lock and runs no station; it prints what a pass would do.
 - `[intake]` in `treadle.toml` (see `treadle.example.toml`): `enabled` (default off) and `tools_dir`, the absolute path of
@@ -133,6 +133,15 @@ them in sandboxes, checks each plan and posts the `**Factory · ...**` records, 
   printed first), 2 refused (the owner, `[intake]`, the configuration, the allowed writer, the sandbox self-check, a failed
   source refresh, usage), 130 stopped by Ctrl-C or SIGTERM (the running station is stopped and its sandbox removed).
 - A station failure writes nothing to Linear for that issue.
+
+Before switching the owner to `"treadle"`, check that no issue sits between triage and plan (a `**Factory · triage:
+feasible**` record written by the skill, with no `**Factory · plan**` yet): Treadle reads the record's three sections,
+and one the skill wrote at that stage fails "the feasible record cannot be read" on every pass. It fails closed (nothing
+is written for that issue), but the pass exits 1 each time until a person plans the issue or removes the record. Let the
+skill finish those issues first.
+
+A pass that finds Claude signed out or its usage limit reached stops at that issue (nothing is written for it, the
+rest of the pass is skipped) and exits 1; its row says `Claude login failed` or `Claude limit reached`.
 
 First live pass: run `--dry-run`, then set the owner and `[intake] enabled = true` and run `--max 1`, watched. A failure
 there is a bug to fix, not a reason to post. Roll back by setting `"intake": "skill"` again; change the owner between
