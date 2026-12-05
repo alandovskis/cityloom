@@ -162,7 +162,10 @@ flow, in which case that run fails and writes nothing.
 
 ## Running the merge loop
 
-`treadle merge once [--dry-run]` and `treadle merge clear` (both `--config <treadle.toml> [--root <repository>]`) are the
-merge loop's commands. Today they only check their refusals (`owners.json` `"merge": "treadle"` and `[merge] enabled =
-true`; `--dry-run` needs neither) and then say they are not wired yet; `owners.json` stays `"merge": "skill"`. The
-`[merge]` keys are in `treadle.example.toml`.
+`treadle merge once [--dry-run]` runs one pass of the merge loop and `treadle merge clear` closes an open stop (both
+`--config <treadle.toml> [--root <repository>]`). A live pass needs `owners.json` `"merge": "treadle"` and `[merge]
+enabled = true`; `--dry-run` needs neither, takes no lock, opens no database and runs no command with an effect (it still
+runs `git fetch`). A live pass takes `merge.lock` beside the database, records a row, and prints a `merge:` status line
+(the last pass, `waiting for CI on #<B>`, and an open `stopped at <step>: <reason>`). Exit codes: 0 finished (or another
+pass runs, or a batch waits for CI), 1 errors or a stopped batch, 2 refused, 130 interrupted. `owners.json` stays
+`"merge": "skill"`. The `[merge]` keys are in `treadle.example.toml`.

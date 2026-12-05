@@ -114,6 +114,7 @@ pub trait RerunLog {
 }
 
 /// The runbook's repository, for tests that name it; the run takes it from `Env::repo`.
+#[cfg_attr(not(test), expect(dead_code))] // only the tests name the repository
 pub const REPO: &str = "alandovskis/cityloom";
 
 pub struct Env<'a> {
@@ -1530,6 +1531,7 @@ fn prove(c: &Ctx, number: u64, tip: &str, included: &[Included]) -> Result<Optio
 /// **Resume**, items 1 to 9, up to the wait for CI. An open integration PR is believed only once
 /// proved: it is the factory's own, its body is a batch, its branch is exactly that batch, and a
 /// failed check was judged before anything could rebuild it away.
+#[cfg_attr(not(test), expect(dead_code))] // `run_dispatch` calls `resume_tracked`; only the tests call this wrapper
 pub fn resume(env: &Env, number: u64, approved: &[ApprovedPr]) -> Progress {
     resume_tracked(env, number, approved, &mut Track::default())
 }
@@ -1666,6 +1668,7 @@ fn resume_tracked(env: &Env, number: u64, approved: &[ApprovedPr], track: &mut T
 /// the PRs `drop` names and any the approved list no longer holds at the same head. `old` is the
 /// integration PR being thrown away; the new one joins `lineage` and the store counts the rebuild.
 /// The cap of three is this function's rule: the store only counts.
+#[cfg_attr(not(test), expect(dead_code))] // `run_dispatch` calls `rebuild_tracked`; only the tests call this wrapper
 pub fn rebuild(env: &Env, lineage: &mut Lineage, old: &OpenBatch, drop: Vec<LeftOut>, store: &mut Store) -> Progress {
     rebuild_tracked(env, lineage, old, drop, store, &mut Track::default())
 }

@@ -346,6 +346,7 @@ impl<R: GhRunner> MergeReads<R> {
     /// Whether `origin/<base>` holds the head of PR `pr`. It fetches the base and the PR's head
     /// first, so a head that exists only on `origin` is found. `None` when that cannot be told (a
     /// fetch or git failed, the head is unknown): never read as "not in main".
+    #[cfg_attr(not(test), expect(dead_code))] // the pass calls `head_in_main_said`; only the tests call this wrapper
     pub fn head_in_main(&self, pr: u64, head: &str) -> Option<bool> {
         self.head_in_main_said(pr, head).0
     }

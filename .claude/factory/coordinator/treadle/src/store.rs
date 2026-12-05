@@ -74,7 +74,6 @@ pub struct IntakePass {
 
 /// One batch lineage: the first integration PR's number and what has been spent
 /// on it since. Every PR a rebuild opens joins the lineage of the one it replaced.
-#[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lineage {
     pub first_pr: u64,
@@ -88,7 +87,6 @@ pub struct Lineage {
 }
 
 /// One stop of the merge loop: while it is open, a pass dispatches nothing.
-#[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeStop {
     /// The row's id; ignored by `record_stop`, which assigns it.
@@ -106,7 +104,6 @@ pub struct MergeStop {
 
 /// One merge pass, written once when it ends. Counts, times and short fixed
 /// phrases only.
-#[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergePass {
     pub started_at: i64,
@@ -282,13 +279,11 @@ impl Store {
     }
 
     /// The lineage `pr` belongs to (as its first PR or a later rebuild of it), if any.
-    #[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
     pub fn lineage_for(&self, pr: u64) -> Result<Option<Lineage>, StoreError> {
         lineage_of(&self.db, pr)
     }
 
     /// Starts a lineage at `first_pr`. A PR already in a lineage is left as it is.
-    #[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
     pub fn begin_lineage(&self, first_pr: u64, now: i64) -> Result<(), StoreError> {
         self.db.execute(
             "INSERT OR IGNORE INTO merge_batches (pr, first_pr, rebuilds, began_at, rerun_used) VALUES (?1, ?1, 0, ?2, 0)",
@@ -300,7 +295,6 @@ impl Store {
     /// Counts one rebuild against `old_pr`'s lineage and joins `new_pr` to it; returns the count now.
     /// Replaying a pair already recorded returns the count without counting again. The store only counts: the cap is the caller's rule. A lineage the store has lost (`old_pr`
     /// unknown) starts again at `old_pr`, as the spec's lost-database case says.
-    #[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
     pub fn note_rebuild(&mut self, old_pr: u64, new_pr: u64, now: i64) -> Result<u32, StoreError> {
         let (old_sql, new_sql) = (pr_to_sql(old_pr)?, pr_to_sql(new_pr)?);
         // Immediate: the read below is followed by writes, and a deferred transaction that lost the race to another
@@ -326,7 +320,6 @@ impl Store {
     }
 
     /// Marks the lineage of `pr` as having used its one re-run, at `now`. False when `pr` is in no lineage (nothing is marked).
-    #[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
     pub fn note_rerun(&self, pr: u64, now: i64) -> Result<bool, StoreError> {
         let n = self.db.execute(
             "UPDATE merge_batches SET rerun_used = 1, rerun_at = ?2 WHERE first_pr = (SELECT first_pr FROM merge_batches WHERE pr = ?1)",
@@ -336,7 +329,6 @@ impl Store {
     }
 
     /// The open stop, if there is one.
-    #[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
     pub fn open_stop(&self) -> Result<Option<MergeStop>, StoreError> {
         let mut stmt = self.db.prepare("SELECT id, step, reason, integration_pr, head, at, cleared_at FROM merge_stops WHERE cleared_at IS NULL")?;
         let mut rows = stmt.query_map([], |r| {
@@ -355,7 +347,6 @@ impl Store {
 
     /// Opens a stop and returns its id. `id` and `cleared_at` of `s` are ignored. It is an error while
     /// another stop is open: a stop halts dispatch, so a second one means a caller skipped `open_stop`.
-    #[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
     pub fn record_stop(&self, s: &MergeStop) -> Result<i64, StoreError> {
         let reason: String = s.reason.chars().take(STOPPED_ON_LIMIT).collect();
         self.db.execute(
@@ -366,14 +357,12 @@ impl Store {
     }
 
     /// Closes the open stop at `now`; false when none was open.
-    #[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
     pub fn clear_stop(&self, now: i64) -> Result<bool, StoreError> {
         let n = self.db.execute("UPDATE merge_stops SET cleared_at = ?1 WHERE cleared_at IS NULL", params![now])?;
         Ok(n > 0)
     }
 
     /// Records one merge pass; every pass is a row of its own. Returns the row's id.
-    #[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
     pub fn record_merge_pass(&self, p: &MergePass) -> Result<i64, StoreError> {
         let stopped_on = p.stopped_on.as_ref().map(|s| s.chars().take(STOPPED_ON_LIMIT).collect::<String>());
         self.db.execute(
@@ -384,7 +373,6 @@ impl Store {
     }
 
     /// The most recent merge pass, if any.
-    #[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
     pub fn last_merge_pass(&self) -> Result<Option<MergePass>, StoreError> {
         let mut stmt = self.db.prepare(
             "SELECT started_at, ended_at, outcome, dispatched, merged, records, handed_back, errors, stopped_on FROM merge_passes ORDER BY id DESC LIMIT 1",
@@ -464,19 +452,16 @@ impl Store {
 }
 
 /// A PR number as SQLite stores it (rusqlite has no `u64`).
-#[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
 fn pr_to_sql(pr: u64) -> Result<i64, StoreError> {
     i64::try_from(pr).map_err(|_| StoreError(format!("PR number {pr} is out of range")))
 }
 
 /// A stored PR number back to what the code uses.
-#[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
 fn pr_from_sql(n: i64) -> rusqlite::Result<u64> {
     u64::try_from(n).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, Box::new(e)))
 }
 
 /// The lineage `pr` is in, read on a connection or inside a transaction.
-#[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
 fn lineage_of(db: &Connection, pr: u64) -> Result<Option<Lineage>, StoreError> {
     let mut stmt = db.prepare("SELECT first_pr, rebuilds, began_at, rerun_used, rerun_at FROM merge_batches WHERE pr = ?1")?;
     let mut rows = stmt.query_map(params![pr_to_sql(pr)?], |r| {

@@ -1749,6 +1749,39 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupt_is_exit_130_and_never_inside_a_step() {
+        // The signal arrives while the integration run is under way. The run is not cut short (`integrate` has no flag
+        // to ask), and the pass asks the flag only between its reads and steps, never once the run has begun: the merged
+        // records of the finished run are posted all the same. The exit code 130 is `main`'s (`exit_code`).
+        let w = two();
+        *w.progress.borrow_mut() = merged(vec![included(1), included(2)], vec![]);
+        let signalled = std::rc::Rc::new(Cell::new(false));
+        let asked = std::rc::Rc::new(Cell::new(0u32));
+        let asked_when_the_run_began = std::rc::Rc::new(Cell::new(None));
+        {
+            let (signalled, asked, began) = (signalled.clone(), asked.clone(), asked_when_the_run_began.clone());
+            *w.on_run.borrow_mut() = Some(Box::new(move |_| {
+                began.set(Some(asked.get()));
+                signalled.set(true);
+            }));
+        }
+        let (flag, count) = (signalled.clone(), asked.clone());
+        let interrupted = move || {
+            count.set(count.get() + 1);
+            flag.get()
+        };
+        let cfg = cfg();
+        let r = merge_once(&MergeEnv { cfg: &cfg, reads: &w, writer: &w, integrate: &w, store: None, now: 1_000, interrupted: &interrupted, dry_run: false });
+        assert_eq!(w.calls.borrow().len(), 1, "the run was dispatched and ran to its end");
+        assert_eq!(asked_when_the_run_began.get(), Some(asked.get()), "the flag was not asked after the run began");
+        assert!(signalled.get() && asked.get() > 0, "the flag was asked between the earlier steps");
+        assert_eq!((r.merged, r.errors.len()), (2, 0), "{r:?}");
+        assert!(r.outcome.as_deref().is_some_and(|o| o.starts_with("Merged: #50")), "{:?}", r.outcome);
+        let merged_comments = writes(&w).into_iter().filter(|x| x.contains("Factory \u{b7} merged")).count();
+        assert_eq!(merged_comments, 2, "{:?}", writes(&w));
+    }
+
+    #[test]
     fn an_accepted_but_unapproved_pr_waits_and_is_reported() {
         let mut w = World::new().with_pr(1);
         w.prs.get_mut(&10).unwrap().reviews = Seq::new(vec![Ok(vec![])]);
