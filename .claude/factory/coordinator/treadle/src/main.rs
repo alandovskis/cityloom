@@ -708,10 +708,14 @@ fn preflight(batch: &batch_cmd::BatchPy, shell: &dyn shell::Shell) -> Result<(),
     if out.status != Some(0) {
         return Err(format!("`gh auth status` failed, so the person is not logged in to gh: {}", out.stderr.trim()));
     }
-    for tool in ["just", "npm", "docker"] {
+    for tool in ["just", "npm"] {
         if shell.run(&shell::Cmd::new(tool, &["--version"], Duration::from_secs(30))).status != Some(0) {
             return Err(format!("`{tool}` is not on PATH (`{tool} --version` failed), and the batch's tests need it"));
         }
+    }
+    // `docker --version` answers without a daemon; `docker info` fails when it is down.
+    if shell.run(&shell::Cmd::new("docker", &["info"], Duration::from_secs(30))).status != Some(0) {
+        return Err("`docker` is not usable (`docker info` failed: not installed, or its daemon is down), and the batch's tests need it".to_string());
     }
     Ok(())
 }
@@ -1668,7 +1672,7 @@ mod tests {
     }
 
     fn all_ok() -> Vec<CmdOut> {
-        vec![Recorder::ok("ghs_token\n"), Recorder::ok(""), Recorder::ok("just 1"), Recorder::ok("10"), Recorder::ok("Docker 27")]
+        vec![Recorder::ok("ghs_token\n"), Recorder::ok(""), Recorder::ok("just 1"), Recorder::ok("10"), Recorder::ok("Server: Docker")]
     }
 
     #[test]
@@ -1677,7 +1681,7 @@ mod tests {
         assert_eq!(result, Ok(()));
         let lines: Vec<String> = calls.iter().map(cmd_line).collect();
         assert!(lines[0].ends_with("factory.py token") && lines[1] == "gh auth status", "{lines:?}");
-        assert_eq!(&lines[2..], ["just --version", "npm --version", "docker --version"]);
+        assert_eq!(&lines[2..], ["just --version", "npm --version", "docker info"]);
         // `gh auth status` is asked as the person.
         assert!(calls[1].env_remove.contains(&"GH_TOKEN".to_string()) && calls[1].env_remove.contains(&"GITHUB_TOKEN".to_string()));
     }
@@ -1694,7 +1698,9 @@ mod tests {
         assert!(at(1, failed()).contains("gh auth status"));
         assert!(at(2, CmdOut { stdout: String::new(), stderr: "cannot be run".into(), status: None }).contains("`just`"));
         assert!(at(3, failed()).contains("`npm`"));
-        assert!(at(4, failed()).contains("`docker`"));
+        // `docker --version` answers without a daemon, so only `docker info` is asked, and its failure refuses.
+        let e = at(4, failed());
+        assert!(e.contains("`docker`") && e.contains("docker info"), "{e}");
         // A token that is not one word is no token, and is never quoted.
         let e = at(0, Recorder::ok("two words\n"));
         assert!(e.contains("App key") && !e.contains("two words"), "{e}");

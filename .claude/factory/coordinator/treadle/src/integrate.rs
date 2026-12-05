@@ -426,6 +426,7 @@ fn raise_version(env: &Env, w: &Path, start: &str, levels: &[Level]) -> Result<O
     };
     let version = levels.iter().any(|l| *l != Level::None).then_some(printed);
     let mut update = Cmd::new("cargo", &["update", "-q", "-p", "cityloom_editor"], CARGO_TIMEOUT);
+    update.env_remove = no_secrets();
     update.cwd = Some(w.to_path_buf());
     let done = env.shell.run(&update);
     if done.status != Some(0) {
@@ -630,6 +631,7 @@ pub fn build_batch(env: &Env, approved: &[ApprovedPr]) -> Result<Batch, Stop> {
     }
     args.push(start.as_str());
     let mut check = Cmd::new(&script, &args, CHECK_TIMEOUT);
+    check.env_remove = no_secrets();
     check.cwd = Some(w.clone());
     let checked = env.shell.run(&check);
     if checked.status != Some(0) {
@@ -778,6 +780,12 @@ fn branch_holds_only_the_batch(log: &str, b: &Batch) -> Result<(), String> {
     Ok(())
 }
 
+/// The credentials of the factory that the project's own setup and test commands have no use for: they run code of
+/// the batch, so none of these is in their environment.
+fn no_secrets() -> Vec<String> {
+    ["GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "MCP_SENTINEL_TOKEN_NAME"].map(str::to_string).to_vec()
+}
+
 /// `export DATABASE_URL=<url>` printed by `just db`.
 fn database_url(stdout: &str) -> Option<String> {
     let url = stdout.lines().rev().find_map(|l| l.trim().strip_prefix("export DATABASE_URL="))?.trim();
@@ -787,12 +795,6 @@ fn database_url(stdout: &str) -> Option<String> {
 /// Steps 5.1 to 5.6: the setup, the check of what the branch holds, the tests and the format
 /// check, the split of a failure into RED (a real failure of the batch) and a STOP (a broken
 /// setup), the clean-status and tip checks, and the push of the integration branch.
-/// The credentials of the factory that the project's own setup and test commands have no use for: they run code of
-/// the batch, so none of these is in their environment.
-fn no_secrets() -> Vec<String> {
-    ["GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "MCP_SENTINEL_TOKEN_NAME"].map(str::to_string).to_vec()
-}
-
 // The `Err` is a whole `Progress` (Red or Stopped), as the plan's interface has it.
 #[allow(clippy::result_large_err)]
 pub fn test_and_push(env: &Env, b: &Batch) -> Result<Tip, Progress> {
@@ -2587,6 +2589,18 @@ mod tests {
             let (prs, gh) = moved_pair();
             let r = run_with(&prs, gh, sim(ancestry(Some(0), in_main)));
             assert!(stop_of(&r).why.contains("another PR"), "{in_main:?}: {:?}", r.result);
+        }
+    }
+
+    #[test]
+    fn the_cargo_update_and_the_version_check_run_without_the_tokens_of_the_factory() {
+        let prs = [approved(5, 'a', None)];
+        let r = run(&prs, |l| (l.ends_with("diff --numstat") || l.ends_with("diff -U0")).then(|| Recorder::ok("")));
+        assert!(r.result.is_ok());
+        for cmd in [r.cmds.iter().find(|c| c.program == "cargo").unwrap(), r.cmds.iter().find(|c| c.program.ends_with("check-version.sh")).unwrap()] {
+            for name in ["GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "MCP_SENTINEL_TOKEN_NAME"] {
+                assert!(cmd.env_remove.contains(&name.to_string()), "{} keeps {name}", cmd.program);
+            }
         }
     }
 
