@@ -480,6 +480,13 @@ mod tests {
         b.west < lon && lon < b.east && b.south < lat && lat < b.north
     }
 
+    /// Whether a point in degrees, rounded to six decimals as the context is kept, lies inside the box of `area` by
+    /// more than that rounding: a road cut on the box's edge may end a hair inside it once rounded.
+    fn inside_beyond_rounding(area: &Area, [lon, lat]: [f64; 2]) -> bool {
+        let (b, hair) = (area.bounds().frame(), 1e-6);
+        b.west + hair < lon && lon < b.east - hair && b.south + hair < lat && lat < b.north - hair
+    }
+
     /// How many lines hold a point within a hair of (`lat`, `lon`).
     fn lines_through(lines: &Lines, lat: f64, lon: f64) -> usize {
         lines.iter().filter(|l| l.iter().any(|p| (p[0] - lon).abs() < 1e-7 && (p[1] - lat).abs() < 1e-7)).count()
@@ -629,7 +636,7 @@ mod tests {
         let context = store.context().expect("the roads around the place are kept with the roads");
         assert_eq!(context, rounded(&around_the_edge()));
         assert!(!context.is_empty());
-        assert!(context.iter().flatten().all(|&p| !inside(&area, p)), "nothing inside the place's box: {context:?}");
+        assert!(context.iter().flatten().all(|&p| !inside_beyond_rounding(&area, p)), "nothing inside the place's box: {context:?}");
         assert_eq!(context_checksum(&ports, &area), serde_json::json!(with_importer("new")), "with the checksum of the roads kept");
     }
 
