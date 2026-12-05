@@ -482,6 +482,9 @@ impl<R: GhRunner> IGh for MergeReads<R> {
     fn reviews(&self, pr: u64) -> Result<Vec<Review>, String> {
         MergeReads::reviews(self, pr).map_err(text_of_error)
     }
+    fn pr_author(&self, pr: u64) -> Result<String, String> {
+        MergeReads::pr_author(self, pr).map_err(text_of_error)
+    }
     fn check_lines(&self, pr: u64) -> Result<(Vec<CheckLine>, String), String> {
         MergeReads::check_lines(self, pr).map_err(text_of_error)
     }

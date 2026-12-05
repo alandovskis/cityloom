@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
-use treadle_core::approval::{Review, changes_requested};
+use treadle_core::approval::{Approval, Review, Wait, approval, changes_requested};
 use treadle_core::ci::{
     CiState, FailedCheck, classify_failed_log, failed_test_names, judge_ci, local_failure, may_rerun, only_ci_summary_failed, required_checks, run_id_of,
 };
@@ -81,6 +81,8 @@ pub trait IGh {
     fn pr_body(&self, pr: u64) -> Result<String, String>;
     /// Steps 7.3 and 7.4: every review of the PR, every page, over REST.
     fn reviews(&self, pr: u64) -> Result<Vec<Review>, String>;
+    /// Step 7.4: the login of a PR's author, which no approval of its own can count.
+    fn pr_author(&self, pr: u64) -> Result<String, String>;
     /// Step 6.2: the check lines and `gh`'s standard error (it says `no checks reported`). Whatever
     /// `gh`'s exit status was; an answer that is not a list of checks is an `Err`.
     fn check_lines(&self, pr: u64) -> Result<(Vec<CheckLine>, String), String>;
@@ -1256,18 +1258,29 @@ pub fn merge_now(env: &Env, b: &Batch, pr: u64, tip: &str) -> Progress {
                 dropped.push(LeftOut { pr: n, reason: LeftReason::HeadMoved, output: looked });
                 continue;
             }
-            match env.gh.reviews(n) {
-                Ok(reviews) => {
-                    let blocking = changes_requested(&reviews);
-                    if !blocking.is_empty() {
-                        dropped.push(LeftOut {
-                            pr: n,
-                            reason: LeftReason::NoLongerApproved,
-                            output: format!("changes requested: {} {}", blocking.len(), blocking.join(",")),
-                        });
-                    }
-                }
+            // The approval is read again here, not believed from the pass's first read: a review dismissed
+            // during the waits since then leaves the PR out, so nothing merges as the person without a
+            // person's approval of its head.
+            let reviews = match env.gh.reviews(n) {
+                Ok(reviews) => reviews,
                 Err(e) => return stop("step 7.4", format!("the reviews of #{n} could not be read: {}", shown(&e))),
+            };
+            let author = match env.gh.pr_author(n) {
+                Ok(author) => author,
+                Err(e) => return stop("step 7.4", format!("the author of #{n} could not be read: {}", shown(&e))),
+            };
+            match approval(&reviews, &inc.head, &author) {
+                Approval::Person { .. } => {}
+                Approval::Waits(Wait::ChangesRequested(blocking)) => dropped.push(LeftOut {
+                    pr: n,
+                    reason: LeftReason::NoLongerApproved,
+                    output: format!("changes requested: {} {}", blocking.len(), blocking.join(",")),
+                }),
+                Approval::Waits(Wait::NoApprovalOfThisHead) => dropped.push(LeftOut {
+                    pr: n,
+                    reason: LeftReason::NoLongerApproved,
+                    output: "no person's approval of its head".to_string(),
+                }),
             }
         }
         if !dropped.is_empty() {
@@ -2058,6 +2071,7 @@ mod tests {
         views: HashMap<u64, Result<PrState, String>>,
         bodies: HashMap<u64, Result<String, String>>,
         reviews: HashMap<u64, Result<Vec<Review>, String>>,
+        authors: HashMap<u64, Result<String, String>>,
         checks: Seq<Result<(Vec<CheckLine>, String), String>>,
         postsubmit: Seq<Result<RunSummary, String>>,
         logs: HashMap<u64, Result<String, String>>,
@@ -2075,7 +2089,23 @@ mod tests {
             self.bodies.get(&pr).cloned().unwrap_or_else(|| Ok(format!("body of #{pr}\nRelease: patch\n")))
         }
         fn reviews(&self, pr: u64) -> Result<Vec<Review>, String> {
-            self.reviews.get(&pr).cloned().unwrap_or(Ok(Vec::new()))
+            // By default a person (the owner) approves the PR's head, as the pass that dispatched it read.
+            let approving = || {
+                let head = self.views.get(&pr).and_then(|v| v.as_ref().ok()).map_or_else(|| head('0'), |v| v.head.clone());
+                Ok(vec![Review {
+                    user_id: 1,
+                    login: "alex".into(),
+                    user_type: "User".into(),
+                    association: "OWNER".into(),
+                    state: ReviewState::Approved,
+                    commit_id: head,
+                    submitted_at: 100,
+                }])
+            };
+            self.reviews.get(&pr).cloned().unwrap_or_else(approving)
+        }
+        fn pr_author(&self, pr: u64) -> Result<String, String> {
+            self.authors.get(&pr).cloned().unwrap_or_else(|| Ok("author".to_string()))
         }
         fn check_lines(&self, _pr: u64) -> Result<(Vec<CheckLine>, String), String> {
             self.checks.next()
@@ -2129,6 +2159,7 @@ mod tests {
             views: prs.iter().map(|p| (p.number, Ok(open(&p.head)))).collect(),
             bodies: HashMap::new(),
             reviews: HashMap::new(),
+            authors: HashMap::new(),
             checks: Seq::new(vec![Err("no checks scripted".into())]),
             postsubmit: Seq::new(vec![Ok(deploy_ok())]),
             logs: HashMap::new(),
@@ -3421,6 +3452,63 @@ mod tests {
         s.gh.views.insert(5, Err("gh: boom".into()));
         let r = dropped(s);
         assert_eq!(stopped(&r.result).step, "step 7.4");
+        assert_eq!(r.merges(), 0);
+    }
+
+    /// What GitHub keeps of an approval that was dismissed: the same entry, its state changed in place
+    /// (no later entry says so).
+    fn dismissed_approval(head: &str) -> Vec<Review> {
+        let json = format!(
+            r#"[{{"user":{{"id":1,"login":"alex","type":"User"}},"state":"DISMISSED","author_association":"OWNER","commit_id":"{head}","submitted_at":"2026-12-05T09:00:00Z"}}]"#
+        );
+        treadle_core::approval::parse_reviews(&json).unwrap()
+    }
+
+    #[test]
+    fn an_approval_dismissed_since_the_pass_read_it_drops_the_pr_at_7_4() {
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.reviews.insert(7, Ok(dismissed_approval(&head('b'))));
+        let r = s.go(|env, b| merge_now(env, b, B, TIP));
+        let Progress::Rebuild { drop } = &r.result else { panic!("{:?}", r.result) };
+        assert_eq!(drop.iter().map(|d| (d.pr, d.reason.word())).collect::<Vec<_>>(), [(7, "no longer approved")]);
+        assert_eq!(r.merges(), 0);
+    }
+
+    #[test]
+    fn only_a_person_who_is_not_the_author_keeps_a_pr_at_7_4() {
+        let approving = |login: &str, user_type: &str, association: &str, head: &str| {
+            vec![Review {
+                user_id: 9,
+                login: login.into(),
+                user_type: user_type.into(),
+                association: association.into(),
+                state: ReviewState::Approved,
+                commit_id: head.into(),
+                submitted_at: 100,
+            }]
+        };
+        // An outside contributor, a bot, the author's own approval, and an approval of an older head.
+        for reviews in [
+            approving("eve", "User", "CONTRIBUTOR", &head('a')),
+            approving("ci[bot]", "Bot", "OWNER", &head('a')),
+            approving("author", "User", "OWNER", &head('a')),
+            approving("alex", "User", "OWNER", &head('z')),
+            Vec::new(),
+        ] {
+            let mut s = setup(batch(Some("0.38.0")));
+            s.gh.reviews.insert(5, Ok(reviews));
+            let r = s.go(|env, b| merge_now(env, b, B, TIP));
+            let Progress::Rebuild { drop } = &r.result else { panic!("{:?}", r.result) };
+            assert_eq!(drop.iter().map(|d| (d.pr, d.reason.word())).collect::<Vec<_>>(), [(5, "no longer approved")]);
+            assert_eq!(r.merges(), 0);
+        }
+        // An author that cannot be read is a stop, never a merge.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.authors.insert(5, Err("gh: HTTP 500".into()));
+        let r = s.go(|env, b| merge_now(env, b, B, TIP));
+        let stop = stopped(&r.result);
+        assert_eq!(stop.step, "step 7.4");
+        assert!(stop.why.contains("#5"), "{}", stop.why);
         assert_eq!(r.merges(), 0);
     }
 
