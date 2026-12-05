@@ -511,13 +511,12 @@ pub fn intake_once(env: &IntakeEnv, src: &IntakeSources, opts: &IntakeOpts) -> I
         }
     };
     let qcfg = queue_config(env.cfg);
-    let mut kept = 0u32;
     let mut first = true;
     loop {
         if (env.interrupted)() {
             break;
         }
-        let want = opts.max.map_or(u32::MAX, |max| max.saturating_sub(kept));
+        let want = opts.max.map_or(u32::MAX, |max| max.saturating_sub(report.taken));
         if want == 0 {
             break;
         }
@@ -553,13 +552,8 @@ pub fn intake_once(env: &IntakeEnv, src: &IntakeSources, opts: &IntakeOpts) -> I
             }
             seen.push(t.identifier.clone());
             report.taken += 1;
-            let handed_before = report.handed_back;
-            let errors_before = report.errors.len();
+            // Every issue taken counts against `--max`, handed back or not; a hand-back only frees room in the queue.
             triage_and_plan(env, &mut report, &t);
-            // An issue still waiting for a person, or not written, does not hold a place of the line.
-            if report.handed_back == handed_before && report.errors.len() == errors_before {
-                kept += 1;
-            }
         }
     }
     report
@@ -1719,12 +1713,27 @@ mod tests {
             vec![vec![named(1, &[], vec![])], vec![named(2, &[], vec![])]],
             vec![Ran::Done(Some(question)), Ran::Done(Some(feasible(Flow::Code)))],
             vec![plan_ok(CODE)],
-            Some(1),
+            None,
             false,
         );
         assert_eq!((got.report.taken, got.report.planned, got.report.handed_back), (2, 1, 1), "{:?}", got.report);
-        assert_eq!(got.queue_asks, 3);
+        // The owned listing, the two picks that took an issue, and the one that found none.
+        assert_eq!(got.queue_asks, 4);
         assert!(got.writes.iter().any(|w| w.starts_with("comment CLM-1 **Factory \u{b7} handed back** (triage)")));
+    }
+
+    #[test]
+    fn max_counts_every_issue_taken_even_one_that_is_handed_back() {
+        let question = result(Verdict::NeedsReview, Flow::Code, Some("Which page?"));
+        let q = FakeQueue::new(vec![vec![], vec![cand(1, "Todo", &[])], vec![cand(2, "Todo", &[])], vec![]]);
+        let got = pass(q, vec![vec![named(1, &[], vec![])], vec![named(2, &[], vec![])]], vec![Ran::Done(Some(question))], vec![], Some(1), false);
+        assert_eq!((got.report.taken, got.report.handed_back), (1, 1), "{:?}", got.report);
+        assert!(!got.writes.iter().any(|w| w.contains("CLM-2")), "{:?}", got.writes);
+        assert_eq!(got.queue_asks, 2);
+        // A failed one counts too.
+        let q = FakeQueue::new(vec![vec![], vec![cand(1, "Todo", &[])], vec![cand(2, "Todo", &[])], vec![]]);
+        let got = pass(q, vec![vec![named(1, &[], vec![])], vec![named(2, &[], vec![])]], vec![Ran::Failed("boom".into())], vec![], Some(1), false);
+        assert_eq!(got.report.taken, 1);
     }
 
     #[test]
