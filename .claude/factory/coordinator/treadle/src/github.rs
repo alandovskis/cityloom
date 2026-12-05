@@ -93,7 +93,7 @@ fn is_issue_branch(head: &str) -> bool {
 impl<R: GhRunner> OpenPrs for GitHub<R> {
     /// `gh pr list` names the open PRs; the REST author type of each one on an issue's branch says whether the App opened it.
     fn open_factory_prs(&self) -> Result<u32, SourceError> {
-        let args = ["pr", "list", "--repo", &self.repo, "--state", "open", "--limit", "200", "--json", "number,headRefName,author"];
+        let args = ["pr", "list", "--repo", &self.repo, "--state", "open", "--limit", &OPEN_PR_LIMIT.to_string(), "--json", "number,headRefName,author"];
         let list = json_of(&self.runner.run(&args.map(String::from))?)?;
         let prs = list.as_array().ok_or_else(|| SourceError::Malformed("gh did not answer with a list".to_string()))?;
         if prs.len() >= OPEN_PR_LIMIT {
@@ -153,12 +153,17 @@ impl OriginGit {
     }
 }
 
+/// The arguments of the listing; `--` keeps a pattern from Linear from being read as an option.
+fn ls_remote_args(pattern: &str) -> [&str; 5] {
+    ["ls-remote", "--heads", "origin", "--", pattern]
+}
+
 impl Remote for OriginGit {
     fn heads(&self, pattern: &str) -> Result<Vec<String>, SourceError> {
         let output = Command::new("git")
             .arg("-C")
             .arg(&self.dir)
-            .args(["ls-remote", "--heads", "origin", pattern])
+            .args(ls_remote_args(pattern))
             .output()
             .map_err(|e| SourceError::Command(format!("git cannot be run: {e}")))?;
         if !output.status.success() {
@@ -191,6 +196,10 @@ impl<P: BranchHasPr, G: Remote> LocalWork<P, G> {
 
 impl<P: BranchHasPr, G: Remote> TakenElsewhere for LocalWork<P, G> {
     fn has_work(&self, identifier: &str, branch: &str) -> Result<bool, SourceError> {
+        // A branch comes from Linear: one that git could read as an option is refused before anything runs.
+        if branch.is_empty() || branch.starts_with('-') {
+            return Err(SourceError::Malformed(format!("{branch:?} is not a branch name")));
+        }
         // A missing folder is an error: it must never read as "no worktrees".
         let meta = std::fs::metadata(&self.worktrees)
             .map_err(|e| SourceError::Command(format!("the worktrees folder {} cannot be read: {e}", self.worktrees.display())))?;
@@ -303,7 +312,7 @@ mod tests {
             recorded(vec![("pr list", list.to_string()), ("pulls/1 ", "Bot\n".into()), ("pulls/2 ", "User\n".into()), ("pulls/4 ", "Bot\n".into())]);
         assert_eq!(GitHub::new("o/r".into(), runner).open_factory_prs().unwrap(), 2);
         let calls = calls.borrow();
-        assert_eq!(calls[0], "pr list --repo o/r --state open --limit 200 --json number,headRefName,author");
+        assert_eq!(calls[0], format!("pr list --repo o/r --state open --limit {OPEN_PR_LIMIT} --json number,headRefName,author"));
         assert!(calls.contains(&"api repos/o/r/pulls/1 --jq .user.type".to_string()), "{calls:?}");
         assert!(!calls.iter().any(|c| c.contains("pulls/3") || c.contains("pulls/5")), "only an issue's branch is looked up: {calls:?}");
     }
@@ -409,5 +418,20 @@ mod tests {
         let heads = OriginGit::new(clone).heads("alex/clm-12-*").unwrap();
         assert_eq!(heads, ["alex/clm-12-a", "alex/clm-12-b"]);
         assert!(OriginGit::new(root.path().join("nowhere")).heads("x*").is_err());
+    }
+
+    #[test]
+    fn a_branch_starting_with_a_dash_is_an_error_and_runs_no_command() {
+        let dir = tempfile::tempdir().unwrap();
+        for branch in ["--upload-pack=evil", "-x", ""] {
+            let w = work(dir.path(), vec![], &["x"]);
+            assert!(w.has_work("CLM-12", branch).is_err(), "{branch:?}");
+            assert!(w.remote.1.borrow().is_empty(), "no remote read for {branch:?}");
+        }
+    }
+
+    #[test]
+    fn the_listing_puts_double_dash_right_before_the_pattern() {
+        assert_eq!(ls_remote_args("alex/clm-12*"), ["ls-remote", "--heads", "origin", "--", "alex/clm-12*"]);
     }
 }
