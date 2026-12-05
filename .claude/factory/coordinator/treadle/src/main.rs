@@ -348,6 +348,7 @@ fn pass_lock(path: &Path, out: &mut dyn Write) -> Result<Option<lock::PassLock>,
 fn stopped_on(report: &intake_pass::IntakeReport, interrupted: bool) -> Option<String> {
     match (interrupted, report.errors.len()) {
         (true, _) => Some("interrupted".to_string()),
+        (false, _) if report.stopped.is_some() => report.stopped.clone(),
         (false, 0) => None,
         (false, n) => Some(format!("finished with {n} error{}", if n == 1 { "" } else { "s" })),
     }
@@ -783,6 +784,9 @@ mod tests {
         let one = intake_pass::IntakeReport { errors: vec!["x".into()], ..Default::default() };
         assert_eq!(stopped_on(&one, false).as_deref(), Some("finished with 1 error"));
         assert_eq!(stopped_on(&failed, true).as_deref(), Some("interrupted"));
+        let limit = intake_pass::IntakeReport { stopped: Some("Claude limit reached".into()), errors: vec!["x".into()], ..Default::default() };
+        assert_eq!(stopped_on(&limit, false).as_deref(), Some("Claude limit reached"));
+        assert_eq!(stopped_on(&limit, true).as_deref(), Some("interrupted"));
     }
 
     #[derive(Default)]

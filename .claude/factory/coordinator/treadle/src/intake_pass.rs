@@ -13,7 +13,7 @@ use treadle_core::facts::{IssueFacts, IssueKey};
 use treadle_core::intake_text::{self, handed_back, parse_feasible, triage_feasible};
 use treadle_core::place::{Place, place};
 use treadle_core::plan_check::{Reply, check_plan, has_browser_test, parse_reply};
-use treadle_core::provider::Station;
+use treadle_core::provider::{Outcome, Station};
 use treadle_core::queue::QueueConfig;
 use treadle_core::record::{Record, RecordKind, parse_record};
 use treadle_core::triage::{Flow, TRIAGE_SCHEMA, TriageResult, Verdict, validate};
@@ -34,7 +34,19 @@ use crate::write::IssueWriter;
 pub enum Ran<T> {
     Done(T),
     Failed(String),
+    /// Claude is not signed in or its usage limit was reached: nothing may be written, and no later issue can be run.
+    Stop(Stop),
 }
+
+/// Why a pass cannot go on: a fixed `phrase` for the pass's row and the status line, and the detail for the report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stop {
+    pub phrase: &'static str,
+    pub detail: String,
+}
+
+const STOP_LOGIN: &str = "Claude login failed";
+const STOP_LIMIT: &str = "Claude limit reached";
 
 /// The triage's three texts, kept for the planner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +85,8 @@ pub enum TriageEnd {
     },
     HandedBack(String),
     Failed(String),
+    /// The pass must stop; nothing was written for the issue.
+    Stop(Stop),
     /// A dry run: nothing was read, asked or written.
     DryRun,
 }
@@ -110,6 +124,7 @@ pub fn triage_issue(env: &IntakeEnv, taken: &Taken) -> TriageEnd {
     for _ in 0..2 {
         match env.stations.triage(&issue) {
             Ran::Failed(reason) => return TriageEnd::Failed(reason),
+            Ran::Stop(stop) => return TriageEnd::Stop(stop),
             Ran::Done(Some(r)) => {
                 verdict = Some(r);
                 break;
@@ -225,6 +240,10 @@ fn record_feasible(env: &IntakeEnv, taken: &Taken, r: &TriageResult) -> TriageEn
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanEnd {
     Posted,
+    /// The issue already holds a counting plan record: nothing was asked or written.
+    AlreadyPlanned,
+    /// The pass must stop; nothing was written for the issue.
+    Stop(Stop),
     HandedBack(String),
     Failed(String),
 }
@@ -282,10 +301,15 @@ pub fn plan_issue(env: &IntakeEnv, identifier: &str, flow: Flow, texts: &TriageT
         Ok(issue) => issue,
         Err(reason) => return PlanEnd::Failed(reason),
     };
+    // A plan that is there already is not asked for again.
+    if newest_counting(env, &issue, |k| matches!(k, RecordKind::Plan)).is_some() {
+        return PlanEnd::AlreadyPlanned;
+    }
     let mut returned_with: Option<String> = None;
     for attempt in 0..2 {
         let reply = match env.stations.plan(&issue, texts, flow, returned_with.as_deref()) {
             Ran::Failed(reason) => return PlanEnd::Failed(reason),
+            Ran::Stop(stop) => return PlanEnd::Stop(stop),
             Ran::Done(reply) => redact(&reply, env.secrets),
         };
         let hand = |label: &str, text: &str| match write_hand_back(env, identifier, "plan", label, text, false) {
@@ -313,7 +337,7 @@ fn post_plan(env: &IntakeEnv, id: &str, plan: &str) -> PlanEnd {
         Err(reason) => return PlanEnd::Failed(reason),
     };
     if newest_counting(env, &now, |k| matches!(k, RecordKind::Plan)).is_some() {
-        return PlanEnd::Posted;
+        return PlanEnd::AlreadyPlanned;
     }
     match env.writer.post_comment(id, &intake_text::plan(plan)) {
         Ok(()) => PlanEnd::Posted,
@@ -335,6 +359,8 @@ pub struct IntakeReport {
     pub taken: u32,
     pub planned: u32,
     pub handed_back: u32,
+    /// Why the pass cut itself short on Claude (a fixed phrase), when it did.
+    pub stopped: Option<String>,
     /// What went wrong; the pass exits 1 when there is any.
     pub errors: Vec<String>,
     /// The room the first ask of the queue found, or why there was none.
@@ -419,6 +445,11 @@ fn recorded(env: &IntakeEnv, issue: &IssueText) -> Result<(Flow, TriageTexts), S
     Ok((flow, TriageTexts { how_to_build, how_to_test, how_to_exercise }))
 }
 
+fn stop_pass(report: &mut IntakeReport, id: &str, stop: Stop) {
+    report.errors.push(format!("{id}: {}; nothing was written, and the pass stops", stop.detail));
+    report.stopped = Some(stop.phrase.to_string());
+}
+
 /// Plans a feasible issue and notes the outcome in the report.
 fn plan_and_report(env: &IntakeEnv, report: &mut IntakeReport, taken: &Taken, flow: Flow, texts: &TriageTexts) {
     let id = &taken.identifier;
@@ -431,6 +462,8 @@ fn plan_and_report(env: &IntakeEnv, report: &mut IntakeReport, taken: &Taken, fl
             report.handed_back += 1;
             report.lines.push(format!("{id} {}: handed back (plan): {why}", taken.title));
         }
+        PlanEnd::AlreadyPlanned => report.lines.push(format!("{id} {}: already planned", taken.title)),
+        PlanEnd::Stop(stop) => stop_pass(report, id, stop),
         PlanEnd::Failed(why) => report.errors.push(format!("{id}: planning failed, nothing was written: {why}")),
     }
 }
@@ -445,6 +478,7 @@ fn triage_and_plan(env: &IntakeEnv, report: &mut IntakeReport, taken: &Taken) {
             report.lines.push(format!("{id} {}: handed back (triage): {why}", taken.title));
         }
         TriageEnd::Failed(why) => report.errors.push(format!("{id}: triage failed: {why}")),
+        TriageEnd::Stop(stop) => stop_pass(report, id, stop),
         TriageEnd::DryRun => {}
     }
 }
@@ -454,7 +488,7 @@ fn resume_owned(env: &IntakeEnv, src: &IntakeSources, team: &str, dry_run: bool,
     let listed = owned_candidates(env, src, team)?;
     let mut seen = Vec::new();
     for mut taken in listed {
-        if (env.interrupted)() {
+        if (env.interrupted)() || report.stopped.is_some() {
             break;
         }
         seen.push(taken.identifier.clone());
@@ -513,7 +547,7 @@ pub fn intake_once(env: &IntakeEnv, src: &IntakeSources, opts: &IntakeOpts) -> I
     let qcfg = queue_config(env.cfg);
     let mut first = true;
     loop {
-        if (env.interrupted)() {
+        if (env.interrupted)() || report.stopped.is_some() {
             break;
         }
         let want = opts.max.map_or(u32::MAX, |max| max.saturating_sub(report.taken));
@@ -547,7 +581,7 @@ pub fn intake_once(env: &IntakeEnv, src: &IntakeSources, opts: &IntakeOpts) -> I
             break;
         }
         for t in fresh {
-            if (env.interrupted)() {
+            if (env.interrupted)() || report.stopped.is_some() {
                 break;
             }
             seen.push(t.identifier.clone());
@@ -595,45 +629,71 @@ pub(crate) fn is_bad_answer(reason: &str) -> bool {
     reason == "no structured result" || reason.starts_with("invalid result:")
 }
 
-fn triage_reply(run: Result<Value, String>) -> Ran<Option<TriageResult>> {
+/// Why a station run gave no result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RunErr {
+    Failed(String),
+    Stop(Stop),
+}
+
+fn triage_reply(run: Result<Value, RunErr>) -> Ran<Option<TriageResult>> {
     match run {
         Ok(value) => match validate(&value) {
             Ok(r) => Ran::Done(Some(r)),
             Err(_) => Ran::Done(None),
         },
-        Err(reason) if is_bad_answer(&reason) => Ran::Done(None),
-        Err(reason) => Ran::Failed(reason),
+        Err(RunErr::Failed(reason)) if is_bad_answer(&reason) => Ran::Done(None),
+        Err(RunErr::Failed(reason)) => Ran::Failed(reason),
+        Err(RunErr::Stop(stop)) => Ran::Stop(stop),
     }
 }
 
-/// What the planner reads: the issue, the flow and the triage's three texts, and, on the second attempt, the
-/// failed-checks report of the first under a heading of its own.
-fn planner_block(issue: &IssueText, texts: &TriageTexts, flow: Flow, returned_with: Option<&str>) -> String {
+/// What the planner reads as the issue: the issue, the flow and the triage's three texts. The failed checks of a
+/// first plan are not part of it: they are the factory's own words (see `planner_instructions`).
+fn planner_block(issue: &IssueText, texts: &TriageTexts, flow: Flow) -> String {
     let flow = match flow {
         Flow::Code => "code",
         Flow::Docs => "docs",
         Flow::Tests => "tests",
     };
-    let mut block = format!(
+    format!(
         "{}\nFlow: {flow}\n\nhowToBuild:\n{}\n\nhowToTest:\n{}\n\nhowToExercise:\n{}\n",
         issue_block_all(issue),
         texts.how_to_build,
         texts.how_to_test,
         texts.how_to_exercise
-    );
-    if let Some(report) = returned_with {
-        block.push_str(&format!(
-            "\n## Returned with the failed checks of your first plan\nReplace the plan's `## Faults` section accordingly. The report:\n{report}\n"
-        ));
+    )
+}
+
+/// The planner's prompt file, and on the second attempt a section after it, outside the fenced issue block, that
+/// asks for the whole plan again with what the checks found. The problems quote the plan only in short headings.
+fn planner_instructions(agent_file: &str, returned_with: Option<&str>) -> String {
+    match returned_with {
+        None => agent_file.to_string(),
+        Some(problems) => format!(
+            "{agent_file}\n\n## Returned with the failed checks of your first plan\n\nYour plan failed these checks; reply with the whole plan again, corrected:\n{problems}\n"
+        ),
     }
-    block
 }
 
 impl ClaudeStations<'_> {
-    fn run(&self, station: Station, issue: &IssueText, block: &str, agent_file: &str, schema: Option<&str>) -> Result<Value, String> {
+    fn run(&self, station: Station, issue: &IssueText, block: &str, agent_file: &str, schema: Option<&str>) -> Result<Value, RunErr> {
         let key = IssueKey { repo: self.cfg.repo.clone(), identifier: issue.identifier.clone() };
         let job = StationJob { station, issue: &key, issue_block: block, agent_file_text: agent_file, schema, secrets: self.secrets };
-        run_result(run_station(self.sandbox, self.store, self.runner, &job, self.now))
+        let run = run_station(self.sandbox, self.store, self.runner, &job, self.now);
+        // A sign-in problem or a spent limit is the same for every issue: the pass stops instead of trying the next.
+        let phrase = match run.outcome {
+            Outcome::LoginError => Some(STOP_LOGIN),
+            Outcome::LimitReached { .. } => Some(STOP_LIMIT),
+            _ => None,
+        };
+        match run_result(run) {
+            Ok(value) => Ok(value),
+            Err(detail) => Err(match phrase {
+                Some(phrase) => RunErr::Stop(Stop { phrase, detail }),
+                None => RunErr::Failed(detail),
+            }),
+        }
     }
 }
 
@@ -653,11 +713,13 @@ impl Stations for ClaudeStations<'_> {
             Ok(text) => text,
             Err(e) => return Ran::Failed(format!("{} cannot be read: {e}", path.display())),
         };
-        let block = planner_block(issue, triage_texts, flow, returned_with);
-        match self.run(Station::Planner, issue, &block, &agent_file, None) {
+        let block = planner_block(issue, triage_texts, flow);
+        let instructions = planner_instructions(&agent_file, returned_with);
+        match self.run(Station::Planner, issue, &block, &instructions, None) {
             Ok(Value::String(plan)) => Ran::Done(plan),
             Ok(_) => Ran::Failed("the planner gave no text".to_string()),
-            Err(reason) => Ran::Failed(reason),
+            Err(RunErr::Failed(reason)) => Ran::Failed(reason),
+            Err(RunErr::Stop(stop)) => Ran::Stop(stop),
         }
     }
 }
@@ -1114,22 +1176,29 @@ mod tests {
     fn the_planner_block_has_the_issue_the_flow_the_texts_and_the_returned_report() {
         let texts = TriageTexts { how_to_build: "BUILD".into(), how_to_test: "TEST".into(), how_to_exercise: "EXERCISE".into() };
         let i = issue(vec![comment("u-2", "my reply")]);
-        let first = planner_block(&i, &texts, Flow::Tests, None);
+        let first = planner_block(&i, &texts, Flow::Tests);
         for part in ["Title: T", "my reply", "Flow: tests", "BUILD", "TEST", "EXERCISE"] {
             assert!(first.contains(part), "{part}: {first}");
         }
-        assert!(!first.contains("failed checks"));
-        let second = planner_block(&i, &texts, Flow::Tests, Some("FAULT-REPORT"));
-        assert!(second.contains("## Returned with the failed checks"));
-        assert!(second.contains("FAULT-REPORT"));
+        assert!(!first.contains("failed checks") && !first.contains("Faults"));
+    }
+
+    #[test]
+    fn the_return_is_worded_for_the_failure_and_kept_apart_from_the_issue() {
+        assert_eq!(planner_instructions("AGENT", None), "AGENT");
+        let code_problem = planner_instructions("AGENT", Some("- ## Where is missing"));
+        assert!(code_problem.starts_with("AGENT\n\n## Returned with the failed checks"), "{code_problem}");
+        assert!(code_problem.contains("reply with the whole plan again, corrected:\n- ## Where is missing"), "{code_problem}");
+        assert!(!code_problem.contains("## Faults"), "{code_problem}");
     }
 
     #[test]
     fn a_bad_model_answer_is_not_a_failure_but_a_failed_run_is() {
-        assert_eq!(triage_reply(Err("invalid result: `verdict` is missing".into())), Ran::Done(None));
-        assert_eq!(triage_reply(Err("no structured result".into())), Ran::Done(None));
+        assert_eq!(triage_reply(Err(RunErr::Failed("invalid result: `verdict` is missing".into()))), Ran::Done(None));
+        assert_eq!(triage_reply(Err(RunErr::Failed("no structured result".into()))), Ran::Done(None));
         assert_eq!(triage_reply(Ok(serde_json::json!({"verdict": "maybe"}))), Ran::Done(None));
-        assert_eq!(triage_reply(Err("the Claude usage limit was reached".into())), Ran::Failed("the Claude usage limit was reached".into()));
+        assert_eq!(triage_reply(Err(RunErr::Failed("the Claude usage limit was reached".into()))), Ran::Failed("the Claude usage limit was reached".into()));
+        assert_eq!(triage_reply(Err(RunErr::Stop(stop("Claude limit reached")))), Ran::Stop(stop("Claude limit reached")));
         let ok = serde_json::json!({"verdict":"feasible","flow":"code","howToBuild":"b","howToTest":"t","howToExercise":"e"});
         assert!(matches!(triage_reply(Ok(ok)), Ran::Done(Some(_))));
     }
@@ -1340,8 +1409,75 @@ mod tests {
     fn a_plan_already_posted_by_a_counting_author_is_not_posted_again() {
         // The plan appears while the planner runs: the second read has it.
         let got = plan_run_seq(vec![issue(vec![]), issue(vec![plan_comment(TRUSTED, 5)])], Flow::Code, vec![plan_ok(CODE)], vec![]);
-        assert_eq!(got.end, PlanEnd::Posted);
+        assert_eq!(got.end, PlanEnd::AlreadyPlanned);
         assert!(got.writes.is_empty(), "{:?}", got.writes);
+    }
+
+    #[test]
+    fn an_issue_that_is_already_planned_does_not_run_the_planner() {
+        let got = plan_run(issue(vec![plan_comment(TRUSTED, 5)]), Flow::Code, vec![], vec![]);
+        assert_eq!(got.end, PlanEnd::AlreadyPlanned);
+        assert!(got.planner_calls.is_empty() && got.writes.is_empty());
+    }
+
+    #[test]
+    fn a_plan_that_appeared_meanwhile_is_reported_as_already_planned_not_posted() {
+        // Reads of CLM-1: triage, the record's re-read, plan_issue's first read, then post_plan's, which has a plan.
+        let plain = named(1, &[], vec![]);
+        let planned = named(1, &[], vec![plan_comment(TRUSTED, 50)]);
+        let q = FakeQueue::new(vec![vec![cand(1, "Todo", &[])]]);
+        let got =
+            pass(q, vec![vec![plain.clone(), plain.clone(), plain, planned]], vec![Ran::Done(Some(feasible(Flow::Code)))], vec![plan_ok(CODE)], None, false);
+        assert_eq!((got.report.taken, got.report.planned), (1, 0), "{:?}", got.report);
+        assert!(got.report.lines.iter().any(|l| l.contains("already planned") && !l.contains("plan posted")), "{:?}", got.report.lines);
+        assert!(!got.writes.iter().any(|w| w.contains("**Factory \u{b7} plan**")), "{:?}", got.writes);
+    }
+
+    // A Claude login problem or limit stops the pass.
+
+    fn stop(phrase: &'static str) -> Stop {
+        Stop { phrase, detail: "the Claude usage limit was reached".into() }
+    }
+
+    #[test]
+    fn a_claude_limit_while_triaging_stops_the_pass_and_writes_nothing() {
+        let q = FakeQueue::new(vec![vec![cand(1, "Todo", &[]), cand(2, "Todo", &[])]]);
+        let got = pass(q, vec![vec![named(1, &[], vec![])], vec![named(2, &[], vec![])]], vec![Ran::Stop(stop("Claude limit reached"))], vec![], None, false);
+        assert_eq!(got.report.stopped.as_deref(), Some("Claude limit reached"));
+        assert_eq!(got.report.errors.len(), 1, "{:?}", got.report.errors);
+        assert!(got.report.errors[0].contains("CLM-1") && got.report.errors[0].contains("usage limit"));
+        // The second issue is never tried, and nothing was written.
+        assert_eq!(got.calls, ["triage"]);
+        assert!(got.writes.is_empty(), "{:?}", got.writes);
+        assert!(!render_report(&got.report, false).1);
+    }
+
+    #[test]
+    fn a_claude_login_failure_while_planning_an_owned_issue_stops_before_the_next_and_new_ones() {
+        let recorded = |n| named(n, &["S-feasible"], vec![feasible_record(Flow::Code)]);
+        let mut q = FakeQueue::new(vec![vec![cand(3, "Todo", &[])]]);
+        q.working = vec![working_issue(1, &["S-feasible"]), working_issue(2, &["S-feasible"])];
+        let got =
+            pass(q, vec![vec![recorded(1)], vec![recorded(2)], vec![named(3, &[], vec![])]], vec![], vec![Ran::Stop(stop("Claude login failed"))], None, false);
+        assert_eq!(got.report.stopped.as_deref(), Some("Claude login failed"));
+        assert_eq!(got.calls, ["plan"]);
+        assert!(got.writes.is_empty(), "{:?}", got.writes);
+        assert_eq!(got.report.taken, 0);
+    }
+
+    #[test]
+    fn a_failed_run_that_is_not_a_login_or_limit_does_not_stop_the_pass() {
+        let q = FakeQueue::new(vec![vec![cand(1, "Todo", &[]), cand(2, "Todo", &[])]]);
+        let got = pass(
+            q,
+            vec![vec![named(1, &[], vec![])], vec![named(2, &[], vec![])]],
+            vec![Ran::Failed("timed out".into()), Ran::Failed("timed out".into())],
+            vec![],
+            None,
+            false,
+        );
+        assert_eq!(got.report.stopped, None);
+        assert_eq!(got.report.errors.len(), 2);
     }
 
     #[test]
@@ -1826,6 +1962,8 @@ mod tests {
 
     struct PlannerSandbox {
         answer: String,
+        /// When set, the whole stream instead of an answer.
+        raw: Option<String>,
         prompts: RefCell<Vec<String>>,
     }
 
@@ -1846,10 +1984,10 @@ mod tests {
                 crate::sandbox::ExecUser::Root => String::new(),
                 crate::sandbox::ExecUser::Uid(_) => {
                     self.prompts.borrow_mut().push(argv.join(" "));
-                    format!(
+                    self.raw.clone().unwrap_or_else(|| format!(
                         "{{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-sonnet-5-5\"}}\n{{\"type\":\"result\",\"is_error\":false,\"result\":{},\"permission_denials\":[],\"modelUsage\":{{\"claude-sonnet-5-5\":{{}}}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":2}}}}\n",
                         serde_json::to_string(&self.answer).unwrap()
-                    )
+                    ))
                 }
             };
             Ok(crate::sandbox::ExecOutput { status: 0, stdout, stderr: String::new() })
@@ -1879,7 +2017,7 @@ mod tests {
             restricted_uid: 2001,
             claude_allowed_tools: crate::config::DEFAULT_ALLOWED_TOOLS.iter().map(|t| t.to_string()).collect(),
         };
-        let sandbox = PlannerSandbox { answer: CODE.to_string(), prompts: RefCell::default() };
+        let sandbox = PlannerSandbox { answer: CODE.to_string(), raw: None, prompts: RefCell::default() };
         let now = || 1;
         let stations = ClaudeStations { cfg: &cfg, runner: &runner, root: dir.path(), sandbox: &sandbox, store: &store, now: &now, secrets: &[] };
         let i = issue(vec![]);
@@ -1889,7 +2027,22 @@ mod tests {
             let prompts = sandbox.prompts.borrow();
             assert_eq!(prompts.len(), 2);
             assert!(!prompts[0].contains("failed checks") && prompts[1].contains("## Where is missing"), "{prompts:?}");
+            // The return is the factory's own section: before the fenced issue, not inside it, and a code-flow
+            // problem never mentions the faults section.
+            let returned = prompts[1].find("## Returned with the failed checks").expect("the return section");
+            assert!(returned < prompts[1].find("## The issue").unwrap(), "{}", prompts[1]);
+            assert!(prompts[1].contains("reply with the whole plan again, corrected:"));
+            assert!(!prompts[1].contains("## Faults"), "{}", prompts[1]);
         }
+        // A signed-out Claude stops the pass: the run says so, it is not an ordinary failure.
+        let signed_out = PlannerSandbox {
+            answer: String::new(),
+            raw: Some("{\"type\":\"result\",\"is_error\":true,\"api_error\":\"no_credential\",\"result\":\"x\"}\n".to_string()),
+            prompts: RefCell::default(),
+        };
+        let out = ClaudeStations { cfg: &cfg, runner: &runner, root: dir.path(), sandbox: &signed_out, store: &store, now: &now, secrets: &[] };
+        let Ran::Stop(stop) = out.plan(&i, &texts(), Flow::Code, None) else { panic!("a login error must stop the pass") };
+        assert_eq!(stop.phrase, "Claude login failed");
         // The whole path: the text it answered is checked and posted by `plan_issue`.
         let trust = Trust::new([TRUSTED.to_string()]);
         let reader = SeqReader::one(issue(vec![]));
