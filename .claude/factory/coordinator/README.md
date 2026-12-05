@@ -167,5 +167,5 @@ flow, in which case that run fails and writes nothing.
 enabled = true`; `--dry-run` needs neither, takes no lock, opens no database and runs no command with an effect (it still
 runs `git fetch`). A live pass takes `merge.lock` beside the database, records a row, and prints a `merge:` status line
 (the last pass, `waiting for CI on #<B>`, and an open `stopped at <step>: <reason>`). Exit codes: 0 finished (or another
-pass runs, or a batch waits for CI), 1 errors or a stopped batch, 2 refused, 130 interrupted. `owners.json` stays
+pass runs, or a batch waits for CI), 1 errors, a stopped batch or an open stop that blocks dispatch, 2 refused (or a host tool a batch needs is missing), 130 interrupted. Run a live pass with `--root` set to the main checkout. `merge clear` exits 1 when the lock is held, since it cleared nothing. `owners.json` stays
 `"merge": "skill"`. The `[merge]` keys are in `treadle.example.toml`.

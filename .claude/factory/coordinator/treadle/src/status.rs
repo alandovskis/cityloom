@@ -212,14 +212,13 @@ pub fn stop_phrase(stop: &MergeStop) -> String {
 /// The status line for the merge loop: its last pass and what it ended in (a batch waiting for CI reads
 /// `waiting for CI on #<B>`), and the open stop, if any.
 pub fn last_merge_pass_line(last: Option<&MergePass>, stop: Option<&MergeStop>) -> String {
-    let mut line = match last {
-        None => "merge: no pass has run yet".to_string(),
-        Some(p) => format!("merge: {} at {}", p.outcome, utc_time(p.ended_at)),
-    };
-    if let Some(stop) = stop {
-        line.push_str(&format!(" \u{b7} {}", stop_phrase(stop)));
+    match (last, stop) {
+        (None, None) => "merge: no pass has run yet".to_string(),
+        (Some(p), None) => format!("merge: {} at {}", p.outcome, utc_time(p.ended_at)),
+        // An open stop says what stopped the loop; the pass's own outcome would only repeat it.
+        (None, Some(s)) => format!("merge: {}", stop_phrase(s)),
+        (Some(p), Some(s)) => format!("merge: {} (pass at {})", stop_phrase(s), utc_time(p.ended_at)),
     }
-    line
 }
 
 #[cfg(test)]
@@ -267,16 +266,17 @@ mod tests {
             cleared_at: None,
         };
         let stopped = MergePass { outcome: "Stopped at: step 7.1, main's last deploy".into(), ..pass.clone() };
+        // With a stop open the line says the stop once, and when the pass was.
         assert_eq!(
             last_merge_pass_line(Some(&stopped), Some(&stop)),
-            "merge: Stopped at: step 7.1, main's last deploy at 2026-12-02 10:02:05 UTC \u{b7} stopped at step 7.1, main's last deploy: the deploy is still running"
+            "merge: stopped at step 7.1, main's last deploy: the deploy is still running (pass at 2026-12-02 10:02:05 UTC)"
         );
         // A stop stays shown after a later pass that waited, and with no pass at all.
-        assert!(last_merge_pass_line(Some(&pass), Some(&stop)).ends_with("\u{b7} stopped at step 7.1, main's last deploy: the deploy is still running"));
         assert_eq!(
-            last_merge_pass_line(None, Some(&stop)),
-            "merge: no pass has run yet \u{b7} stopped at step 7.1, main's last deploy: the deploy is still running"
+            last_merge_pass_line(Some(&pass), Some(&stop)),
+            "merge: stopped at step 7.1, main's last deploy: the deploy is still running (pass at 2026-12-02 10:02:05 UTC)"
         );
+        assert_eq!(last_merge_pass_line(None, Some(&stop)), "merge: stopped at step 7.1, main's last deploy: the deploy is still running");
     }
 
     /// The README's Status example (its "This run" column and Running line included).

@@ -100,6 +100,9 @@ pub struct MergeEnv<'a> {
     /// Asked between steps, never inside one.
     pub interrupted: &'a dyn Fn() -> bool,
     pub dry_run: bool,
+    /// Asked once, right before a batch is started or resumed, and only then: the host tools the run needs. An `Err` is
+    /// a refusal (nothing is dispatched, no stop is recorded).
+    pub preflight: &'a dyn Fn() -> Result<(), String>,
 }
 
 /// One factory PR and what the pass did with it.
@@ -133,6 +136,8 @@ pub struct MergeReport {
     pub waiting: Option<String>,
     /// The store was read for an open stop.
     pub store_checked: bool,
+    /// Why a dispatch was refused before it began (a host tool is missing); the command exits 2.
+    pub refused: Option<String>,
 }
 
 pub fn merge_once(env: &MergeEnv) -> MergeReport {
@@ -591,7 +596,12 @@ impl Pass<'_, '_> {
             None => None,
             Some(store) => match store.open_stop() {
                 Ok(None) => None,
-                Ok(Some(s)) => Some(format!("a stop is open (at {}: {}): `treadle merge clear` closes it", s.step, s.reason)),
+                Ok(Some(s)) => {
+                    // The reads and records go on, but a loop that dispatches nothing must not look finished: the
+                    // pass exits 1 until a person clears the stop.
+                    self.r.errors.push(format!("blocked by an open stop ({}: {}): `treadle merge clear` closes it", s.step, s.reason));
+                    Some(format!("a stop is open (at {}: {}): `treadle merge clear` closes it", s.step, s.reason))
+                }
                 Err(e) => {
                     self.r.errors.push(format!("the open stop could not be read: {e}"));
                     Some("the open stop could not be read".to_string())
@@ -628,6 +638,14 @@ impl Pass<'_, '_> {
         }
         if matches!(d, Dispatch::No(_)) {
             self.r.dispatch = text;
+            return Ok(());
+        }
+        if matches!(d, Dispatch::Batch(_) | Dispatch::Resume { .. })
+            && let Err(why) = (self.env.preflight)()
+        {
+            self.r.dispatch = format!("refused: {why}");
+            self.r.errors.push(format!("no batch was started: {why}"));
+            self.r.refused = Some(why);
             return Ok(());
         }
         self.r.dispatch = text;
@@ -1417,7 +1435,7 @@ mod tests {
     fn run_with(w: &World, store: Option<&Store>, dry_run: bool) -> MergeReport {
         let cfg = cfg();
         let never = || false;
-        merge_once(&MergeEnv { cfg: &cfg, reads: w, writer: w, integrate: w, store, now: 1_000, interrupted: &never, dry_run })
+        merge_once(&MergeEnv { cfg: &cfg, reads: w, writer: w, integrate: w, store, now: 1_000, interrupted: &never, dry_run, preflight: &|| Ok(()) })
     }
 
     fn run(w: &World) -> MergeReport {
@@ -1771,7 +1789,17 @@ mod tests {
             flag.get()
         };
         let cfg = cfg();
-        let r = merge_once(&MergeEnv { cfg: &cfg, reads: &w, writer: &w, integrate: &w, store: None, now: 1_000, interrupted: &interrupted, dry_run: false });
+        let r = merge_once(&MergeEnv {
+            cfg: &cfg,
+            reads: &w,
+            writer: &w,
+            integrate: &w,
+            store: None,
+            now: 1_000,
+            interrupted: &interrupted,
+            dry_run: false,
+            preflight: &|| Ok(()),
+        });
         assert_eq!(w.calls.borrow().len(), 1, "the run was dispatched and ran to its end");
         assert_eq!(asked_when_the_run_began.get(), Some(asked.get()), "the flag was not asked after the run began");
         assert!(signalled.get() && asked.get() > 0, "the flag was asked between the earlier steps");
@@ -1779,6 +1807,69 @@ mod tests {
         assert!(r.outcome.as_deref().is_some_and(|o| o.starts_with("Merged: #50")), "{:?}", r.outcome);
         let merged_comments = writes(&w).into_iter().filter(|x| x.contains("Factory \u{b7} merged")).count();
         assert_eq!(merged_comments, 2, "{:?}", writes(&w));
+    }
+
+    fn run_preflighted(w: &World, store: Option<&Store>, dry_run: bool, preflight: &dyn Fn() -> Result<(), String>) -> MergeReport {
+        let cfg = cfg();
+        let never = || false;
+        merge_once(&MergeEnv { cfg: &cfg, reads: w, writer: w, integrate: w, store, now: 1_000, interrupted: &never, dry_run, preflight })
+    }
+
+    #[test]
+    fn a_missing_host_tool_refuses_the_dispatch_and_records_no_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db")).unwrap();
+        let w = two();
+        let r = run_preflighted(&w, Some(&store), false, &|| Err("`docker` is not on PATH".to_string()));
+        assert!(w.calls.borrow().is_empty(), "nothing is dispatched");
+        assert_eq!(r.refused.as_deref(), Some("`docker` is not on PATH"));
+        assert!(!r.dispatched && r.dispatch.contains("docker"), "{r:?}");
+        assert_eq!(store.open_stop().unwrap(), None, "a refusal is no stop");
+        assert!(writes(&w).is_empty());
+    }
+
+    #[test]
+    fn the_preflight_is_asked_only_before_a_dispatch_that_happens() {
+        let asked = Cell::new(0u32);
+        let ok = || {
+            asked.set(asked.get() + 1);
+            Ok(())
+        };
+        // Nothing approved: an idle pass needs no tool.
+        let r = run_preflighted(&World::new(), None, false, &ok);
+        assert_eq!((asked.get(), r.refused), (0, None));
+        // A dry run never dispatches.
+        run_preflighted(&two(), None, true, &ok);
+        assert_eq!(asked.get(), 0);
+        let w = two();
+        let r = run_preflighted(&w, None, false, &ok);
+        assert_eq!((asked.get(), w.calls.borrow().len(), r.refused), (1, 1, None));
+    }
+
+    #[test]
+    fn an_open_stop_is_an_error_so_the_pass_exits_1_until_it_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db")).unwrap();
+        store
+            .record_stop(&crate::store::MergeStop {
+                id: 0,
+                step: "step 7.1".into(),
+                reason: "main's deploy".into(),
+                integration_pr: None,
+                head: None,
+                at: 1,
+                cleared_at: None,
+            })
+            .unwrap();
+        let w = World::new();
+        let r = run_with(&w, Some(&store), false);
+        assert!(r.errors.iter().any(|e| e.contains("blocked by an open stop (step 7.1: main's deploy)")), "{:?}", r.errors);
+        assert!(!render_report(&r, false).1, "a stuck loop must not look finished");
+        // The reads and records still ran: the pass dispatched nothing.
+        assert!(w.calls.borrow().is_empty());
+        store.clear_stop(2).unwrap();
+        let r = run_with(&World::new(), Some(&store), false);
+        assert!(r.errors.is_empty() && render_report(&r, false).1, "{:?}", r.errors);
     }
 
     #[test]

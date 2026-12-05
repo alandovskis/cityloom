@@ -430,13 +430,16 @@ fn merge_stopped_on(report: &merge_pass::MergeReport, interrupted: bool) -> Opti
     }
 }
 
+/// The longest outcome a row keeps, in characters (the store cuts `stopped_on` the same way).
+const OUTCOME_LIMIT: usize = 200;
+
 /// The row of a finished pass: counts, times and fixed phrases only.
 fn merge_row(report: &merge_pass::MergeReport, (started_at, ended_at): (i64, i64), interrupted: bool) -> store::MergePass {
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     store::MergePass {
         started_at,
         ended_at,
-        outcome: report.outcome.clone().unwrap_or_else(|| "no dispatch".to_string()),
+        outcome: report.outcome.as_deref().unwrap_or("no dispatch").chars().take(OUTCOME_LIMIT).collect(),
         dispatched: report.dispatched,
         merged: report.merged,
         records: count(report.records.len()),
@@ -524,7 +527,9 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(parent: &Path) -> Result<Scratch, String> {
-        integrate::private_scratch(parent).map(Scratch)
+        // `$TMPDIR` may be relative or a link: the commands run from other directories.
+        let parent = std::fs::canonicalize(parent).map_err(|e| format!("the scratch parent {} cannot be found: {e}", parent.display()))?;
+        integrate::private_scratch(&parent).map(Scratch)
     }
 }
 
@@ -544,9 +549,9 @@ impl merge_pass::IntegrateRunner for NoIntegrate {
 }
 
 /// `treadle merge clear`: closes the open stop under the pass lock, so no pass is writing one at the time.
-fn merge_clear<R: github::GhRunner>(cfg: &Config, deps: &MergeDeps<R>, out: &mut dyn Write) -> Result<bool, String> {
-    let Some((_lock, store)) = begin_live_pass_with(&merge_lock_path(&cfg.db_path), &cfg.db_path, out)? else {
-        let _ = writeln!(out, "nothing was cleared: run `treadle merge clear` again when the pass has ended");
+fn merge_clear<R: github::GhRunner>(cfg: &Config, deps: &MergeDeps<R>, out: &mut dyn Write, err: &mut dyn Write) -> Result<bool, String> {
+    let Some((_lock, store)) = begin_live_pass_with(&merge_lock_path(&cfg.db_path), &cfg.db_path, err)? else {
+        let _ = writeln!(err, "nothing was cleared: run `treadle merge clear` again when the pass has ended");
         return Ok(false);
     };
     match store.open_stop().map_err(|e| e.to_string())? {
@@ -596,6 +601,14 @@ fn merge_pass_once<R: github::GhRunner>(
         return Err(format!("`git worktree list` failed in {}: {}", root.display(), listed.stderr.trim()));
     }
     let main_dir = main_dir_from(&listed.stdout)?;
+    // The default integration directory is made from `--root`, so a live pass is run with the main checkout as root.
+    if !dry_run && std::fs::canonicalize(&main_dir).unwrap_or_else(|_| main_dir.clone()) != root {
+        return Err(format!(
+            "a live pass must be run with --root set to the main checkout {} (it was given {}): the integration worktree is derived from it",
+            main_dir.display(),
+            root.display()
+        ));
+    }
     let factory_dir = main_dir.join(".claude").join("factory");
     if !factory_dir.join("batch.py").is_file() {
         return Err(format!(
@@ -626,12 +639,22 @@ fn merge_pass_once<R: github::GhRunner>(
         db_path: cfg.db_path.clone(),
     };
     let runner: &dyn merge_pass::IntegrateRunner = if dry_run { &NoIntegrate } else { &real };
-    let env =
-        merge_pass::MergeEnv { cfg, reads: &sources, writer: &linear, integrate: runner, store: store.as_ref(), now, interrupted: deps.interrupted, dry_run };
+    let env = merge_pass::MergeEnv {
+        cfg,
+        reads: &sources,
+        writer: &linear,
+        integrate: runner,
+        store: store.as_ref(),
+        now,
+        interrupted: deps.interrupted,
+        dry_run,
+        preflight: &|| preflight(&batch, deps.shell),
+    };
     let report = merge_pass::merge_once(&env);
     let ended_at = (deps.now)();
     let log = store.as_ref().map(|st| st as &dyn MergeLog);
-    Ok(finish_merge_pass(&report, dry_run, (now, ended_at), (deps.interrupted)(), log, out, err))
+    let ok = finish_merge_pass(&report, dry_run, (now, ended_at), (deps.interrupted)(), log, out, err);
+    refused_or(&report, ok)
 }
 
 /// `treadle merge once` and `treadle merge clear` over the given dependencies. Refusal first: before the token, the
@@ -648,7 +671,7 @@ fn run_merge_with<R: github::GhRunner>(
     merge_refusal(cfg, root, dry_run)?;
     match command {
         MergeCmd::Once { .. } => merge_pass_once(cfg, root, dry_run, deps, out, err),
-        MergeCmd::Clear => merge_clear(cfg, deps, out),
+        MergeCmd::Clear => merge_clear(cfg, deps, out, err),
     }
 }
 
@@ -670,6 +693,35 @@ fn run_merge(args: &Args, command: MergeCmd) -> Result<bool, String> {
     };
     let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
     run_merge_with(&cfg, &root, command, &deps, &mut out, &mut err)
+}
+
+/// The host tools a batch needs, checked just before one starts (see `MergeEnv::preflight`): the App key, `gh` logged
+/// in as the person, and `just`, `npm` and `docker`. A missing one would cost a full test run and leave a pushed branch
+/// and an open stop. The token is never kept or printed.
+fn preflight(batch: &batch_cmd::BatchPy, shell: &dyn shell::Shell) -> Result<(), String> {
+    use std::time::Duration;
+    batch.app_token().map(|_| ()).map_err(|e| format!("the GitHub App key is unusable, so no batch can be merged: {e}"))?;
+    // As the person who merges: the factory's own tokens are not in the environment.
+    let mut auth = shell::Cmd::new("gh", &["auth", "status"], Duration::from_secs(30));
+    auth.env_remove = vec!["GH_TOKEN".to_string(), "GITHUB_TOKEN".to_string()];
+    let out = shell.run(&auth);
+    if out.status != Some(0) {
+        return Err(format!("`gh auth status` failed, so the person is not logged in to gh: {}", out.stderr.trim()));
+    }
+    for tool in ["just", "npm", "docker"] {
+        if shell.run(&shell::Cmd::new(tool, &["--version"], Duration::from_secs(30))).status != Some(0) {
+            return Err(format!("`{tool}` is not on PATH (`{tool} --version` failed), and the batch's tests need it"));
+        }
+    }
+    Ok(())
+}
+
+/// The command's answer once the report is printed: a refused dispatch is a refusal (exit 2).
+fn refused_or(report: &merge_pass::MergeReport, ok: bool) -> Result<bool, String> {
+    match &report.refused {
+        Some(why) => Err(format!("refused: {why}")),
+        None => Ok(ok),
+    }
 }
 
 /// The exit code of a command: 130 when Ctrl-C or SIGTERM ended it, whatever it answered; else 0 (finished), 1
@@ -1596,8 +1648,96 @@ mod tests {
         let ran = run_merge_in(&w, MergeCmd::Clear, vec![]);
         // Nothing was cleared, so this is not a success.
         assert_eq!(ran.result, Ok(false));
-        assert!(ran.out.contains("another pass is running"), "{}", ran.out);
+        assert!(ran.err.contains("another pass is running") && ran.err.contains("nothing was cleared"), "{}", ran.err);
+        assert_eq!(ran.out, "", "the notice is on standard error");
         assert!(!w.cfg.db_path.exists());
+    }
+
+    // ---- the host tools a batch needs ----
+
+    fn preflight_run(script: Vec<CmdOut>) -> (Result<(), String>, Vec<Cmd>) {
+        let shell = Recorder::new(script);
+        let batch = batch_cmd::BatchPy { shell: &shell, factory_dir: PathBuf::from("/m/.claude/factory") };
+        let result = preflight(&batch, &shell);
+        let calls = shell.calls.borrow().clone();
+        (result, calls)
+    }
+
+    fn failed() -> CmdOut {
+        CmdOut { stdout: String::new(), stderr: "no".into(), status: Some(1) }
+    }
+
+    fn all_ok() -> Vec<CmdOut> {
+        vec![Recorder::ok("ghs_token\n"), Recorder::ok(""), Recorder::ok("just 1"), Recorder::ok("10"), Recorder::ok("Docker 27")]
+    }
+
+    #[test]
+    fn the_preflight_passes_when_every_tool_answers_and_never_prints_the_token() {
+        let (result, calls) = preflight_run(all_ok());
+        assert_eq!(result, Ok(()));
+        let lines: Vec<String> = calls.iter().map(cmd_line).collect();
+        assert!(lines[0].ends_with("factory.py token") && lines[1] == "gh auth status", "{lines:?}");
+        assert_eq!(&lines[2..], ["just --version", "npm --version", "docker --version"]);
+        // `gh auth status` is asked as the person.
+        assert!(calls[1].env_remove.contains(&"GH_TOKEN".to_string()) && calls[1].env_remove.contains(&"GITHUB_TOKEN".to_string()));
+    }
+
+    #[test]
+    fn the_preflight_refuses_naming_the_tool_that_fails() {
+        let at = |n: usize, out: CmdOut| {
+            let mut script = all_ok();
+            script[n] = out;
+            preflight_run(script).0.unwrap_err()
+        };
+        let e = at(0, failed());
+        assert!(e.contains("App key") && !e.contains("ghs_"), "{e}");
+        assert!(at(1, failed()).contains("gh auth status"));
+        assert!(at(2, CmdOut { stdout: String::new(), stderr: "cannot be run".into(), status: None }).contains("`just`"));
+        assert!(at(3, failed()).contains("`npm`"));
+        assert!(at(4, failed()).contains("`docker`"));
+        // A token that is not one word is no token, and is never quoted.
+        let e = at(0, Recorder::ok("two words\n"));
+        assert!(e.contains("App key") && !e.contains("two words"), "{e}");
+    }
+
+    #[test]
+    fn a_refused_dispatch_is_exit_2_and_anything_else_keeps_its_answer() {
+        let refused = merge_pass::MergeReport { refused: Some("`docker` is not on PATH".into()), ..Default::default() };
+        assert_eq!(refused_or(&refused, false), Err("refused: `docker` is not on PATH".to_string()));
+        assert_eq!(refused_or(&merge_pass::MergeReport::default(), true), Ok(true));
+        assert_eq!(refused_or(&merge_pass::MergeReport::default(), false), Ok(false));
+    }
+
+    #[test]
+    fn a_live_pass_run_from_a_linked_worktree_is_refused() {
+        let w = MergeWorld::new(Some("treadle"), true);
+        let elsewhere = w.dir.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join(".claude/factory")).unwrap();
+        std::fs::write(elsewhere.join(".claude/factory/batch.py"), "#\n").unwrap();
+        let ran = run_merge_in(&w, MergeCmd::Once { dry_run: false }, vec![Recorder::ok(&format!("worktree {}\n\n", elsewhere.display()))]);
+        let e = ran.result.unwrap_err();
+        assert!(e.contains("--root") && e.contains("main checkout"), "{e}");
+        assert_eq!(ran.handlers, 1, "refused only after the lock and the key, but before any read");
+        assert!(ran.gh.is_empty());
+    }
+
+    #[test]
+    fn the_rows_outcome_is_cut_to_200_characters_whole() {
+        let long = "é".repeat(500);
+        let report = merge_pass::MergeReport { outcome: Some(long), ..Default::default() };
+        let row = merge_row(&report, (1, 2), false);
+        assert_eq!(row.outcome.chars().count(), 200);
+        assert!(row.outcome.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn the_scratch_directory_is_made_under_an_absolute_parent() {
+        let w = MergeWorld::new(None, false);
+        let link = w.dir.path().join("link");
+        std::os::unix::fs::symlink(w.tmp(), &link).unwrap();
+        let scratch = Scratch::new(&link).unwrap();
+        assert!(scratch.0.is_absolute() && !scratch.0.starts_with(&link), "{:?}", scratch.0);
+        assert!(Scratch::new(&w.dir.path().join("missing")).is_err());
     }
 
     // ---- the row, the status line and the exit code ----
@@ -1695,7 +1835,7 @@ mod tests {
         let (ok, out, _) = finish_merge(&report, false, false, Some(&log));
         assert!(!ok, "{out}");
         assert_eq!(log.rows.borrow()[0].stopped_on.as_deref(), Some("Stopped at: step 7.1, main's last deploy"));
-        assert!(out.lines().last().unwrap().ends_with("stopped at step 7.1, main's last deploy: running"), "{out}");
+        assert_eq!(out.lines().last().unwrap(), "merge: stopped at step 7.1, main's last deploy: running (pass at 2026-12-02 10:02:05 UTC)");
     }
 
     #[test]

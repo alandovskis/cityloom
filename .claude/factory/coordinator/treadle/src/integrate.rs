@@ -787,6 +787,12 @@ fn database_url(stdout: &str) -> Option<String> {
 /// Steps 5.1 to 5.6: the setup, the check of what the branch holds, the tests and the format
 /// check, the split of a failure into RED (a real failure of the batch) and a STOP (a broken
 /// setup), the clean-status and tip checks, and the push of the integration branch.
+/// The credentials of the factory that the project's own setup and test commands have no use for: they run code of
+/// the batch, so none of these is in their environment.
+fn no_secrets() -> Vec<String> {
+    ["GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "MCP_SENTINEL_TOKEN_NAME"].map(str::to_string).to_vec()
+}
+
 // The `Err` is a whole `Progress` (Red or Stopped), as the plan's interface has it.
 #[allow(clippy::result_large_err)]
 pub fn test_and_push(env: &Env, b: &Batch) -> Result<Tip, Progress> {
@@ -796,6 +802,7 @@ pub fn test_and_push(env: &Env, b: &Batch) -> Result<Tip, Progress> {
 
     // 5.1 The setup.
     let mut db = Cmd::new("just", &["db"], CARGO_TIMEOUT);
+    db.env_remove = no_secrets();
     db.cwd = Some(m.clone());
     let db = env.shell.run(&db);
     let url = match (db.status, database_url(&db.stdout)) {
@@ -808,6 +815,7 @@ pub fn test_and_push(env: &Env, b: &Batch) -> Result<Tip, Progress> {
         }
     };
     let mut npm = Cmd::new("npm", &["ci"], CARGO_TIMEOUT);
+    npm.env_remove = no_secrets();
     npm.cwd = Some(w.join("tests/e2e"));
     let npm = env.shell.run(&npm);
     if npm.status != Some(0) {
@@ -826,14 +834,17 @@ pub fn test_and_push(env: &Env, b: &Batch) -> Result<Tip, Progress> {
     // 5.3 Test, then the format check, each with the configured limit.
     let mut test = Cmd::new("just", &["test"], env.test_timeout);
     test.cwd = Some(w.clone());
+    test.env_remove = no_secrets();
     test.env = vec![("DATABASE_URL".to_string(), url), ("RUSTFLAGS".to_string(), "-D warnings".to_string())];
     let mut format = Cmd::new("just", &["format-check"], env.test_timeout);
     format.cwd = Some(w.clone());
+    format.env_remove = no_secrets();
     let test_out = env.shell.run(&test);
     let format_out = env.shell.run(&format);
     let test_log = format!("{}{}", test_out.stdout, test_out.stderr);
     let format_log = format!("{}{}", format_out.stdout, format_out.stderr);
-    // The logs stay for a person to read; they are in the private scratch directory.
+    // The logs are written to the private scratch directory, which the command deletes when the pass ends; the
+    // report quotes the tail of what failed.
     let _ = write_private(&env.scratch.join("test.log"), &test_log);
     let _ = write_private(&env.scratch.join("format.log"), &format_log);
 
@@ -2886,6 +2897,18 @@ mod tests {
                 && r.index("npm ci") < r.index("git -C /w/integration log")
                 && r.index("just test") < r.index("just format-check")
         );
+    }
+
+    #[test]
+    fn the_setup_and_test_commands_run_without_the_tokens_of_the_factory() {
+        let r = setup(batch(Some("0.38.0"))).go(test_and_push);
+        assert_eq!(r.result, Ok(Tip(TIP.to_string())));
+        for line in ["just db", "npm ci", "just test", "just format-check"] {
+            let removed = &r.cmd(line).env_remove;
+            for name in ["GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "MCP_SENTINEL_TOKEN_NAME"] {
+                assert!(removed.contains(&name.to_string()), "{line} keeps {name}");
+            }
+        }
     }
 
     #[test]
