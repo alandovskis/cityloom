@@ -1,3 +1,4 @@
+mod claude_cmd;
 mod cleanup;
 mod config;
 mod deploy_github;

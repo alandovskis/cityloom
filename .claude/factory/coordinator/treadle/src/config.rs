@@ -32,7 +32,55 @@ pub struct Config {
     pub projects: Vec<ProjectConfig>,
     pub db_path: PathBuf,
     pub linear_token_file: PathBuf,
+    /// The optional `[runner]` section, checked as a whole: the commands that only read and report (the 2a ones) never
+    /// look at it, so a problem here is held until a station command asks for it with [`Config::runner`].
+    pub runner: Result<RunnerConfig, Vec<String>>,
 }
+
+impl Config {
+    /// The `[runner]` settings, or one problem per missing or bad key.
+    // Nothing calls this until the runner lands.
+    #[allow(dead_code)]
+    pub fn runner(&self) -> Result<&RunnerConfig, &[String]> {
+        self.runner.as_ref().map_err(Vec::as_slice)
+    }
+}
+
+/// How a station's Claude run is built and bounded (`[runner]` in Treadle's TOML).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerConfig {
+    /// The Claude model, passed as `--model`. No default: the choice is the operator's.
+    pub model: String,
+    /// CPUs for a station's sandbox.
+    pub cpus: u32,
+    /// Memory for a station's sandbox, as `sbx --memory` takes it (for example `4g`).
+    pub memory: String,
+    /// How long a station may run before it is killed.
+    pub timeout_seconds: u64,
+    /// The repository a station's sandbox clones. No default: it is the operator's.
+    pub source_repo: PathBuf,
+    /// The numeric uid a station's Claude runs as inside the sandbox.
+    pub restricted_uid: u32,
+    /// `--allowedTools` for a station that only reads: in headless mode a tool outside this list is denied.
+    pub claude_allowed_tools: Vec<String>,
+}
+
+/// What a read-only station may use unless `claude_allowed_tools` says otherwise: reading, searching and read-only git
+/// and shell commands. Never bare `Bash`, which would allow every command.
+pub const DEFAULT_ALLOWED_TOOLS: [&str; 12] = [
+    "Read",
+    "Glob",
+    "Grep",
+    "Bash(git log:*)",
+    "Bash(git grep:*)",
+    "Bash(git show:*)",
+    "Bash(git diff:*)",
+    "Bash(git status:*)",
+    "Bash(ls:*)",
+    "Bash(cat:*)",
+    "Bash(head:*)",
+    "Bash(wc:*)",
+];
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -42,6 +90,7 @@ struct RawToml {
     allowed_authors: Option<Vec<String>>,
     db_path: Option<PathBuf>,
     linear_token_file: Option<PathBuf>,
+    runner: Option<toml::Value>,
     #[serde(default)]
     projects: Vec<RawProject>,
 }
@@ -94,6 +143,86 @@ fn text_list(config: &Value, path: &str, problems: &mut Vec<String>) -> Vec<Stri
         Some(_) => problems.push(format!("{path} must be a list of texts that are not blank")),
     }
     Vec::new()
+}
+
+/// Reads `[runner]`: one problem per missing or bad key, whatever the others hold.
+fn parse_runner(section: Option<&toml::Value>) -> Result<RunnerConfig, Vec<String>> {
+    let mut problems = Vec::new();
+    let empty = toml::Table::new();
+    let table = match section {
+        None => &empty,
+        Some(toml::Value::Table(t)) => t,
+        Some(_) => return Err(vec!["runner must be a table".to_string()]),
+    };
+    let text = |key: &str, problems: &mut Vec<String>| match table.get(key) {
+        None => {
+            problems.push(format!("runner.{key} is missing"));
+            None
+        }
+        Some(toml::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(_) => {
+            problems.push(format!("runner.{key} must be a text that is not blank"));
+            None
+        }
+    };
+    let model = text("model", &mut problems);
+    let memory = text("memory", &mut problems).filter(|m| {
+        let ok = m.len() > 1 && m[..m.len() - 1].bytes().all(|b| b.is_ascii_digit()) && m.ends_with(['m', 'g']) && !m.starts_with('0');
+        if !ok {
+            problems.push("runner.memory must be a whole number followed by m or g, such as 4g".to_string());
+        }
+        ok
+    });
+    let source_repo = text("source_repo", &mut problems).filter(|p| {
+        let ok = Path::new(p).is_absolute();
+        if !ok {
+            problems.push("runner.source_repo must be an absolute path".to_string());
+        }
+        ok
+    });
+    let number = |key: &str, problems: &mut Vec<String>| match table.get(key) {
+        None => {
+            problems.push(format!("runner.{key} is missing"));
+            None
+        }
+        Some(v) => {
+            let n = v.as_integer().filter(|n| *n > 0).map(|n| n as u64);
+            if n.is_none() {
+                problems.push(format!("runner.{key} must be a whole number above 0"));
+            }
+            n
+        }
+    };
+    let cpus = number("cpus", &mut problems).and_then(|n| u32::try_from(n).ok());
+    let timeout_seconds = number("timeout_seconds", &mut problems);
+    let restricted_uid = number("restricted_uid", &mut problems).and_then(|n| u32::try_from(n).ok());
+    let claude_allowed_tools = match table.get("claude_allowed_tools") {
+        None => Some(DEFAULT_ALLOWED_TOOLS.iter().map(|t| t.to_string()).collect()),
+        Some(toml::Value::Array(items)) => {
+            let tools: Vec<String> = items.iter().filter_map(|v| v.as_str().filter(|s| !s.trim().is_empty())).map(str::to_string).collect();
+            if tools.is_empty() || tools.len() != items.len() {
+                problems.push("runner.claude_allowed_tools must be a list of at least one text that is not blank".to_string());
+                None
+            } else if let Some(bad) = tools.iter().find(|t| ["Bash", "Write", "Edit", "NotebookEdit"].contains(&t.as_str())) {
+                problems.push(format!("runner.claude_allowed_tools must not hold {bad}: it is the list for stations that only read"));
+                None
+            } else {
+                Some(tools)
+            }
+        }
+        Some(_) => {
+            problems.push("runner.claude_allowed_tools must be a list of at least one text that is not blank".to_string());
+            None
+        }
+    };
+    match (model, cpus, memory, timeout_seconds, source_repo, restricted_uid, claude_allowed_tools) {
+        (Some(model), Some(cpus), Some(memory), Some(timeout_seconds), Some(source_repo), Some(restricted_uid), Some(claude_allowed_tools))
+            if problems.is_empty() =>
+        {
+            Ok(RunnerConfig { model, cpus, memory, timeout_seconds, source_repo: PathBuf::from(source_repo), restricted_uid, claude_allowed_tools })
+        }
+        _ => Err(problems),
+    }
 }
 
 /// Reads the factory's configuration under `root` and Treadle's own TOML.
@@ -159,7 +288,9 @@ pub fn load(root: &Path, treadle_toml: &Path) -> Result<Config, Vec<String>> {
     let mut db_path = PathBuf::new();
     let mut linear_token_file = PathBuf::new();
     let mut projects = Vec::new();
+    let mut runner = Err(Vec::new());
     if let Some(raw) = raw {
+        runner = parse_runner(raw.runner.as_ref());
         match raw.allowed_authors {
             Some(a) if a.is_empty() => problems.push("allowed_authors must list at least one Linear user id".to_string()),
             Some(a) if a.iter().any(|x| x.trim().is_empty()) => problems.push("allowed_authors must be a list of texts that are not blank".to_string()),
@@ -220,6 +351,7 @@ pub fn load(root: &Path, treadle_toml: &Path) -> Result<Config, Vec<String>> {
         projects,
         db_path,
         linear_token_file,
+        runner,
     })
 }
 
@@ -435,5 +567,60 @@ mod tests {
         let toml = toml_for(dir.path(), &body);
         let problems = load(dir.path(), &toml).unwrap_err();
         assert!(problems.iter().any(|p| p == "allowed_authors must list at least one Linear user id"), "{problems:?}");
+    }
+
+    fn runner_toml(token: &Path, runner: &str) -> String {
+        format!("{}\n[runner]\n{runner}", good_toml(token))
+    }
+
+    const GOOD_RUNNER: &str =
+        "model = \"claude-sonnet-5-5\"\ncpus = 2\nmemory = \"4g\"\ntimeout_seconds = 900\nsource_repo = \"/srv/cityloom\"\nrestricted_uid = 2001\n";
+
+    #[test]
+    fn a_missing_runner_section_is_one_config_problem_per_key() {
+        let (dir, token) = setup();
+        let toml = toml_for(dir.path(), &good_toml(&token));
+        // The 2a commands still load without the section.
+        let cfg = load(dir.path(), &toml).expect("loads without [runner]");
+        let problems = cfg.runner().unwrap_err();
+        // The default list has no problem; every other key has exactly one.
+        for key in ["model", "cpus", "memory", "timeout_seconds", "source_repo", "restricted_uid"] {
+            assert_eq!(problems.iter().filter(|p| **p == format!("runner.{key} is missing")).count(), 1, "{problems:?}");
+        }
+        assert_eq!(problems.len(), 6, "{problems:?}");
+    }
+
+    #[test]
+    fn a_good_runner_section_is_read_with_the_narrow_default_tools() {
+        let (dir, token) = setup();
+        let toml = toml_for(dir.path(), &runner_toml(&token, GOOD_RUNNER));
+        let cfg = load(dir.path(), &toml).expect("loads");
+        let r = cfg.runner().expect("runner");
+        assert_eq!((r.model.as_str(), r.cpus, r.memory.as_str(), r.timeout_seconds), ("claude-sonnet-5-5", 2, "4g", 900));
+        assert_eq!((r.source_repo.as_path(), r.restricted_uid), (Path::new("/srv/cityloom"), 2001));
+        assert!(r.claude_allowed_tools.contains(&"Read".to_string()));
+        assert!(r.claude_allowed_tools.contains(&"Bash(git log:*)".to_string()));
+        assert!(r.claude_allowed_tools.iter().all(|t| t != "Bash" && t != "Write" && t != "Edit"));
+    }
+
+    #[test]
+    fn each_bad_runner_key_is_one_problem() {
+        let (dir, token) = setup();
+        let body = "model = \" \"\ncpus = 0\nmemory = \"lots\"\ntimeout_seconds = \"soon\"\nsource_repo = \"relative/path\"\nrestricted_uid = -1\nclaude_allowed_tools = [\"Read\", \"Bash\"]\n";
+        let toml = toml_for(dir.path(), &runner_toml(&token, body));
+        let cfg = load(dir.path(), &toml).expect("a bad [runner] does not stop 2a commands");
+        let problems = cfg.runner().unwrap_err();
+        for key in ["model", "cpus", "memory", "timeout_seconds", "source_repo", "restricted_uid", "claude_allowed_tools"] {
+            assert_eq!(problems.iter().filter(|p| p.starts_with(&format!("runner.{key} "))).count(), 1, "{key}: {problems:?}");
+        }
+        assert_eq!(problems.len(), 7, "{problems:?}");
+    }
+
+    #[test]
+    fn a_runner_that_is_not_a_table_is_one_problem() {
+        let (dir, token) = setup();
+        let toml = toml_for(dir.path(), &format!("runner = 3\n{}", good_toml(&token)));
+        let cfg = load(dir.path(), &toml).expect("loads");
+        assert_eq!(cfg.runner().unwrap_err(), ["runner must be a table"]);
     }
 }
