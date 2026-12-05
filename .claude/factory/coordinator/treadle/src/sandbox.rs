@@ -4,7 +4,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -148,6 +148,10 @@ impl Process {
         command.args(args).stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         // Its own process group, so the timeout can stop the program's children too.
         command.process_group(0);
+        // A host `git` that wants a password must fail, not wait on a terminal until the timeout.
+        if Path::new(program).file_name().is_some_and(|name| name == "git") {
+            command.env("GIT_TERMINAL_PROMPT", "0");
+        }
         let mut child = command.spawn().map_err(|e| SandboxError::Failed(format!("{program} cannot be run: {e}")))?;
         let pid = child.id() as libc::pid_t;
 
@@ -631,6 +635,25 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the child {pid} is still running");
+    }
+
+    #[test]
+    fn a_host_git_never_prompts_for_credentials_and_other_programs_get_no_extra_variable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // Stand-ins named like the programs: they print the variable instead of doing anything.
+        let make = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "#!/bin/sh\necho \"[${GIT_TERMINAL_PROMPT-unset}]\"\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_string_lossy().to_string()
+        };
+        let git = Process.run(&make("git"), &[], None, Duration::from_secs(5)).unwrap();
+        assert_eq!(git.stdout.trim(), "[0]");
+        if std::env::var_os("GIT_TERMINAL_PROMPT").is_none() {
+            let other = Process.run(&make("sbx"), &[], None, Duration::from_secs(5)).unwrap();
+            assert_eq!(other.stdout.trim(), "[unset]");
+        }
     }
 
     #[test]

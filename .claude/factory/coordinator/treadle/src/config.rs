@@ -689,7 +689,9 @@ mod tests {
     #[test]
     fn scp_like_ssh_and_plain_addresses_are_fine_and_an_at_sign_in_the_path_is_not_userinfo() {
         let (dir, token) = setup();
-        for remote in ["git@github.com:o/r.git", "ssh://git@github.com/o/r.git", "https://example.com/o/r.git", "https://example.com/users/@me/r.git", "/srv/local/r.git"] {
+        for remote in
+            ["git@github.com:o/r.git", "ssh://git@github.com/o/r.git", "https://example.com/o/r.git", "https://example.com/users/@me/r.git", "/srv/local/r.git"]
+        {
             let body = GOOD_RUNNER.replace("https://example.com/o/r.git", remote);
             let toml = toml_for(dir.path(), &runner_toml(&token, &body));
             let cfg = load(dir.path(), &toml).expect("loads");
