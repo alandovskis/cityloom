@@ -1,0 +1,11 @@
+$ E2E_PORT=20102 npx playwright test tests/zz-capture-clm102.spec.ts
+
+Running 1 test using 1 worker
+
+first open: context source: true, context lines: 45
+kept context keys (key, characters): [["cityloom-context:45.5261,-73.5978",2729]]
+layers bottom to top: ground, context-light, context-dark, areas-fill, areas-line-car_free, areas-line-bus_and_bike_only, areas-line-speed_limit, areas-line-no_parking_or_loading, areas-vertex, places-casing, places-joint-casing, places-middle-casing, places-joint, places-middle, places-street, places-ground, places-junction-ground, places-pedestrian, places-conflict, curbside-casing, curbside-fill, curbside-line, stops-platform, stops-dot, stops-name, places-junction, places-junction-hit, places-changed, places-bad, places-changed-dot, places-bad-dot, places-selected, zone-ticks-casing, zone-ticks, draft-fill, draft-line, draft-vertex
+after reload: context source: true, tile requests: []
+  ✓  1 [ui] › tests/zz-capture-clm102.spec.ts:7:1 › the map zoomed out, light then dark, then a reload (5.9s)
+
+  1 passed (6.9s)

@@ -1,0 +1,23 @@
+$ E2E_PORT=20102 npx playwright test tests/map.spec.ts -g "the roads around the place" --project=ui
+
+Running 6 tests using 6 workers
+
+  ✓  1 [ui] › tests/map.spec.ts:592:3 › the roads around the place › the roads of the tiles the place touches are drawn as context, outside the place's box (2.5s)
+  ✓  3 [ui] › tests/map.spec.ts:638:3 › the roads around the place › a press on a context road is a press on nothing (2.8s)
+  ✓  5 [ui] › tests/map.spec.ts:613:3 › the roads around the place › the context lies under every place layer and follows the theme (2.9s)
+  ✓  2 [ui] › tests/map.spec.ts:693:3 › the roads around the place › a tile that cannot be had leaves the map without context and its places as today (4.0s)
+  ✓  4 [ui] › tests/map.spec.ts:715:3 › the roads around the place › a later open draws the context kept and asks for no tile (4.1s)
+  ✓  6 [ui] › tests/map.spec.ts:728:3 › the roads around the place › roads kept without their context have it fetched once, then kept (5.4s)
+
+  6 passed (7.0s)
+
+$ E2E_PORT=20102 npx playwright test tests/world.spec.ts
+
+Running 4 tests using 4 workers
+
+  ✓  3 [ui] › tests/world.spec.ts:6:1 › the map opens on the default area, made of its real streets (1.9s)
+  ✓  2 [ui] › tests/world.spec.ts:23:1 › what is kept for the area is kept under its own keys (1.9s)
+  ✓  4 [ui] › tests/world.spec.ts:14:1 › a junction of the area opens in the junction editor and a street in the street editor (2.5s)
+  ✓  1 [ui] › tests/world.spec.ts:34:1 › an area is made again when the checksum of its tile changes, and not otherwise (3.1s)
+
+  4 passed (4.1s)
