@@ -6,6 +6,7 @@ mod deploy_pass;
 mod faults_gate;
 mod gitfacts;
 mod github;
+mod intake_pass;
 mod intake_queue;
 mod linear;
 mod lock;
