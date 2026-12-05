@@ -15,7 +15,7 @@ use treadle_core::record::Comment;
 use treadle_core::triage::TRIAGE_SCHEMA;
 
 use crate::config::{Config, RunnerConfig};
-use crate::runner::{StationJob, StationRun, remove_stale, run_station};
+use crate::runner::{StationJob, StationRun, remove_stale, run_station, sweep_age_secs};
 use crate::sandbox::{CommandRunner, Sandbox};
 use crate::selfcheck::{selfcheck, stations_enabled};
 use crate::source::{IssueReader, IssueText};
@@ -30,8 +30,6 @@ pub const EXIT_REFUSED: u8 = 2;
 
 /// How many issues `triage compare` looks at unless `--limit` says otherwise.
 pub const DEFAULT_LIMIT: usize = 10;
-/// A sweep keeps a sandbox younger than the run timeout plus this margin: it may belong to a live run.
-const SWEEP_MARGIN_SECS: i64 = 300;
 /// The station prompt file, under the repository root.
 const AGENT_FILE: &str = ".claude/agents/triage.md";
 /// The texts `.claude/agents/triage.md` says the station receives.
@@ -132,8 +130,7 @@ fn prepare(env: &Env, err: &mut dyn Write) -> Result<(), String> {
     if !stations_enabled(&problems) {
         return Err(format!("the sandbox self-check failed, so no station was run: {}", problems.join("; ")));
     }
-    let timeout = i64::try_from(env.runner.timeout_seconds).unwrap_or(i64::MAX);
-    let sweep = remove_stale(env.sandbox, (env.now)(), timeout.saturating_add(SWEEP_MARGIN_SECS));
+    let sweep = remove_stale(env.sandbox, (env.now)(), sweep_age_secs(env.runner));
     let _ = writeln!(err, "stale sandboxes: {} removed, {} skipped", sweep.removed.len(), sweep.skipped.len());
     Ok(())
 }
@@ -270,7 +267,8 @@ pub fn compare(env: &Env, limit: usize, out: &mut dyn Write, err: &mut dyn Write
                     if same { agree += 1 } else { disagree += 1 }
                 }
                 Err(reason) => {
-                    let _ = writeln!(out, "FAILED {} {reason}", issue.identifier);
+                    // One line per issue: a reason may span lines.
+                    let _ = writeln!(out, "FAILED {} {}", issue.identifier, reason.split_whitespace().collect::<Vec<_>>().join(" "));
                     failed += 1;
                 }
             }
@@ -578,6 +576,18 @@ mod tests {
             assert!(!text.contains("Description 12") && !text.contains("RUN-TEXT") && !text.contains("lin_api_SECRET"), "{text}");
         }
         assert!(ran.out.is_empty());
+    }
+
+    #[test]
+    fn a_failure_reason_spanning_lines_stays_one_line_in_compare() {
+        let f = fixture();
+        let issues = FakeIssues { issues: vec![issue(1, &[&f.cfg.feasible_label])], ..Default::default() };
+        let sandbox = FakeSandbox::answering(Box::new(|_| Err(SandboxError::Failed("first line\n\n  second\tline\r\nthird".into()))));
+        let ran = run_compare(&f, &issues, &sandbox, 10);
+        let lines: Vec<&str> = ran.out.lines().collect();
+        assert_eq!(lines[0], "FAILED CLM-1 first line second line third", "{}", ran.out);
+        assert!(lines[1].starts_with("compared 1:"), "{}", ran.out);
+        assert_eq!(lines.len(), 2);
     }
 
     #[test]

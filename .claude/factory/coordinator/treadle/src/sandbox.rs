@@ -230,8 +230,8 @@ fn drain<T: Read + Send + 'static>(pipe: Option<T>) -> Drain {
 }
 
 /// The longest `sbx create` may take (it may pull an image); `ls` and `rm` are quick.
-const CREATE_TIMEOUT: Duration = Duration::from_secs(600);
-const QUICK_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const CREATE_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const QUICK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `sbx` exits 125 when it could not run the command, for example no such sandbox.
 const SBX_COULD_NOT_RUN: i32 = 125;

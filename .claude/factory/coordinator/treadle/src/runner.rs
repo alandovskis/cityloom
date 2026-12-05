@@ -20,7 +20,7 @@ use treadle_core::triage;
 
 use crate::claude_cmd::{StationCommand, UNSET_ENV, build, new_nonce, station_prompt};
 use crate::config::RunnerConfig;
-use crate::sandbox::{ExecUser, Sandbox, SandboxError, SandboxSpec};
+use crate::sandbox::{CREATE_TIMEOUT, ExecUser, QUICK_TIMEOUT, Sandbox, SandboxError, SandboxSpec};
 use crate::store::{StationAttempt, Store};
 
 /// What a stale sweep removes: every sandbox this program made. Others (`p0-claude`) are left alone.
@@ -421,6 +421,25 @@ fn finish(store: &Store, cfg: &RunnerConfig, job: &StationJob, sandbox: String, 
     StationRun { outcome: body.outcome, result: body.result, model: body.model, denials: body.denials, sandbox, attempt_id }
 }
 
+/// Slack on top of the longest possible run, for clock steps and the time between the sandbox's name being drawn and
+/// its first command.
+const SWEEP_SLACK_SECS: u64 = 300;
+
+/// How old a `treadle-` sandbox must be before a sweep may call it stale: the longest a live run can take, so a sweep
+/// never removes a run that is still going. That is the create (`CREATE_TIMEOUT`), each setup step (`STEP_TIMEOUT`),
+/// Claude's own timeout, the stop signal (`STOP_TIMEOUT`), the removal and its listing (two `QUICK_TIMEOUT`), and slack.
+pub fn sweep_age_secs(cfg: &RunnerConfig) -> i64 {
+    let steps = setup_commands(cfg.restricted_uid, &cfg.source_repo.to_string_lossy()).len() as u64;
+    let total = cfg
+        .timeout_seconds
+        .saturating_add(CREATE_TIMEOUT.as_secs())
+        .saturating_add(steps * STEP_TIMEOUT.as_secs())
+        .saturating_add(STOP_TIMEOUT.as_secs())
+        .saturating_add(2 * QUICK_TIMEOUT.as_secs())
+        .saturating_add(SWEEP_SLACK_SECS);
+    i64::try_from(total).unwrap_or(i64::MAX)
+}
+
 /// What a start-up sweep did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Sweep {
@@ -430,7 +449,7 @@ pub struct Sweep {
 }
 
 /// Removes the `treadle-` sandboxes a dead run left behind: those started more than `max_age_secs` before `now`
-/// (callers pass the run timeout plus a margin), and those whose name carries no start time (an unknown format).
+/// (callers pass [`sweep_age_secs`]), and those whose name carries no start time (an unknown format).
 /// A younger one may belong to another Treadle that is running now, so it is skipped and reported. Other
 /// sandboxes (`p0-claude`) are never touched. A failure is reported on stderr and the sandbox is left for the next
 /// sweep.
@@ -872,6 +891,24 @@ mod tests {
         assert_eq!(sweep.skipped, ["treadle-triage-9500-bbbbbbbb", "treadle-triage-8800-cccccccc"]);
         assert_eq!(fake.removed(), sweep.removed);
         assert_eq!(fake.calls()[0], Call::List("treadle-".into()));
+    }
+
+    #[test]
+    fn the_sweep_age_covers_the_longest_possible_run() {
+        let c = cfg();
+        let steps = setup_commands(c.restricted_uid, "/srv/repo").len() as u64;
+        let longest = c.timeout_seconds + CREATE_TIMEOUT.as_secs() + steps * STEP_TIMEOUT.as_secs() + STOP_TIMEOUT.as_secs() + 2 * QUICK_TIMEOUT.as_secs();
+        let age = sweep_age_secs(&c);
+        assert!(age >= longest as i64 + 300, "{age} < {longest} + 300");
+        assert_eq!(age, 900 + 600 + 8 * 60 + 30 + 120 + 300);
+        // A sandbox that has been running that long, less a second, is left alone by the sweep.
+        let mut fake = Fake::answering(done(String::new()));
+        fake.listing = vec![format!("treadle-triage-{}-aaaaaaaa", 100_000 - (age - 1)), format!("treadle-triage-{}-bbbbbbbb", 100_000 - (age + 1))];
+        let sweep = remove_stale(&fake, 100_000, age);
+        assert_eq!((sweep.skipped.len(), sweep.removed.len()), (1, 1));
+        // Huge timeouts saturate instead of overflowing.
+        let huge = RunnerConfig { timeout_seconds: u64::MAX, ..cfg() };
+        assert_eq!(sweep_age_secs(&huge), i64::MAX);
     }
 
     #[test]
