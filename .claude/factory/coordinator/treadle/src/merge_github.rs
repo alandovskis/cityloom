@@ -317,25 +317,38 @@ impl<R: GhRunner> MergeReads<R> {
     /// first, so a head that exists only on `origin` is found. `None` when that cannot be told (a
     /// fetch or git failed, the head is unknown): never read as "not in main".
     pub fn head_in_main(&self, pr: u64, head: &str) -> Option<bool> {
-        self.ancestor(pr, head, &format!("origin/{}", self.base))
+        self.head_in_main_said(pr, head).0
+    }
+
+    /// `head_in_main`, and what the check printed (`ancestor 0`, `ancestor 1`, or why it could
+    /// not be told): the output a report quotes.
+    pub fn head_in_main_said(&self, pr: u64, head: &str) -> (Option<bool>, String) {
+        self.ancestor_said(pr, head, &format!("origin/{}", self.base))
     }
 
     /// Whether the integration PR's merge commit holds the head of PR `pr`
     /// (`git merge-base --is-ancestor`), after the same fetches; `None` as `head_in_main`.
     pub fn head_in_merge(&self, pr: u64, head: &str, merge_commit: &str) -> Option<bool> {
         check_sha(merge_commit).ok()?;
-        self.ancestor(pr, head, merge_commit)
+        self.ancestor_said(pr, head, merge_commit).0
     }
 
-    fn ancestor(&self, pr: u64, head: &str, of: &str) -> Option<bool> {
-        check_sha(head).ok()?;
-        self.fetch_base().ok()?;
-        self.fetch_pr_head(pr).ok()?;
-        let output = self.git_output(&strings(&["merge-base", "--is-ancestor", head, of])).ok()?;
-        match output.status.code()? {
-            0 => Some(true),
-            1 => Some(false),
-            _ => None,
+    fn ancestor_said(&self, pr: u64, head: &str, of: &str) -> (Option<bool>, String) {
+        let unread = |why: String| (None, format!("not fetched: {why}"));
+        if let Err(e) = check_sha(head) {
+            return unread(e.to_string());
+        }
+        if let Err(e) = self.fetch_base().and_then(|()| self.fetch_pr_head(pr)) {
+            return unread(e.to_string());
+        }
+        let output = match self.git_output(&strings(&["merge-base", "--is-ancestor", head, of])) {
+            Ok(o) => o,
+            Err(e) => return (None, e.to_string()),
+        };
+        match output.status.code() {
+            Some(0) => (Some(true), "ancestor 0".to_string()),
+            Some(1) => (Some(false), "ancestor 1".to_string()),
+            other => (None, format!("ancestor {other:?}: {}", redact(String::from_utf8_lossy(&output.stderr).trim(), &[]))),
         }
     }
 
@@ -1179,6 +1192,7 @@ mod tests {
         git(&other, &["merge", "-q", "--ff-only", &head]);
         git(&other, &["push", "-q", "origin", "main"]);
         assert_eq!(r.head_in_main(7, &head), Some(true));
+        assert_eq!(r.head_in_main_said(7, &head), (Some(true), "ancestor 0".to_string()));
         assert_eq!(r.head_in_merge(7, &head, &head), Some(true));
     }
 
@@ -1227,7 +1241,7 @@ mod tests {
 
     /// Every public method of `MergeReads`, as the test below exercises it. A method added
     /// without an entry here, and a call in the test, fails `every_public_method_is_exercised`.
-    const EXERCISED: [&str; 17] = [
+    const EXERCISED: [&str; 18] = [
         "new",
         "merged_batches",
         "kept_integration_branches",
@@ -1245,6 +1259,7 @@ mod tests {
         "base",
         "pr_author",
         "pr_url",
+        "head_in_main_said",
     ];
 
     /// The names of the functions a source declares `pub`, whatever the visibility and the
