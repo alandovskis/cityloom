@@ -155,14 +155,25 @@ pub(crate) fn run_result(run: StationRun) -> Result<Value, String> {
 /// Everything a station run needs that is checked once: the sandbox host is ready and stations may run.
 /// `Err` is the reason the command is refused.
 fn prepare(env: &Env, err: &mut dyn Write) -> Result<(), String> {
-    let tip = source_repo::refresh(&env.runner.source_repo, &env.runner.source_remote, env.git)
-        .map_err(|e| format!("the source clone could not be refreshed: {e}"))?;
+    prepare_host(env.runner, env.sandbox, env.git, env.now, err)
+}
+
+/// The refresh of the source clone, the sandbox self-check and the sweep of stale sandboxes, shared by every command
+/// that runs stations. `Err` is the reason the command is refused.
+pub(crate) fn prepare_host(
+    runner: &RunnerConfig,
+    sandbox: &dyn Sandbox,
+    git: &dyn CommandRunner,
+    now: &dyn Fn() -> i64,
+    err: &mut dyn Write,
+) -> Result<(), String> {
+    let tip = source_repo::refresh(&runner.source_repo, &runner.source_remote, git).map_err(|e| format!("the source clone could not be refreshed: {e}"))?;
     let _ = writeln!(err, "source clone at {tip}");
-    let problems = selfcheck(env.sandbox, env.runner, (env.now)());
+    let problems = selfcheck(sandbox, runner, now());
     if !stations_enabled(&problems) {
         return Err(format!("the sandbox self-check failed, so no station was run: {}", problems.join("; ")));
     }
-    let sweep = remove_stale(env.sandbox, (env.now)(), sweep_age_secs(env.runner));
+    let sweep = remove_stale(sandbox, now(), sweep_age_secs(runner));
     let _ = writeln!(err, "stale sandboxes: {} removed, {} skipped", sweep.removed.len(), sweep.skipped.len());
     Ok(())
 }

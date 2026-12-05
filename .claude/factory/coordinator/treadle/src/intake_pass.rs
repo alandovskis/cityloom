@@ -5,10 +5,6 @@
 //! state (so a pass cut short leaves the issue findable by its label, and a retry completes what is missing); a
 //! hand-back adds the label and posts the question, and moves nothing. A station that FAILED writes nothing at all.
 
-// Everything here hangs off `intake_once` and `ClaudeStations`, which only Task 11 (the intake command) builds and
-// calls, so nothing of the module is reachable from `main` yet; remove this then.
-#![expect(dead_code)]
-
 use std::path::Path;
 
 use serde_json::Value;
@@ -62,7 +58,8 @@ pub struct IntakeEnv<'a> {
     pub writer: &'a dyn IssueWriter,
     pub stations: &'a dyn Stations,
     pub faults: &'a dyn FaultsCheck,
-    pub now: &'a dyn Fn() -> i64,
+    /// Whether the person asked the pass to stop (Ctrl-C, SIGTERM); asked between issues, never inside one.
+    pub interrupted: &'a dyn Fn() -> bool,
     pub secrets: &'a [String],
     /// No station call and no write.
     pub dry_run: bool,
@@ -457,6 +454,9 @@ fn resume_owned(env: &IntakeEnv, src: &IntakeSources, team: &str, dry_run: bool,
     let listed = owned_candidates(env, src, team)?;
     let mut seen = Vec::new();
     for mut taken in listed {
+        if (env.interrupted)() {
+            break;
+        }
         seen.push(taken.identifier.clone());
         let issue = match read_again(env, &taken.identifier) {
             Ok(issue) => issue,
@@ -514,6 +514,9 @@ pub fn intake_once(env: &IntakeEnv, src: &IntakeSources, opts: &IntakeOpts) -> I
     let mut kept = 0u32;
     let mut first = true;
     loop {
+        if (env.interrupted)() {
+            break;
+        }
         let want = opts.max.map_or(u32::MAX, |max| max.saturating_sub(kept));
         if want == 0 {
             break;
@@ -545,6 +548,9 @@ pub fn intake_once(env: &IntakeEnv, src: &IntakeSources, opts: &IntakeOpts) -> I
             break;
         }
         for t in fresh {
+            if (env.interrupted)() {
+                break;
+            }
             seen.push(t.identifier.clone());
             report.taken += 1;
             let handed_before = report.handed_back;
@@ -819,8 +825,17 @@ mod tests {
         let reader = FakeReader { issue };
         let writer = FakeWriter { fail_at, ..FakeWriter::default() };
         let stations = FakeStations::new(replies);
-        let now = || 0;
-        let env = IntakeEnv { cfg: &cfg, trust: &trust, issues: &reader, writer: &writer, stations: &stations, faults: &NoFaults, now: &now, secrets, dry_run };
+        let env = IntakeEnv {
+            cfg: &cfg,
+            trust: &trust,
+            issues: &reader,
+            writer: &writer,
+            stations: &stations,
+            faults: &NoFaults,
+            interrupted: &|| false,
+            secrets,
+            dry_run,
+        };
         let end = triage_issue(&env, &taken(from));
         assert!(stations.plan_calls.borrow().is_empty(), "triage must not plan");
         let writes = writer.calls.borrow().clone();
@@ -1209,7 +1224,6 @@ mod tests {
         let writer = FakeWriter::default();
         let stations = FakeStations::planning(plans);
         let gate = FakeFaults::answering(faults);
-        let now = || 0;
         let env = IntakeEnv {
             cfg: &cfg,
             trust: &trust,
@@ -1217,7 +1231,7 @@ mod tests {
             writer: &writer,
             stations: &stations,
             faults: &gate,
-            now: &now,
+            interrupted: &|| false,
             secrets: &[],
             dry_run: false,
         };
@@ -1352,7 +1366,6 @@ mod tests {
             let reader = SeqReader::one(issue(vec![]));
             let writer = FakeWriter::default();
             let stations = FakeStations::planning(vec![plan_ok(&reply)]);
-            let now = || 0;
             let secrets = [secret.clone()];
             let env = IntakeEnv {
                 cfg: &cfg,
@@ -1361,7 +1374,7 @@ mod tests {
                 writer: &writer,
                 stations: &stations,
                 faults: &NoFaults,
-                now: &now,
+                interrupted: &|| false,
                 secrets: &secrets,
                 dry_run: false,
             };
@@ -1430,7 +1443,6 @@ mod tests {
             let writer = FakeWriter::default();
             let stations = FakeStations::planning(plans);
             let gate = FakeFaults::answering(faults);
-            let now = || 0;
             let secrets = [secret.clone()];
             let env = IntakeEnv {
                 cfg: &cfg,
@@ -1439,7 +1451,7 @@ mod tests {
                 writer: &writer,
                 stations: &stations,
                 faults: &gate,
-                now: &now,
+                interrupted: &|| false,
                 secrets: &secrets,
                 dry_run: false,
             };
@@ -1557,9 +1569,17 @@ mod tests {
         let reader = SeqReader::new(issues);
         let writer = FakeWriter::default();
         let stations = FakeStations { plans: RefCell::new(plans.into()), ..FakeStations::new(triage) };
-        let now = || 0;
-        let env =
-            IntakeEnv { cfg: &cfg, trust: &trust, issues: &reader, writer: &writer, stations: &stations, faults: &NoFaults, now: &now, secrets: &[], dry_run };
+        let env = IntakeEnv {
+            cfg: &cfg,
+            trust: &trust,
+            issues: &reader,
+            writer: &writer,
+            stations: &stations,
+            faults: &NoFaults,
+            interrupted: &|| false,
+            secrets: &[],
+            dry_run,
+        };
         let src = IntakeSources { queue: &queue, prs: &NoPrs, open: &NoPrs, elsewhere: &NoPrs };
         let report = intake_once(&env, &src, &IntakeOpts { max, dry_run });
         let writes = writer.calls.borrow().clone();
@@ -1708,6 +1728,34 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupt_stops_the_pass_between_issues_and_not_inside_one() {
+        let mut cfg = config(vec![crate::testutil::project("p", false)]);
+        cfg.caps_in_flight = 5;
+        let trust = Trust::new([TRUSTED.to_string()]);
+        let queue = FakeQueue::new(vec![vec![cand(1, "Todo", &[]), cand(2, "Todo", &[])]]);
+        let reader = SeqReader::new(vec![vec![named(1, &[], vec![])], vec![named(2, &[], vec![])]]);
+        let writer = FakeWriter::default();
+        let stations = FakeStations { plans: RefCell::new(vec![plan_ok(CODE)].into()), ..FakeStations::new(vec![Ran::Done(Some(feasible(Flow::Code)))]) };
+        // The "signal" arrives while the first issue is being written: that issue is finished, the second never started.
+        let stop = || !writer.calls.borrow().is_empty();
+        let env = IntakeEnv {
+            cfg: &cfg,
+            trust: &trust,
+            issues: &reader,
+            writer: &writer,
+            stations: &stations,
+            faults: &NoFaults,
+            interrupted: &stop,
+            secrets: &[],
+            dry_run: false,
+        };
+        let src = IntakeSources { queue: &queue, prs: &NoPrs, open: &NoPrs, elsewhere: &NoPrs };
+        let report = intake_once(&env, &src, &IntakeOpts { max: None, dry_run: false });
+        assert_eq!((report.taken, report.planned), (1, 1), "{report:?}");
+        assert!(writer.calls.borrow().iter().all(|w| w.contains("CLM-1")), "{:?}", writer.calls.borrow());
+    }
+
+    #[test]
     fn an_issue_that_fails_to_triage_is_not_taken_twice_in_one_pass() {
         let q = FakeQueue::new(vec![vec![cand(1, "Todo", &[])]]);
         let got = pass(q, vec![vec![named(1, &[], vec![])]], vec![Ran::Failed("limit".into())], vec![], None, false);
@@ -1844,7 +1892,7 @@ mod tests {
             writer: &writer,
             stations: &stations,
             faults: &NoFaults,
-            now: &now,
+            interrupted: &|| false,
             secrets: &[],
             dry_run: false,
         };

@@ -23,8 +23,6 @@ pub enum FaultsOutcome {
 }
 
 pub trait FaultsCheck {
-    // Nothing calls it until the intake command (Tasks 10 and 11) does; remove this then.
-    #[cfg_attr(not(test), expect(dead_code))]
     fn check(&self, plan: &str, browser: bool) -> FaultsOutcome;
 }
 

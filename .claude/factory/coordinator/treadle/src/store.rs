@@ -173,7 +173,6 @@ impl Store {
     }
 
     /// Records one intake pass; every pass is a row of its own. Returns the row's id.
-    #[cfg_attr(not(test), expect(dead_code))] // Task 10/11 record each pass.
     pub fn record_intake_pass(&self, p: &IntakePass) -> Result<i64, StoreError> {
         let stopped_on = p.stopped_on.as_ref().map(|s| s.chars().take(STOPPED_ON_LIMIT).collect::<String>());
         self.db.execute(
@@ -181,6 +180,15 @@ impl Store {
             params![p.started_at, p.ended_at, p.taken, p.planned, p.handed_back, stopped_on],
         )?;
         Ok(self.db.last_insert_rowid())
+    }
+
+    /// The most recent intake pass, if any.
+    pub fn last_intake_pass(&self) -> Result<Option<IntakePass>, StoreError> {
+        let mut stmt = self.db.prepare("SELECT started_at, ended_at, taken, planned, handed_back, stopped_on FROM intake_passes ORDER BY id DESC LIMIT 1")?;
+        let mut rows = stmt.query_map([], |r| {
+            Ok(IntakePass { started_at: r.get(0)?, ended_at: r.get(1)?, taken: r.get(2)?, planned: r.get(3)?, handed_back: r.get(4)?, stopped_on: r.get(5)? })
+        })?;
+        Ok(rows.next().transpose()?)
     }
 
     /// The stored intake passes, oldest first.
@@ -335,6 +343,18 @@ mod tests {
         let second = store.record_intake_pass(&none).unwrap();
         assert!(second > first);
         assert_eq!(store.intake_passes(), vec![pass(), none]);
+    }
+
+    #[test]
+    fn the_last_pass_is_the_newest_row_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        assert_eq!(store.last_intake_pass().unwrap(), None);
+        let first = pass();
+        store.record_intake_pass(&first).unwrap();
+        let second = IntakePass { taken: 9, ..pass() };
+        store.record_intake_pass(&second).unwrap();
+        assert_eq!(store.last_intake_pass().unwrap(), Some(second));
     }
 
     #[test]

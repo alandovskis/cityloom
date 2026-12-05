@@ -48,8 +48,6 @@ pub struct Pick {
 }
 
 /// Factory-queue's Room and Pick steps 1 to 5, over the read-only sources.
-// Nothing calls it until the intake command (a later task) does; remove this then.
-#[cfg_attr(not(test), expect(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn pick(
     cfg: &QueueConfig,

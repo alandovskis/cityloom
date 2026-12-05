@@ -8,7 +8,6 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// Holds the lock while it lives; dropping it closes the file, which frees it.
-#[cfg_attr(not(test), expect(dead_code))] // Task 10/11 take the lock around a pass.
 pub struct PassLock {
     _file: File,
 }
@@ -16,7 +15,6 @@ pub struct PassLock {
 /// Takes the lock on `path`, creating the file (mode 0600) when it is missing.
 /// `Ok(None)` means another process holds it, and only that: any other failure
 /// (a missing directory, no permission) is an `Err`, never "someone else has it".
-#[cfg_attr(not(test), expect(dead_code))] // Task 10/11 take the lock around a pass.
 pub fn try_lock(path: &Path) -> Result<Option<PassLock>, String> {
     // std opens with O_CLOEXEC, so a child spawned during a pass (sbx, gh, git)
     // does not inherit the descriptor and cannot keep the lock after the pass dies.

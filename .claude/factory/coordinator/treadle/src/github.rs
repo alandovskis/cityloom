@@ -117,8 +117,6 @@ impl<R: GhRunner> OpenPrs for GitHub<R> {
 }
 
 /// Whether a PR, of any author and any state, has the branch as its head.
-// Nothing calls it until the intake command (a later task) does; remove this then.
-#[cfg_attr(not(test), expect(dead_code))]
 pub trait BranchHasPr {
     fn has_pr(&self, branch: &str) -> Result<bool, SourceError>;
 }
@@ -132,21 +130,15 @@ impl<R: GhRunner> BranchHasPr for GitHub<R> {
 }
 
 /// The branches of `origin` that match a pattern.
-// Nothing calls it until the intake command (a later task) does; remove this then.
-#[cfg_attr(not(test), expect(dead_code))]
 pub trait Remote {
     fn heads(&self, pattern: &str) -> Result<Vec<String>, SourceError>;
 }
 
 /// The real git, run in a checkout of the repository.
-// Nothing calls it until the intake command (a later task) does; remove this then.
-#[cfg_attr(not(test), expect(dead_code))]
 pub struct OriginGit {
     dir: PathBuf,
 }
 
-// Nothing calls it until the intake command (a later task) does; remove this then.
-#[cfg_attr(not(test), expect(dead_code))]
 impl OriginGit {
     pub fn new(dir: PathBuf) -> OriginGit {
         OriginGit { dir }
@@ -178,16 +170,12 @@ impl Remote for OriginGit {
 }
 
 /// Work on an issue that someone else started: a worktree, or a branch on `origin` with a PR.
-// Nothing calls it until the intake command (a later task) does; remove this then.
-#[cfg_attr(not(test), expect(dead_code))]
 pub struct LocalWork<P: BranchHasPr, G: Remote> {
     worktrees: PathBuf,
     prs: P,
     remote: G,
 }
 
-// Nothing calls it until the intake command (a later task) does; remove this then.
-#[cfg_attr(not(test), expect(dead_code))]
 impl<P: BranchHasPr, G: Remote> LocalWork<P, G> {
     pub fn new(worktrees: PathBuf, prs: P, remote: G) -> LocalWork<P, G> {
         LocalWork { worktrees, prs, remote }

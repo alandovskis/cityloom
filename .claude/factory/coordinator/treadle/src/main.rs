@@ -25,6 +25,7 @@ mod testutil;
 mod triage_cmd;
 mod write;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -42,7 +43,8 @@ const USAGE: &str = "usage:
   treadle shadow compare <status.md> --config <treadle.toml> [--root <repository>]
   treadle deploy once [--apply] --config <treadle.toml> [--root <repository>]
   treadle station run triage <ISSUE> --config <treadle.toml> [--root <repository>]
-  treadle triage compare [--limit <N>] --config <treadle.toml> [--root <repository>]";
+  treadle triage compare [--limit <N>] --config <treadle.toml> [--root <repository>]
+  treadle intake once [--max <N>] [--dry-run] --config <treadle.toml> [--root <repository>]";
 
 /// The exit code of a station command that Ctrl-C or SIGTERM ended (128 + SIGINT, as a shell reports it).
 const EXIT_INTERRUPTED: u8 = 130;
@@ -50,6 +52,7 @@ const EXIT_INTERRUPTED: u8 = 130;
 /// The live site the deploy loop probes (`.claude/agents/deploy.md`, step 3).
 const SITE: &str = "https://cityloom.app";
 
+#[derive(Debug)]
 struct Args {
     status_file: Option<PathBuf>,
     config: PathBuf,
@@ -60,6 +63,8 @@ struct Args {
     apply: bool,
     /// `station run triage` or `triage compare`.
     triage: Option<triage_cmd::TriageCmd>,
+    /// `intake once`.
+    intake: Option<intake_pass::IntakeOpts>,
 }
 
 /// `station run triage <ISSUE>` and `triage compare [--limit N]`.
@@ -91,10 +96,36 @@ fn parse_triage(args: &[String]) -> Result<Args, String> {
         _ => return Err(format!("station run triage needs an issue identifier such as CLM-12\n{USAGE}")),
     };
     let config = config.ok_or_else(|| format!("--config is required\n{USAGE}"))?;
-    Ok(Args { status_file: None, config, root, deploy: false, apply: false, triage: Some(triage) })
+    Ok(Args { status_file: None, config, root, deploy: false, apply: false, triage: Some(triage), intake: None })
+}
+
+/// `intake once [--max N] [--dry-run]`.
+fn parse_intake(args: &[String]) -> Result<Args, String> {
+    if !matches!((args.first().map(String::as_str), args.get(1).map(String::as_str)), (Some("intake"), Some("once"))) {
+        return Err(USAGE.to_string());
+    }
+    let mut rest = args.iter().skip(2);
+    let (mut config, mut root, mut opts) = (None, PathBuf::from("."), intake_pass::IntakeOpts { max: None, dry_run: false });
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--config" => config = Some(PathBuf::from(rest.next().ok_or("--config needs a file")?)),
+            "--root" => root = PathBuf::from(rest.next().ok_or("--root needs a folder")?),
+            "--dry-run" => opts.dry_run = true,
+            "--max" => {
+                let n = rest.next().ok_or("--max needs a number")?;
+                opts.max = Some(n.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| format!("--max must be a whole number above 0, not {n}"))?);
+            }
+            other => return Err(format!("unexpected argument {other}\n{USAGE}")),
+        }
+    }
+    let config = config.ok_or_else(|| format!("--config is required\n{USAGE}"))?;
+    Ok(Args { status_file: None, config, root, deploy: false, apply: false, triage: None, intake: Some(opts) })
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
+    if args.first().map(String::as_str) == Some("intake") {
+        return parse_intake(args);
+    }
     if matches!(args.first().map(String::as_str), Some("station" | "triage")) {
         return parse_triage(args);
     }
@@ -123,7 +154,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         return Err(format!("compare needs a status file\n{USAGE}"));
     }
     let config = config.ok_or_else(|| format!("--config is required\n{USAGE}"))?;
-    Ok(Args { status_file, config, root, deploy, apply, triage: None })
+    Ok(Args { status_file, config, root, deploy, apply, triage: None, intake: None })
 }
 
 /// Runs one pass against the real sources. The token is read only once the
@@ -216,7 +247,7 @@ fn require_allowed_writer(linear: &linear::LinearClient, allowed_authors: &[Stri
     if Trust::new(allowed_authors.iter().cloned()).allows(&viewer) {
         return Ok(());
     }
-    Err(format!("--apply is refused: the Linear key belongs to user {viewer}, who is not in allowed_authors; Treadle's own records would not be trusted"))
+    Err(format!("refused: the Linear key belongs to user {viewer}, who is not in allowed_authors; Treadle's own records would not be trusted"))
 }
 
 fn run_deploy(args: &Args) -> Result<bool, String> {
@@ -278,8 +309,160 @@ fn run_triage(args: &Args, command: &triage_cmd::TriageCmd) -> Result<u8, String
     })
 }
 
+/// Why a pass may not run, or `Ok`. A live pass needs `owners.json` to give the intake loop to Treadle and
+/// `[intake] enabled = true`, so the skill and Treadle never both act; a dry run needs neither (it writes nothing).
+fn intake_refusal(root: &Path, cfg: &Config, dry_run: bool) -> Result<(), String> {
+    if dry_run {
+        return Ok(());
+    }
+    match config::owner(root, "intake")?.as_str() {
+        "treadle" => {}
+        owner => {
+            return Err(format!(
+                "the pass is refused: .claude/factory/owners.json gives the intake loop to \"{owner}\", not \"treadle\"; run with --dry-run, or change the owner at takeover"
+            ));
+        }
+    }
+    match cfg.intake() {
+        Ok(intake) if intake.enabled => Ok(()),
+        Ok(_) => Err("the pass is refused: [intake] enabled is not true in the configuration".to_string()),
+        Err(problems) => Err(format!("the pass is refused: the [intake] section has problems: {}", problems.join("; "))),
+    }
+}
+
+/// The intake lock sits beside the database.
+fn lock_path(db_path: &Path) -> PathBuf {
+    db_path.with_file_name("intake.lock")
+}
+
+/// Takes the pass lock. `None` (after saying so on `out`) means another pass holds it, which is no failure.
+fn pass_lock(path: &Path, out: &mut dyn Write) -> Result<Option<lock::PassLock>, String> {
+    let lock = lock::try_lock(path)?;
+    if lock.is_none() {
+        let _ = writeln!(out, "another pass is running");
+    }
+    Ok(lock)
+}
+
+/// Why the pass stopped short, as a fixed phrase for the `intake_passes` row (never an issue's text).
+fn stopped_on(report: &intake_pass::IntakeReport, interrupted: bool) -> Option<String> {
+    match (interrupted, report.errors.len()) {
+        (true, _) => Some("interrupted".to_string()),
+        (false, 0) => None,
+        (false, n) => Some(format!("{n} error{}", if n == 1 { "" } else { "s" })),
+    }
+}
+
+/// Stands in for the stations and the faults gate of a dry run, which calls neither.
+struct NoStation;
+
+impl intake_pass::Stations for NoStation {
+    fn triage(&self, _: &source::IssueText) -> intake_pass::Ran<Option<treadle_core::triage::TriageResult>> {
+        intake_pass::Ran::Failed("a dry run calls no station".to_string())
+    }
+    fn plan(&self, _: &source::IssueText, _: &intake_pass::TriageTexts, _: treadle_core::triage::Flow, _: Option<&str>) -> intake_pass::Ran<String> {
+        intake_pass::Ran::Failed("a dry run calls no station".to_string())
+    }
+}
+
+impl faults_gate::FaultsCheck for NoStation {
+    fn check(&self, _: &str, _: bool) -> faults_gate::FaultsOutcome {
+        faults_gate::FaultsOutcome::Unavailable("a dry run checks no plan".to_string())
+    }
+}
+
+/// `treadle intake once`: Ok(true) when the pass finished (or another one runs), Ok(false) when an error stopped
+/// it, Err for a refusal (configuration, owner, self-check, refresh, usage).
+fn run_intake(args: &Args, opts: &intake_pass::IntakeOpts) -> Result<bool, String> {
+    let cfg = config::load(&args.root, &args.config).map_err(|problems| problems.join("\n"))?;
+    intake_refusal(&args.root, &cfg, opts.dry_run)?;
+    let token = SecretString::from_file(&cfg.linear_token_file).map_err(|e| e.to_string())?;
+    let secrets = vec![token.expose().to_string()];
+    let linear = linear::LinearClient::new(linear::LINEAR_URL.to_string(), token).with_repo(cfg.repo.clone());
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0);
+    let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
+
+    // A dry run opens no database and takes no lock: it leaves nothing behind.
+    let store = open_store(&cfg.db_path, opts.dry_run)?;
+    let _lock = if opts.dry_run {
+        None
+    } else {
+        match pass_lock(&lock_path(&cfg.db_path), &mut out)? {
+            Some(lock) => Some(lock),
+            None => return Ok(true),
+        }
+    };
+
+    let sbx = sandbox::Sbx::new(sandbox::Process);
+    let (mut claude, mut gate) = (None, None);
+    if let Some(store) = &store {
+        let runner = station_config_refusal(&cfg).map_err(|(_, problems)| problems)?;
+        let intake = cfg.intake().map_err(|problems| problems.join("; "))?;
+        require_allowed_writer(&linear, &cfg.allowed_authors)?;
+        // Stations run sandboxes: an interrupt must end the running one and remove it, not leave Claude running.
+        sandbox::install_signal_handlers();
+        triage_cmd::prepare_host(runner, &sbx, &sandbox::Process, &now, &mut err)?;
+        claude = Some(intake_pass::ClaudeStations { cfg: &cfg, runner, root: &args.root, sandbox: &sbx, store, now: &now, secrets: &secrets });
+        gate = Some(faults_gate::GateFaults {
+            runner: &sandbox::Process,
+            clone: runner.source_repo.clone(),
+            tools_dir: intake.tools_dir.clone(),
+            scratch: cfg.db_path.with_file_name("intake-plans"),
+        });
+    }
+    let idle = NoStation;
+    let stations: &dyn intake_pass::Stations = claude.as_ref().map_or(&idle, |c| c);
+    let faults: &dyn faults_gate::FaultsCheck = gate.as_ref().map_or(&idle, |g| g);
+
+    let trust = Trust::new(cfg.allowed_authors.iter().cloned());
+    let env = intake_pass::IntakeEnv {
+        cfg: &cfg,
+        trust: &trust,
+        issues: &linear,
+        writer: &linear,
+        stations,
+        faults,
+        interrupted: &sandbox::interrupted,
+        secrets: &secrets,
+        dry_run: opts.dry_run,
+    };
+    let prs = github::GitHub::new(cfg.repo.clone(), github::Gh);
+    let work =
+        github::LocalWork::new(cfg.worktrees.clone(), github::GitHub::new(cfg.repo.clone(), github::Gh), github::OriginGit::new(cfg.main_checkout.clone()));
+    let sources = intake_pass::IntakeSources { queue: &linear, prs: &prs, open: &prs, elsewhere: &work };
+
+    let started_at = now();
+    let report = intake_pass::intake_once(&env, &sources, opts);
+    let ended_at = now();
+    let (text, mut ok) = intake_pass::render_report(&report, opts.dry_run);
+    let _ = write!(out, "{text}");
+    if let Some(store) = &store {
+        let row = store::IntakePass {
+            started_at,
+            ended_at,
+            taken: report.taken,
+            planned: report.planned,
+            handed_back: report.handed_back,
+            stopped_on: stopped_on(&report, sandbox::interrupted()),
+        };
+        match store.record_intake_pass(&row).and_then(|_| store.last_intake_pass()) {
+            Ok(last) => {
+                let _ = writeln!(out, "{}", status::last_intake_pass_line(last.as_ref()));
+            }
+            Err(e) => {
+                let _ = writeln!(err, "the pass could not be recorded: {e}");
+                ok = false;
+            }
+        }
+    }
+    Ok(ok)
+}
+
 fn run(args: &[String]) -> Result<bool, String> {
     let args = parse(args)?;
+    if let Some(opts) = &args.intake {
+        return run_intake(&args, opts);
+    }
     if let Some(command) = &args.triage {
         // Exit codes 0 and 1 are the commands' own; a refusal is the `Err` below (exit 2).
         return match run_triage(&args, command)? {
@@ -455,6 +638,109 @@ mod tests {
         // A failed step of an applied pass fails it too, and an empty plan says so.
         let (text, ok) = render_pass(&pass(vec![], &[], &["CLM-9: labelled failed: boom"]), false);
         assert!(!ok && text.contains("nothing to do") && text.contains("error: CLM-9: labelled failed: boom"), "{text}");
+    }
+
+    fn cfg_with_intake(enabled: bool) -> Config {
+        let mut cfg = testutil::config(vec![testutil::project("p1", false)]);
+        cfg.intake = Ok(config::IntakeConfig { enabled, tools_dir: PathBuf::from("/srv/tools") });
+        cfg
+    }
+
+    fn root_with_intake_owner(owner: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".claude/factory")).unwrap();
+        std::fs::write(dir.path().join(".claude/factory/owners.json"), format!(r#"{{"intake": "{owner}"}}"#)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn intake_once_parses_max_and_dry_run() {
+        let a = parse(&v(&["intake", "once", "--config", "t.toml"])).unwrap();
+        let o = a.intake.unwrap();
+        assert_eq!((o.max, o.dry_run, a.root), (None, false, PathBuf::from(".")));
+        let a = parse(&v(&["intake", "once", "--max", "3", "--dry-run", "--config", "t.toml", "--root", "r"])).unwrap();
+        let o = a.intake.unwrap();
+        assert_eq!((o.max, o.dry_run, a.root), (Some(3), true, PathBuf::from("r")));
+        assert!(parse(&v(&["intake", "--config", "t.toml"])).is_err());
+        assert!(parse(&v(&["intake", "once", "--bogus", "--config", "t.toml"])).is_err());
+        assert!(parse(&v(&["intake", "once"])).unwrap_err().contains("--config is required"));
+    }
+
+    #[test]
+    fn max_zero_is_a_usage_error() {
+        for bad in ["0", "x", "-1", "2.5", ""] {
+            let e = parse(&v(&["intake", "once", "--max", bad, "--config", "t.toml"])).unwrap_err();
+            assert!(e.contains("--max must be a whole number above 0"), "{bad}: {e}");
+        }
+        assert!(parse(&v(&["intake", "once", "--max"])).is_err());
+    }
+
+    #[test]
+    fn a_live_pass_is_refused_when_owners_json_does_not_give_intake_to_treadle() {
+        let skill = root_with_intake_owner("skill");
+        let e = intake_refusal(skill.path(), &cfg_with_intake(true), false).unwrap_err();
+        assert!(e.contains("owners.json") && e.contains("\"skill\"") && e.contains("intake"), "{e}");
+        assert_eq!(intake_refusal(root_with_intake_owner("treadle").path(), &cfg_with_intake(true), false), Ok(()));
+    }
+
+    #[test]
+    fn a_live_pass_is_refused_when_intake_is_not_enabled() {
+        let treadle = root_with_intake_owner("treadle");
+        let e = intake_refusal(treadle.path(), &cfg_with_intake(false), false).unwrap_err();
+        assert!(e.contains("[intake] enabled"), "{e}");
+        // A missing or bad [intake] section is refused with its problems, not read as "off".
+        let missing = testutil::config(vec![]);
+        let e = intake_refusal(treadle.path(), &missing, false).unwrap_err();
+        assert!(e.contains("[intake]"), "{e}");
+    }
+
+    #[test]
+    fn a_dry_run_needs_neither_and_leaves_no_database_or_lock_behind() {
+        // No owners.json at all, and intake not enabled.
+        let none = root_with_owner(None);
+        assert_eq!(intake_refusal(none.path(), &cfg_with_intake(false), true), Ok(()));
+        assert_eq!(intake_refusal(none.path(), &testutil::config(vec![]), true), Ok(()));
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state").join("treadle.db");
+        assert!(open_store(&db, true).unwrap().is_none());
+        assert!(!dir.path().join("state").exists());
+        assert_eq!(lock_path(&db), dir.path().join("state").join("intake.lock"));
+    }
+
+    #[test]
+    fn an_unreadable_owners_file_is_exit_2() {
+        let none = root_with_owner(None);
+        let e = intake_refusal(none.path(), &cfg_with_intake(true), false).unwrap_err();
+        assert!(e.contains("cannot be read"), "{e}");
+        // `main` turns every Err of `run` into exit 2.
+        let bad = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(bad.path().join(".claude/factory")).unwrap();
+        std::fs::write(bad.path().join(".claude/factory/owners.json"), "{not json").unwrap();
+        assert!(intake_refusal(bad.path(), &cfg_with_intake(true), false).unwrap_err().contains("not valid JSON"));
+    }
+
+    #[test]
+    fn a_held_lock_is_exit_0_with_the_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("intake.lock");
+        let mut out = Vec::new();
+        let held = pass_lock(&path, &mut out).unwrap();
+        assert!(held.is_some() && out.is_empty());
+        let mut out = Vec::new();
+        assert!(pass_lock(&path, &mut out).unwrap().is_none());
+        assert_eq!(String::from_utf8(out).unwrap(), "another pass is running\n");
+        // A lock that cannot be opened at all is an error, not "someone else has it".
+        assert!(pass_lock(&dir.path().join("missing").join("intake.lock"), &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn a_pass_stopped_early_says_why_in_a_fixed_phrase() {
+        let clean = intake_pass::IntakeReport::default();
+        assert_eq!(stopped_on(&clean, false), None);
+        assert_eq!(stopped_on(&clean, true).as_deref(), Some("interrupted"));
+        let failed = intake_pass::IntakeReport { errors: vec!["CLM-1: secret detail".into(), "x".into()], ..clean };
+        assert_eq!(stopped_on(&failed, false).as_deref(), Some("2 errors"));
+        assert_eq!(stopped_on(&failed, true).as_deref(), Some("interrupted"));
     }
 
     #[test]

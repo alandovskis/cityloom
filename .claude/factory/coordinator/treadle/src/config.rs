@@ -50,8 +50,6 @@ impl Config {
     }
 
     /// The `[intake]` settings, or one problem per missing or bad key.
-    // Nothing calls it until the intake command (a later task) does; remove this then.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn intake(&self) -> Result<&IntakeConfig, &[String]> {
         self.intake.as_ref().map_err(Vec::as_slice)
     }
