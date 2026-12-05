@@ -633,7 +633,7 @@ fn merge_pass_once<R: github::GhRunner>(
         worktree: lexically_normal(&merge.integration_dir),
         scratch: scratch.0.clone(),
         repo: &cfg.repo,
-        now,
+        clock: deps.now,
         sleep: deps.sleep,
         test_timeout: std::time::Duration::from_secs(u64::from(merge.test_timeout_minutes) * 60),
         db_path: cfg.db_path.clone(),

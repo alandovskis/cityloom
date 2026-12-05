@@ -1074,7 +1074,8 @@ pub struct RealIntegrate<'a> {
     pub worktree: PathBuf,
     pub scratch: PathBuf,
     pub repo: &'a str,
-    pub now: i64,
+    /// Read each time the run needs the time.
+    pub clock: &'a dyn Fn() -> i64,
     pub sleep: &'a dyn Fn(Duration),
     pub test_timeout: Duration,
     pub db_path: PathBuf,
@@ -1095,7 +1096,7 @@ impl IntegrateRunner for RealIntegrate<'_> {
             (Ok(log), Ok(work)) => (log, work),
             (Err(e), _) | (_, Err(e)) => return stopped(format!("the database cannot be opened: {e}")),
         };
-        let rerun = StoreRerun { store: &log, now: self.now };
+        let rerun = StoreRerun { store: &log, clock: self.clock };
         let env = Env {
             shell: self.shell,
             gh: self.gh,
@@ -1103,7 +1104,7 @@ impl IntegrateRunner for RealIntegrate<'_> {
             main_dir: self.main_dir.clone(),
             worktree: self.worktree.clone(),
             scratch: self.scratch.clone(),
-            now: self.now,
+            clock: self.clock,
             sleep: self.sleep,
             repo: self.repo,
             approved: &approved,
@@ -2038,7 +2039,7 @@ mod tests {
             worktree: PathBuf::from("/w"),
             scratch: PathBuf::from("/s"),
             repo: "o/r",
-            now: 1,
+            clock: &|| 1,
             sleep,
             test_timeout: Duration::from_secs(1),
             db_path: db,

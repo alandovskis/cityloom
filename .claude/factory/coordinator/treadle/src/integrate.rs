@@ -130,8 +130,9 @@ pub struct Env<'a> {
     /// A private directory (see `private_scratch`) for the PR bodies `batch.py level` reads, the
     /// integration PR's body and the logs. Nothing in it is at a path another user can guess.
     pub scratch: PathBuf,
-    /// Seconds since the epoch; the batch's stamp is made from it, and CI patience is counted to it.
-    pub now: i64,
+    /// Seconds since the epoch, read when it is used: a step may have run for hours since the pass began, so
+    /// the batch's stamp, CI patience and the times the store keeps are never from the pass's start.
+    pub clock: &'a dyn Fn() -> i64,
     pub sleep: &'a dyn Fn(Duration),
     /// `owner/name`.
     pub repo: &'a str,
@@ -301,6 +302,11 @@ fn shown(text: &str) -> String {
 }
 
 impl Env<'_> {
+    /// The time now.
+    fn now(&self) -> i64 {
+        (self.clock)()
+    }
+
     fn git(&self, dir: &Path, args: &[&str], timeout: Duration) -> CmdOut {
         if let Some(bad) = args.iter().find(|a| FORBIDDEN_VERBS.contains(a)) {
             return CmdOut { stdout: String::new(), stderr: format!("treadle never runs git {bad}"), status: None };
@@ -500,7 +506,7 @@ pub fn build_batch(env: &Env, approved: &[ApprovedPr]) -> Result<Batch, Stop> {
             (env.sleep)(MINUTE);
         }
         env.fetch_origin().map_err(|e| early("step 2.2", e))?;
-        stamp = stamp_of(env.now + (attempt as i64) * MINUTE.as_secs() as i64);
+        stamp = stamp_of(env.now() + (attempt as i64) * MINUTE.as_secs() as i64);
         let out = env.git(m, &["worktree", "add", &w.to_string_lossy(), "-b", &format!("integration/{stamp}"), "origin/main"], GIT_TIMEOUT);
         match out.status {
             Some(0) => {
@@ -676,7 +682,8 @@ pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 /// The re-run of a batch kept in the store: the lineage of `pr`, begun at `now` when it has none.
 pub struct StoreRerun<'a> {
     pub store: &'a crate::store::Store,
-    pub now: i64,
+    /// Read when the re-run is noted.
+    pub clock: &'a dyn Fn() -> i64,
 }
 
 impl RerunLog for StoreRerun<'_> {
@@ -690,8 +697,9 @@ impl RerunLog for StoreRerun<'_> {
     }
     fn note(&self, pr: u64) -> Result<(), String> {
         let failed = |e: crate::store::StoreError| format!("the re-run of #{pr} cannot be recorded: {e}");
-        self.store.begin_lineage(pr, self.now).map_err(failed)?;
-        match self.store.note_rerun(pr, self.now).map_err(failed)? {
+        let now = (self.clock)();
+        self.store.begin_lineage(pr, now).map_err(failed)?;
+        match self.store.note_rerun(pr, now).map_err(failed)? {
             true => Ok(()),
             false => Err(format!("the re-run of #{pr} cannot be recorded: it is in no lineage")),
         }
@@ -965,7 +973,7 @@ pub fn open_pr(env: &Env, b: &Batch, _tip: &Tip) -> Result<u64, Stop> {
 }
 
 fn elapsed_minutes(env: &Env, since: i64, waited: Duration) -> u32 {
-    let secs = (env.now + waited.as_secs() as i64 - since).max(0);
+    let secs = (env.now() + waited.as_secs() as i64 - since).max(0);
     u32::try_from(secs / 60).unwrap_or(u32::MAX)
 }
 
@@ -1785,14 +1793,14 @@ fn launch(env: &Env, prs: &[ApprovedPr], carried: Vec<LeftOut>, store: &mut Stor
     let lineage_stop = |why: String| Progress::Stopped(c.stop("step 5.9, lineage", why, c.open_state(pr, &tip.0)));
     let mut fresh;
     let lineage: &mut Lineage = match born {
-        Born::Rebuilt { lineage, old } => match store.note_rebuild(old, pr, env.now) {
+        Born::Rebuilt { lineage, old } => match store.note_rebuild(old, pr, env.now()) {
             Ok(count) => {
                 lineage.rebuilds = count;
                 lineage
             }
             Err(e) => return lineage_stop(format!("the rebuild of #{old} as #{pr} cannot be recorded: {e}")),
         },
-        Born::Fresh => match lineage_of(store, pr, env.now) {
+        Born::Fresh => match lineage_of(store, pr, env.now()) {
             Ok(l) => {
                 fresh = l;
                 &mut fresh
@@ -1801,7 +1809,7 @@ fn launch(env: &Env, prs: &[ApprovedPr], carried: Vec<LeftOut>, store: &mut Stor
         },
     };
     // The PR was opened just now: its creation is the start of CI patience.
-    match wait_ci(env, &b, pr, &tip.0, env.now) {
+    match wait_ci(env, &b, pr, &tip.0, env.now()) {
         Progress::Rebuild { drop } => {
             let old = OpenBatch { pr, stamp: b.stamp.clone(), included: b.included.clone(), left_out: b.left_out.clone() };
             rebuild_tracked(env, lineage, &old, drop, store, track)
@@ -1934,7 +1942,7 @@ pub fn run_dispatch(env: &Env, store: &mut Store, d: Dispatch) -> Progress {
         Dispatch::Resume { number, approved } => {
             let progress = match resume_tracked(env, number, &approved, &mut track) {
                 // The lineage is looked up (or begun) only now: the PR has proved to be the factory's own.
-                Progress::Rebuild { drop } => match (lineage_of(store, number, env.now), track.open.clone()) {
+                Progress::Rebuild { drop } => match (lineage_of(store, number, env.now()), track.open.clone()) {
                     (Ok(mut lineage), Some(old)) => rebuild_tracked(env, &mut lineage, &old, drop, store, &mut track),
                     (Err(e), _) => Progress::Stopped(Stop {
                         step: "Resume".to_string(),
@@ -1955,7 +1963,7 @@ pub fn run_dispatch(env: &Env, store: &mut Store, d: Dispatch) -> Progress {
     match progress {
         Progress::Stopped(mut stop) => {
             let pr = track.open.as_ref().map(|o| o.pr).or(guess);
-            if let Some(note) = note_stop(store, &stop, pr, track.tip.as_deref(), env.now) {
+            if let Some(note) = note_stop(store, &stop, pr, track.tip.as_deref(), env.now()) {
                 stop.state_left = format!("{}; {note}", stop.state_left);
             }
             Progress::Stopped(stop)
@@ -2168,6 +2176,10 @@ mod tests {
     }
 
     fn run_with(prs: &[ApprovedPr], gh: FakeGh, shell: Sim) -> Run {
+        run_with_clock(prs, gh, shell, || NOW)
+    }
+
+    fn run_with_clock(prs: &[ApprovedPr], gh: FakeGh, shell: Sim, clock: impl Fn() -> i64) -> Run {
         let dir = tempfile::tempdir().unwrap();
         let batch = BatchPy { shell: &shell, factory_dir: PathBuf::from("/m/.claude/factory") };
         let slept = RefCell::new(Vec::new());
@@ -2180,7 +2192,7 @@ mod tests {
             main_dir: PathBuf::from("/m"),
             worktree: PathBuf::from(W),
             scratch: dir.path().to_path_buf(),
-            now: NOW,
+            clock: &clock,
             sleep: &sleep,
             repo: REPO,
             approved: prs,
@@ -2805,6 +2817,8 @@ mod tests {
         rerun_at: Option<i64>,
         approved: Vec<ApprovedPr>,
         over: Over,
+        /// The clock of the run: a test advances it from `over`, as time passes during a long step.
+        clock: Rc<Cell<i64>>,
     }
 
     fn setup(b: Batch) -> Setup {
@@ -2817,7 +2831,7 @@ mod tests {
         for i in &b.included {
             gh.branches.insert(i.pr, Seq::new(vec![merged_branch(i.head.as_bytes()[0] as char, &format!("alex/pr-{}", i.pr))]));
         }
-        Setup { b, gh, rerun_used: false, rerun_at: None, approved, over: Box::new(|_| None) }
+        Setup { b, gh, rerun_used: false, rerun_at: None, approved, over: Box::new(|_| None), clock: Rc::new(Cell::new(NOW)) }
     }
 
     impl Setup {
@@ -2827,7 +2841,8 @@ mod tests {
         }
 
         fn go<T>(self, f: impl FnOnce(&Env, &Batch) -> T) -> Out<T> {
-            let Setup { b, gh, rerun_used, rerun_at, approved, over } = self;
+            let Setup { b, gh, rerun_used, rerun_at, approved, over, clock } = self;
+            let clock_now = move || clock.get();
             let batch_for_defaults = b.clone();
             let shell = sim(move |l| over(l).or_else(|| flow_defaults(l, &batch_for_defaults)));
             let dir = tempfile::tempdir().unwrap();
@@ -2843,7 +2858,7 @@ mod tests {
                 main_dir: PathBuf::from("/m"),
                 worktree: PathBuf::from(W),
                 scratch: scratch.clone(),
-                now: NOW,
+                clock: &clock_now,
                 sleep: &sleep,
                 repo: REPO,
                 approved: &approved,
@@ -3636,11 +3651,39 @@ mod tests {
     fn the_store_remembers_the_one_rerun_of_a_lineage() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(&dir.path().join("t.db")).unwrap();
-        let log = StoreRerun { store: &store, now: NOW };
+        let log = StoreRerun { store: &store, clock: &|| NOW };
         assert_eq!(log.used(B), Ok(false));
         log.note(B).unwrap();
         assert_eq!(log.used(B), Ok(true));
         assert_eq!(log.used(B + 1), Ok(false));
+        // The re-run is stamped when it is noted, not when the pass began.
+        let later = Cell::new(NOW);
+        let log = StoreRerun { store: &store, clock: &|| later.get() };
+        later.set(NOW + 3 * 3600);
+        log.note(B + 2).unwrap();
+        assert_eq!(log.at(B + 2), Ok(Some(NOW + 3 * 3600)));
+    }
+
+    #[test]
+    fn patience_and_the_stamp_use_the_clock_when_they_are_read() {
+        // `just test` ran for hours before the checks were first read: 121 minutes since the PR was made.
+        let late = |s: Setup| {
+            let clock = s.clock.clone();
+            s.over(move |l| {
+                if l.contains("diff --name-only") {
+                    clock.set(NOW + 121 * 60);
+                }
+                None
+            })
+        };
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.checks = Seq::new(vec![Ok((vec![check("pending", "CI", 76), check("pass", "SonarCloud analysis", 77)], String::new()))]);
+        let r = late(s).go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        assert_eq!(stopped(&r.result).step, "step 6, Stop at CI", "{:?}", r.result);
+        // The batch's stamp is the time its branch is made, read then: the clock says one minute later.
+        let prs = [approved(7, 'a', None)];
+        let r = run_with_clock(&prs, gh_for(&prs), sim(|_| None), || NOW + 60);
+        assert!(r.calls.iter().any(|c| c.contains("-b integration/20261205-1001")), "{:?}", r.calls);
     }
 
     // Fix round 1
