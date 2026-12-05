@@ -103,9 +103,70 @@ impl Loader {
     /// answered; a tile that cannot be had or read is left out of what is given, and nothing is then kept; with no
     /// index, or a place no tile holds, the context is empty.
     pub fn context(&self, store: &CityStore, done: impl FnOnce(Vec<Vec<[f64; 2]>>) + 'static) {
-        let _ = (store, done);
-        todo!()
+        if let Some(kept) = store.context() {
+            return done(kept);
+        }
+        if !store.has_network() {
+            return done(Vec::new());
+        }
+        let (fetcher, store) = (self.ports.fetcher.clone(), store.clone());
+        self.ports.fetcher.fetch(
+            tiles::INDEX_URL,
+            None,
+            Box::new(move |index| {
+                let Ok(Ok(index)) = index.map(|body| tiles::Index::parse(&body)) else { return done(Vec::new()) };
+                let urls = index.tiles_touching(store.area().bounds());
+                if urls.is_empty() {
+                    return done(Vec::new());
+                }
+                let answers: Rc<RefCell<Vec<Option<Fetched>>>> = Rc::new(RefCell::new(vec![None; urls.len()]));
+                let done = Rc::new(RefCell::new(Some(done)));
+                for (i, url) in urls.iter().enumerate() {
+                    let (answers, done, store) = (answers.clone(), done.clone(), store.clone());
+                    fetcher.fetch(
+                        url,
+                        None,
+                        Box::new(move |fetched| {
+                            let all = {
+                                let mut answers = answers.borrow_mut();
+                                answers[i] = Some(fetched);
+                                if answers.iter().any(Option::is_none) {
+                                    return;
+                                }
+                                answers.drain(..).flatten().collect::<Vec<_>>()
+                            };
+                            let Some(done) = done.borrow_mut().take() else { return };
+                            let (lines, whole) = around(all, &store.area().bounds().frame());
+                            if whole {
+                                // whether it is kept or not, it is drawn
+                                store.keep_context(&lines, store.checksum().as_deref());
+                            }
+                            done(lines);
+                        }),
+                    );
+                }
+            }),
+        );
     }
+}
+
+/// The roads of the tiles fetched, merged by id, outside `rect`, and whether every tile was in them: a tile that could
+/// not be had, or read, or whose frame is not the first one's, is left out.
+fn around(fetched: Vec<Fetched>, rect: &cityloom_model::Frame) -> (Vec<Vec<[f64; 2]>>, bool) {
+    let mut merged: Option<NetworkTile> = None;
+    let mut whole = true;
+    for fetched in fetched {
+        let Some(tile) = fetched.ok().and_then(|bytes| serde_json::from_slice::<NetworkTile>(&bytes).ok()) else {
+            whole = false;
+            continue;
+        };
+        match &mut merged {
+            None => merged = Some(tile),
+            Some(m) if m.frame != tile.frame => whole = false,
+            Some(m) => m.network.absorb(&tile.network),
+        }
+    }
+    (merged.map_or_else(Vec::new, |m| m.network.lines_outside(&m.frame, rect)), whole)
 }
 
 /// Reads the tiles fetched from `urls`, merges them by id, and keeps what lies in the area's box with `checksum`.
@@ -126,7 +187,12 @@ fn keep(urls: &[String], fetched: Vec<Fetched>, area: &Area, store: &CityStore, 
     if network.roads.is_empty() {
         return Err(Said::new("place-no-streets").with("area", label(area)));
     }
-    if store.keep_network_from(&network, checksum) { Ok(()) } else { Err(Said::new("place-roads-not-kept")) }
+    if !store.keep_network_from(&network, checksum) {
+        return Err(Said::new("place-roads-not-kept"));
+    }
+    // the roads around the place, for the map; the roads are kept whether or not these are
+    store.keep_context(&tile.network.lines_outside(&tile.frame, &area.bounds().frame()), checksum);
+    Ok(())
 }
 
 /// What an area is called in a message: its name, or where it is when it has none. Data, not words of the app.
