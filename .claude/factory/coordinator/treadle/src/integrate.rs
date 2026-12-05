@@ -4395,6 +4395,56 @@ mod tests {
         assert_eq!((lineage.first_pr, lineage.rebuilds), (B, 0));
     }
 
+    #[test]
+    fn a_whole_batch_pass_to_merge_and_close_runs_no_forbidden_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let s = setup(batch(Some("0.38.0")));
+        let list = s.approved.clone();
+        let n = Rc::new(Cell::new(0));
+        let r = s
+            .over(move |l| {
+                (l == format!("git -C {W} rev-parse HEAD")).then(|| {
+                    n.set(n.get() + 1);
+                    Recorder::ok(&format!("{}\n", if n.get() == 1 { START } else { TIP }))
+                })
+            })
+            .go(|env, _| run_dispatch(env, &mut store, Dispatch::Batch(list)));
+        let Progress::Merged(m) = &r.result else { panic!("{:?}", r.result) };
+        // Every command of the pass, from the worktree to the closing of the included PRs.
+        assert_eq!((m.pr, r.merges()), (B, 1));
+        assert!(r.cmds.len() > 40, "{}", r.cmds.len());
+        let (mut pushes, mut merges) = (0, 0);
+        for cmd in &r.cmds {
+            let words = || cmd.args.iter().map(String::as_str);
+            for banned in ["--admin", "--auto", "--squash", "--rebase"] {
+                assert!(!words().any(|a| a == banned), "{cmd:?}");
+            }
+            if cmd.program == "git" && words().any(|a| a == "push") {
+                pushes += 1;
+                // Never forced, and never to main: the integration branch, or the deletion of an included PR's branch.
+                assert!(
+                    !words().any(|a| a == "--force" || a == "--force-with-lease" || a == "-f" || a.starts_with('+') || a.starts_with("--force")),
+                    "{cmd:?}"
+                );
+                assert!(
+                    !words().any(|a| matches!(a, "main" | "master") || a.ends_with(":main") || a.ends_with("/main") || a.ends_with(":refs/heads/main")),
+                    "{cmd:?}"
+                );
+                assert!(
+                    words().any(|a| a == format!("HEAD:refs/heads/integration/{STAMP}")) || words().any(|a| a == "--delete"),
+                    "a push that is neither the integration branch nor a deletion: {cmd:?}"
+                );
+            }
+            if cmd.program == "gh" && cmd.args.starts_with(&["pr".to_string(), "merge".to_string()]) {
+                merges += 1;
+                assert!(cmd.env_remove.contains(&"GH_TOKEN".to_string()) && cmd.env_remove.contains(&"GITHUB_TOKEN".to_string()), "{cmd:?}");
+                assert!(cmd.env.is_empty(), "{cmd:?}");
+            }
+        }
+        assert!(pushes >= 1 && merges == 1, "{pushes} pushes, {merges} merges");
+    }
+
     // ---- Fix round 1 ----------------------------------------------------------------------------
 
     #[test]
