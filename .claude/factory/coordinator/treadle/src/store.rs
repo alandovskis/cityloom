@@ -4,7 +4,7 @@
 use std::fmt;
 use std::path::Path;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use treadle_core::facts::IssueKey;
 use treadle_core::place::{Loop, Place};
 
@@ -290,13 +290,17 @@ impl Store {
     }
 
     /// Counts one rebuild against `old_pr`'s lineage and joins `new_pr` to it; returns the count now.
-    /// The store only counts: the cap is the caller's rule. A lineage the store has lost (`old_pr`
+    /// Replaying a pair already recorded returns the count without counting again. The store only counts: the cap is the caller's rule. A lineage the store has lost (`old_pr`
     /// unknown) starts again at `old_pr`, as the spec's lost-database case says.
     #[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
     pub fn note_rebuild(&mut self, old_pr: u64, new_pr: u64, now: i64) -> Result<u32, StoreError> {
         let (old_sql, new_sql) = (pr_to_sql(old_pr)?, pr_to_sql(new_pr)?);
-        let tx = self.db.transaction()?;
+        // Immediate: the read below is followed by writes, and a deferred transaction that lost the race to another
+        // writer fails with SQLITE_BUSY_SNAPSHOT, which `busy_timeout` does not retry.
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let lineage = match lineage_of(&tx, old_pr)? {
+            // A replay: `new_pr` already joined this lineage, so it is not counted again.
+            Some(l) if lineage_of(&tx, new_pr)?.is_some_and(|n| n.first_pr == l.first_pr) => return Ok(l.rebuilds),
             Some(l) => l,
             None => {
                 tx.execute("INSERT INTO merge_batches (pr, first_pr, rebuilds, began_at, rerun_used) VALUES (?1, ?1, 0, ?2, 0)", params![old_sql, now])?;
@@ -450,20 +454,20 @@ impl Store {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
 /// A PR number as SQLite stores it (rusqlite has no `u64`).
+#[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
 fn pr_to_sql(pr: u64) -> Result<i64, StoreError> {
     i64::try_from(pr).map_err(|_| StoreError(format!("PR number {pr} is out of range")))
 }
 
-#[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
 /// A stored PR number back to what the code uses.
+#[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
 fn pr_from_sql(n: i64) -> rusqlite::Result<u64> {
     u64::try_from(n).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, Box::new(e)))
 }
 
-#[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
 /// The lineage `pr` is in, read on a connection or inside a transaction.
+#[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
 fn lineage_of(db: &Connection, pr: u64) -> Result<Option<Lineage>, StoreError> {
     let mut stmt = db.prepare("SELECT first_pr, rebuilds, began_at, rerun_used FROM merge_batches WHERE pr = ?1")?;
     let mut rows = stmt.query_map(params![pr_to_sql(pr)?], |r| {
@@ -756,5 +760,53 @@ mod tests {
         assert_eq!(store.open_stop().unwrap().unwrap().reason, "é".repeat(200));
         store.record_merge_pass(&MergePass { stopped_on: Some("é".repeat(500)), ..merge_pass() }).unwrap();
         assert_eq!(store.last_merge_pass().unwrap().unwrap().stopped_on, Some("é".repeat(200)));
+    }
+
+    #[test]
+    fn a_rebuild_waits_for_another_connections_write_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let mut b = Store::open(&path).unwrap();
+        b.begin_lineage(10, 100).unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let other = path.clone();
+        let a = std::thread::spawn(move || {
+            let mut a = Store::open(&other).unwrap();
+            let tx = a.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            tx.execute("INSERT INTO merge_batches (pr, first_pr, rebuilds, began_at, rerun_used) VALUES (500, 500, 0, 1, 0)", []).unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            tx.commit().unwrap();
+        });
+        held_rx.recv().unwrap();
+        // A deferred transaction would read, then fail at once on its first write; an immediate one waits its turn.
+        assert_eq!(b.note_rebuild(10, 11, 200).unwrap(), 1);
+        a.join().unwrap();
+        assert_eq!(b.lineage_for(500).unwrap().unwrap().first_pr, 500);
+    }
+
+    #[test]
+    fn replaying_a_rebuild_does_not_count_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("t.db")).unwrap();
+        store.begin_lineage(10, 100).unwrap();
+        assert_eq!(store.note_rebuild(10, 11, 200).unwrap(), 1);
+        assert_eq!(store.note_rebuild(10, 11, 300).unwrap(), 1);
+        assert_eq!(store.note_rebuild(11, 11, 400).unwrap(), 1);
+        assert_eq!(store.note_rebuild(11, 12, 500).unwrap(), 2);
+        assert_eq!(store.lineage_for(10).unwrap().unwrap().rebuilds, 2);
+    }
+
+    #[test]
+    fn a_second_open_stop_is_refused_across_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let a = Store::open(&path).unwrap();
+        let b = Store::open(&path).unwrap();
+        let id = a.record_stop(&stop(100)).unwrap();
+        assert!(b.record_stop(&stop(150)).is_err());
+        assert_eq!(b.open_stop().unwrap().unwrap().id, id);
+        assert!(b.clear_stop(200).unwrap());
+        assert!(a.record_stop(&stop(300)).is_ok());
     }
 }
