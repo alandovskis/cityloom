@@ -1,5 +1,6 @@
 //! The core of Treadle, the software factory's coordinator.
 
+pub mod approval;
 pub mod claude;
 pub mod deploy;
 pub mod facts;
