@@ -9,7 +9,6 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::process::{Command, Output};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -20,7 +19,12 @@ use treadle_core::merge_plan::{ClosedBatch, MergedBatch, OpenIntegration, parse_
 
 use crate::github::GhRunner;
 use crate::integrate::{IGh, IntegrationPr, MergeRead, PrBranch};
+use crate::shell::{Cmd, CmdOut, RealShell, Shell};
 use crate::source::{SourceError, with_retries};
+
+/// The limit of a git read, and of a fetch.
+const GIT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// A `--limit` listing that returns this many may have been cut off.
 const LIST_LIMIT: usize = 200;
@@ -79,6 +83,8 @@ pub struct MergeReads<R: GhRunner> {
     /// The closed PRs of the base branch, read once: a `MergeReads` serves one pass, so the list
     /// is never older than the pass that made it.
     closed: RefCell<Option<Vec<Value>>>,
+    /// Runs git, with a time limit on each command.
+    shell: Box<dyn Shell>,
 }
 
 impl<R: GhRunner> MergeReads<R> {
@@ -91,7 +97,14 @@ impl<R: GhRunner> MergeReads<R> {
             _ => return Err(SourceError::Malformed(format!("not a repository `owner/name`: {repo:?}"))),
         }
         check_branch(&base)?;
-        Ok(MergeReads { repo, base, runner, main_dir, closed: RefCell::new(None) })
+        Ok(MergeReads { repo, base, runner, main_dir, closed: RefCell::new(None), shell: Box::new(RealShell { interrupted: crate::sandbox::interrupted }) })
+    }
+
+    /// Runs git through another shell (the tests').
+    #[cfg(test)]
+    fn with_shell(mut self, shell: Box<dyn Shell>) -> MergeReads<R> {
+        self.shell = shell;
+        self
     }
 
     /// Runs `gh` on a read of the allowed kind; anything else is refused before it runs.
@@ -376,10 +389,10 @@ impl<R: GhRunner> MergeReads<R> {
             Ok(o) => o,
             Err(e) => return (None, e.to_string()),
         };
-        match output.status.code() {
+        match output.status {
             Some(0) => (Some(true), "ancestor 0".to_string()),
             Some(1) => (Some(false), "ancestor 1".to_string()),
-            other => (None, format!("ancestor {other:?}: {}", redact(String::from_utf8_lossy(&output.stderr).trim(), &[]))),
+            other => (None, format!("ancestor {other:?}: {}", redact(output.stderr.trim(), &[]))),
         }
     }
 
@@ -451,17 +464,31 @@ impl<R: GhRunner> MergeReads<R> {
     fn git(&self, args: &[String]) -> Result<String, SourceError> {
         with_retries(Duration::from_secs(1), || {
             let output = self.git_output(args)?;
-            if !output.status.success() {
-                return Err(SourceError::Command(format!("git {} failed: {}", args.join(" "), redact(String::from_utf8_lossy(&output.stderr).trim(), &[]))));
+            if output.status != Some(0) {
+                return Err(SourceError::Command(format!("git {} failed: {}", args.join(" "), redact(output.stderr.trim(), &[]))));
             }
-            String::from_utf8(output.stdout).map_err(|e| SourceError::Malformed(e.to_string()))
+            Ok(output.stdout)
         })
     }
 
-    /// The one place git is run, in the main checkout: only a verb of `GIT_VERBS` runs.
-    fn git_output(&self, args: &[String]) -> Result<Output, SourceError> {
+    /// The one place git is run, in the main checkout: only a verb of `GIT_VERBS` runs. A fetch has five minutes
+    /// and any other read one; a command that runs past its limit (or cannot be run) has no status and is an error.
+    fn git_output(&self, args: &[String]) -> Result<CmdOut, SourceError> {
         check_git(args)?;
-        Command::new("git").arg("-C").arg(&self.main_dir).args(args).output().map_err(|e| SourceError::Command(format!("git cannot be run: {e}")))
+        let timeout = if args.iter().any(|a| a == "fetch") { GIT_FETCH_TIMEOUT } else { GIT_READ_TIMEOUT };
+        let dir = self.main_dir.to_string_lossy();
+        let mut argv: Vec<&str> = vec!["-C", dir.as_ref()];
+        argv.extend(args.iter().map(String::as_str));
+        let out = self.shell.run(&Cmd::new("git", &argv, timeout));
+        if out.status.is_none() {
+            let said = redact(out.stderr.trim(), &[]);
+            return Err(SourceError::Command(format!(
+                "git {} timed out (after {} s), was interrupted or could not be run: {said}",
+                args.join(" "),
+                timeout.as_secs()
+            )));
+        }
+        Ok(out)
     }
 }
 
@@ -763,6 +790,7 @@ fn check_sha(sha: &str) -> Result<(), SourceError> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::process::Command;
     use treadle_core::approval::ReviewState;
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1467,6 +1495,33 @@ mod tests {
         assert!(r.gh(&["pr", "merge", "1"]).is_err());
         assert!(r.gh(&["api", "--method=POST", "repos/o/r/x"]).is_err());
         assert!(r.runner.calls.borrow().is_empty());
+    }
+
+    /// A shell the test keeps a hand on after `with_shell` took the box.
+    struct Shared(std::rc::Rc<crate::shell::Recorder>);
+
+    impl crate::shell::Shell for Shared {
+        fn run(&self, cmd: &crate::shell::Cmd) -> crate::shell::CmdOut {
+            self.0.run(cmd)
+        }
+    }
+
+    #[test]
+    fn a_git_read_has_a_limit_and_one_that_times_out_is_a_failed_read() {
+        let timed_out = || crate::shell::CmdOut { stdout: String::new(), stderr: String::new(), status: None };
+        let recorder = std::rc::Rc::new(crate::shell::Recorder::new(vec![timed_out(), timed_out(), timed_out()]));
+        let r = reads(Rec::new(|_| unreachable!())).with_shell(Box::new(Shared(recorder.clone())));
+        // A fetch has five minutes; the other reads a minute.
+        assert!(r.fetch_base().unwrap_err().to_string().contains("timed out"));
+        assert!(r.changed_files(&"a".repeat(40)).unwrap_err().to_string().contains("timed out"));
+        // A head that cannot be told from a timed-out check is unknown, never "not in main".
+        assert_eq!(r.head_in_main(7, &"a".repeat(40)), None);
+        let calls = recorder.calls.borrow();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls.iter().all(|c| c.program == "git"));
+        assert_eq!(calls[0].timeout, Duration::from_secs(300), "{:?}", calls[0]);
+        assert_eq!(calls[1].timeout, Duration::from_secs(60), "{:?}", calls[1]);
+        assert_eq!(calls[2].timeout, Duration::from_secs(300), "the fetch of head_in_main");
     }
 
     #[test]

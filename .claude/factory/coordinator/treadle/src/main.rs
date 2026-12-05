@@ -682,10 +682,12 @@ fn run_merge(args: &Args, command: MergeCmd) -> Result<bool, String> {
     let root = std::fs::canonicalize(&args.root).map_err(|e| format!("the repository {} cannot be found: {e}", args.root.display()))?;
     let cfg = config::load(&root, &args.config).map_err(|problems| problems.join("\n"))?;
     let now = || SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0);
+    // Every `gh` read and command goes through the one shell, so each has a time limit and an interrupt ends it.
+    let real_shell = shell::RealShell { interrupted: sandbox::interrupted };
     let deps = MergeDeps {
         linear_url: linear::LINEAR_URL,
-        gh: &|| github::Gh,
-        shell: &shell::RealShell { interrupted: sandbox::interrupted },
+        gh: &|| github::ShellGh { shell: &real_shell },
+        shell: &real_shell,
         install_handlers: &sandbox::install_signal_handlers,
         interrupted: &sandbox::interrupted,
         sleep: &std::thread::sleep,
