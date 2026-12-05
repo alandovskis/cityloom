@@ -648,10 +648,6 @@ pub fn build_batch(env: &Env, approved: &[ApprovedPr]) -> Result<Batch, Stop> {
 // ---- Steps 5 to 9 ----------------------------------------------------------------------------
 
 const GH_TIMEOUT: Duration = Duration::from_secs(120);
-/// `gh run watch` of `main`'s deploy (7.1): the one wait after 7.1's read. A cut-off is run again.
-const WATCH_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
-/// How many times 7.1 may watch a deploy before the run stops.
-const WATCHES: usize = 5;
 /// Step 9: at most 20 reads, 15 seconds apart, for each included PR.
 const CLOSE_READS: usize = 20;
 const CLOSE_WAIT: Duration = Duration::from_secs(15);
@@ -1160,13 +1156,12 @@ fn rerun_infra(c: &Ctx, pr: u64, tip: &str, infra: &[(u64, Vec<String>)], rerun_
     Progress::Waiting { pr, tip: tip.to_string() }
 }
 
-/// Steps 7 to 9, in order, with nothing waiting after 7.1 but `gh run watch` of `main`'s deploy.
+/// Steps 7 to 9, in order, with nothing waiting: `main`'s Postsubmit still running at 7.1 ends the pass as `Waiting`.
 /// `main` moving before the merge is a `Rebuild`; a merge that happened is `Merged`, whatever
 /// later read fails.
 pub fn merge_now(env: &Env, b: &Batch, pr: u64, tip: &str) -> Progress {
     let c = Ctx { env, b };
     let stop = |step: &str, why: String| Progress::Stopped(c.stop(step, why, c.open_state(pr, tip)));
-    let repo = env.repo;
     let m = &env.main_dir;
     if b.included.is_empty() {
         return stop("step 7", "the batch includes no PR".to_string());
@@ -1175,25 +1170,16 @@ pub fn merge_now(env: &Env, b: &Batch, pr: u64, tip: &str) -> Progress {
         if attempt > 0 {
             (env.sleep)(MINUTE);
         }
-        // 7.1 `main`'s last deploy.
-        let mut watches = 0;
-        loop {
-            let run = match env.gh.postsubmit_latest() {
-                Ok(run) => run,
-                Err(e) => return stop("step 7.1", format!("main's last Postsubmit run could not be read: {}", shown(&e))),
-            };
-            if run.status == "completed" && run.conclusion.as_deref() == Some("success") {
-                break;
-            }
-            if run.status != "completed" {
-                if watches == WATCHES {
-                    return stop("step 7.1", format!("main's deploy {} is still not completed after {WATCHES} watches", run.url));
-                }
-                watches += 1;
-                // You only wait here; the deploy agent judges the deploy.
-                env.shell.run(&c.gh_cmd(&["run", "watch", &run.id.to_string(), "--repo", repo], WATCH_TIMEOUT));
-                continue;
-            }
+        // 7.1 `main`'s last deploy. A Postsubmit still running ends the pass (the next one resumes here)
+        // rather than hold the merge lock for hours; the deploy agent judges the deploy.
+        let run = match env.gh.postsubmit_latest() {
+            Ok(run) => run,
+            Err(e) => return stop("step 7.1", format!("main's last Postsubmit run could not be read: {}", shown(&e))),
+        };
+        if run.status != "completed" {
+            return Progress::Waiting { pr, tip: tip.to_string() };
+        }
+        if run.conclusion.as_deref() != Some("success") {
             return stop(
                 "step 7.1",
                 format!("main is red: its last Postsubmit run ended {} ({})", run.conclusion.as_deref().unwrap_or("without a conclusion"), run.url),
@@ -2766,7 +2752,7 @@ mod tests {
             l if l == format!("{w}push origin HEAD:refs/heads/integration/{STAMP}") => ok(""),
             l if l == format!("{w}-c core.quotePath=false diff --name-only --no-renames {START} {TIP}") => ok("crates/cityloom_editor/src/lib.rs\n"),
             l if l.starts_with("gh pr create ") => ok(&format!("https://github.com/{REPO}/pull/{B}\n")),
-            l if l.starts_with("gh pr merge ") || l.starts_with("gh pr close ") || l.starts_with("gh run rerun ") || l.starts_with("gh run watch ") => ok(""),
+            l if l.starts_with("gh pr merge ") || l.starts_with("gh pr close ") || l.starts_with("gh run rerun ") => ok(""),
             l if l.starts_with("git -C /m ls-remote ") || l.starts_with("git -C /m push origin --delete ") => ok(""),
             _ => return None,
         })
@@ -3370,14 +3356,15 @@ mod tests {
     }
 
     #[test]
-    fn the_main_deploy_is_watched_not_judged_and_a_red_main_stops() {
+    fn a_running_main_deploy_ends_the_pass_as_waiting_and_a_red_main_stops() {
         let mut s = setup(batch(Some("0.38.0")));
         let running = RunSummary { status: "in_progress".into(), conclusion: None, ..deploy_ok() };
         s.gh.postsubmit = Seq::new(vec![Ok(running), Ok(deploy_ok())]);
         let r = s.go(|env, b| merge_now(env, b, B, TIP));
-        assert!(matches!(r.result, Progress::Merged(_)));
-        assert_eq!(r.cmd("gh run watch").args, ["run", "watch", "900", "--repo", REPO]);
-        assert!(r.index("gh run watch") < r.index("gh pr merge"));
+        // The pass does not hold the lock for the deploy: it waits for the next pass, and merges nothing.
+        assert_eq!(r.result, Progress::Waiting { pr: B, tip: TIP.to_string() });
+        assert!(!r.has("gh run watch"), "{:?}", r.calls);
+        assert_eq!(r.merges(), 0);
         let mut s = setup(batch(Some("0.38.0")));
         s.gh.postsubmit = Seq::new(vec![Ok(RunSummary { conclusion: Some("failure".into()), ..deploy_ok() })]);
         let r = s.go(|env, b| merge_now(env, b, B, TIP));
