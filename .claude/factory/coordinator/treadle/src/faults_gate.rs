@@ -83,6 +83,8 @@ impl GateFaults<'_> {
         match self.runner.run("python3", &args, None, FAULTS_TIMEOUT) {
             Ok(out) => match out.status {
                 0 => FaultsOutcome::Passed,
+                // A crash exits 1 with nothing on stdout: the gate never gave a verdict.
+                1 if out.stdout.trim().is_empty() => FaultsOutcome::Unavailable("the faults gate produced no report".to_string()),
                 1 => FaultsOutcome::Failed(cut(&out.stdout)),
                 2 => match setup_command(&out.stdout) {
                     Some(command) => FaultsOutcome::NeedsSetup(command),
@@ -180,9 +182,18 @@ mod tests {
     #[test]
     fn exit_1_is_failed_with_the_report() {
         assert_eq!(run_with(&Fake::exit(1, "problem: a survived"), false), FaultsOutcome::Failed("problem: a survived".to_string()));
-        let long = "x".repeat(10_000);
+        // Multi-byte characters across the cut point: a byte-slicing cut would panic or split one.
+        let long = format!("{}{}", "é✓".repeat(3000), "end");
         let FaultsOutcome::Failed(cut) = run_with(&Fake::exit(1, &long), false) else { panic!() };
-        assert!(cut.len() < 5000 && cut.starts_with("xxx"));
+        assert_eq!(cut.chars().count(), REPORT_LIMIT);
+        assert!(cut.starts_with("é✓é✓") && !cut.contains("end"));
+    }
+
+    #[test]
+    fn exit_1_with_no_report_is_unavailable() {
+        for stdout in ["", "  \n\t"] {
+            assert_eq!(run_with(&Fake::exit(1, stdout), false), FaultsOutcome::Unavailable("the faults gate produced no report".to_string()));
+        }
     }
 
     #[test]
