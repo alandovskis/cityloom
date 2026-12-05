@@ -22,6 +22,9 @@ pub const AREA_KEY: &str = "cityloom-area";
 pub const NETWORK_KEY: &str = "cityloom-network";
 /// The checksum of the metro tile an area's network was made from, where it was; the area's key follows.
 pub const CHECKSUM_KEY: &str = "cityloom-checksum";
+/// The roads around an area, outside its box, that the map draws as context, with the checksum of the roads they were
+/// made with; the area's key follows. The person's cache, like the network: one per area, never synced.
+pub const CONTEXT_KEY: &str = "cityloom-context";
 pub const REGION_KEY: &str = "cityloom-region";
 
 /// Why a scenario action of a place was not done.
@@ -139,6 +142,20 @@ impl CityStore {
             return Some(cityloom_model::IMPORTER_VERSION);
         }
         cityloom_model::importer_of(&self.checksum()?)
+    }
+
+    /// Keeps the roads around the area (`[lon, lat]` lines, each coordinate to six decimals) with `checksum`, the one
+    /// the area's roads were kept with, so that they are read only while those roads stand. Marks nothing for the
+    /// sync. Says whether they were kept.
+    pub fn keep_context(&self, lines: &[Vec<[f64; 2]>], checksum: Option<&str>) -> bool {
+        let _ = (lines, checksum);
+        todo!()
+    }
+
+    /// The roads around the area, as kept with the roads the store holds now: None where none are kept, what is kept
+    /// cannot be read, or it was kept with other roads (another checksum than the network's).
+    pub fn context(&self) -> Option<Vec<Vec<[f64; 2]>>> {
+        todo!()
     }
 
     /// Whether the area's street network is kept.
@@ -423,6 +440,74 @@ mod tests {
         assert!(a.keep_network_from(&network, None), "a network made from data with no checksum has none");
         assert_eq!(a.checksum(), None);
         assert!(b.keep_network(&network) && b.checksum().is_none());
+    }
+
+    /// Two roads around an area, one with points finer than six decimals.
+    fn around() -> Vec<Vec<[f64; 2]>> {
+        vec![vec![[-73.600_000_123_4, 45.500_000_432_1], [-73.599, 45.501]], vec![[-73.61, 45.49], [-73.609_999_6, 45.489_999_6], [-73.608, 45.488]]]
+    }
+
+    /// The same, each coordinate rounded to six decimals.
+    fn around_rounded() -> Vec<Vec<[f64; 2]>> {
+        vec![vec![[-73.6, 45.5], [-73.599, 45.501]], vec![[-73.61, 45.49], [-73.61, 45.49], [-73.608, 45.488]]]
+    }
+
+    #[test]
+    fn the_context_is_kept_per_area_with_the_checksum_of_its_roads() {
+        let (ports, _, storage) = test_ports();
+        let area = |name, lon| CityStore::for_area(ports.storage.clone(), Area::new(name, 1.0, lon));
+        let (a, b) = (area("A", 2.0), area("B", 3.0));
+        let network = Network::default();
+        assert!(a.keep_network_from(&network, Some("ab12")) && b.keep_network_from(&network, Some("ab12")));
+        assert_eq!(a.context(), None, "none kept yet");
+        assert!(a.keep_context(&around(), Some("ab12")));
+        let key = format!("{CONTEXT_KEY}:{}", a.area().key());
+        assert_eq!(key, format!("cityloom-context:{}", a.area().key()));
+        let raw: serde_json::Value = serde_json::from_str(&storage.recall(&key).expect("kept under the area's key")).unwrap();
+        assert_eq!(raw, serde_json::json!({ "checksum": "ab12", "lines": around_rounded() }), "each coordinate to six decimals");
+        assert_eq!(a.context(), Some(around_rounded()));
+        assert_eq!(b.context(), None, "another area's");
+
+        assert!(a.keep_network_from(&network, Some("cd34")));
+        assert_eq!(a.context(), None, "kept with other roads");
+        assert!(a.keep_network_from(&network, Some("ab12")));
+        assert_eq!(a.context(), Some(around_rounded()), "read again once its roads are the ones kept");
+        assert!(storage.remember(&key, "{not json"));
+        assert_eq!(a.context(), None, "a record that cannot be read");
+
+        assert!(a.keep_network_from(&network, None));
+        assert!(a.keep_context(&around(), None));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&storage.recall(&key).unwrap()).unwrap()["checksum"], serde_json::Value::Null);
+        assert_eq!(a.context(), Some(around_rounded()), "no checksum matches roads kept with none");
+        assert!(a.keep_network_from(&network, Some("ab12")));
+        assert_eq!(a.context(), None, "roads kept since with a checksum are other roads");
+    }
+
+    #[test]
+    fn the_context_is_the_persons_cache_kept_for_every_project_and_never_synced() {
+        use crate::shared::scoped::ScopedStorage;
+        let place = Area::new("A", 1.0, 2.0);
+        let network = Network::default();
+        let inner = Rc::new(MemoryStorage::default());
+        let in_project = |project: &str| CityStore::for_area(Rc::new(ScopedStorage::new(inner.clone(), project)), place.clone());
+        let a = in_project("a");
+        assert!(a.keep_network_from(&network, Some("ab12")));
+        assert!(a.keep_context(&around(), Some("ab12")));
+        let key = format!("cityloom-context:{}", place.key());
+        assert!(inner.recall(&key).is_some(), "under the area's key, not the project's: {:?}", inner.keys());
+        assert!(!inner.keys().iter().any(|k| k.starts_with("cityloom-context") && k.contains('@')), "{:?}", inner.keys());
+        assert_eq!(in_project("b").context(), Some(around_rounded()), "read through another project");
+        assert_eq!(CityStore::for_area(inner.clone(), place.clone()).context(), Some(around_rounded()), "and through the root storage");
+        assert!(!inner.keys().iter().any(|k| k.starts_with("cityloom-sync")), "never marked for the sync: {:?}", inner.keys());
+
+        // a page showing its project read-only still keeps it
+        let inner = Rc::new(MemoryStorage::default());
+        let shown = CityStore::for_area(Rc::new(ScopedStorage::new(inner.clone(), "a").only_to_read()), place.clone());
+        assert!(shown.keep_network_from(&network, Some("ab12")));
+        assert!(shown.keep_context(&around(), Some("ab12")));
+        assert!(inner.recall(&key).is_some());
+        assert_eq!(shown.context(), Some(around_rounded()));
+        assert!(!inner.keys().iter().any(|k| k.starts_with("cityloom-sync")), "{:?}", inner.keys());
     }
 
     #[test]

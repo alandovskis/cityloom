@@ -94,6 +94,18 @@ impl Loader {
             );
         }
     }
+
+    /// The roads around the store's place, for the map to draw as context: the centre line of each road of the tiles its
+    /// box touches, as `[lon, lat]`, with what lies in the box taken out. Those kept with the roads the store holds
+    /// (`CityStore::context`, kept by `load`) are given at once and nothing is fetched; with no roads kept the context
+    /// is empty. Otherwise (roads kept by an earlier version, or a context the storage refused) they are fetched once
+    /// from the tile index and the tiles and kept with the roads' checksum. `done` is called once, when every tile has
+    /// answered; a tile that cannot be had or read is left out of what is given, and nothing is then kept; with no
+    /// index, or a place no tile holds, the context is empty.
+    pub fn context(&self, store: &CityStore, done: impl FnOnce(Vec<Vec<[f64; 2]>>) + 'static) {
+        let _ = (store, done);
+        todo!()
+    }
 }
 
 /// Reads the tiles fetched from `urls`, merges them by id, and keeps what lies in the area's box with `checksum`.
@@ -127,7 +139,7 @@ mod tests {
     use cityloom_model::{Network, with_importer};
 
     use super::*;
-    use crate::city::store::NETWORK_KEY;
+    use crate::city::store::{CONTEXT_KEY, NETWORK_KEY};
     use crate::place::area::default_area;
     use crate::place::tiles::testing::{AREA, INDEX, covering, tile};
     use crate::shared::ports::{FakeFetcher, MemoryStorage, Ports, test_ports_with_fetcher};
@@ -433,5 +445,309 @@ mod tests {
             assert_eq!(store.checksum().as_deref(), Some("old"), "step {step}");
             assert_eq!(names(&store), vec!["Only Street"], "step {step}");
         }
+    }
+
+    // ---- the roads around the place ----
+
+    /// The lines of the roads around a place, as `Loader::context` gives them.
+    type Lines = Vec<Vec<[f64; 2]>>;
+
+    /// What `asking_context` gives back: the ports, the fetcher, the store and every context it was given.
+    type Asking = (Ports, Rc<FakeFetcher>, CityStore, Rc<RefCell<Vec<Lines>>>);
+
+    /// The context of `store` asked for on `ports`: every context it was given.
+    fn asking_context_on(ports: &Ports, store: &CityStore) -> Rc<RefCell<Vec<Lines>>> {
+        let given = Rc::new(RefCell::new(Vec::new()));
+        let g = given.clone();
+        Loader::new(ports.clone()).context(store, move |lines| g.borrow_mut().push(lines));
+        given
+    }
+
+    /// The context of `area` asked for on fresh ports, with the area's roads kept (as a tile of this importer made
+    /// them) and no context.
+    fn asking_context(area: &Area) -> Asking {
+        let (ports, fetcher, ..) = test_ports_with_fetcher();
+        let store = CityStore::for_area(ports.storage.clone(), area.clone());
+        let t = parsed(&south());
+        assert!(store.keep_network_from(&t.network.clip_to(&t.frame, &area.bounds().frame()), Some(&with_importer("new"))));
+        let given = asking_context_on(&ports, &store);
+        (ports, fetcher, store, given)
+    }
+
+    /// Whether a point in degrees lies strictly inside the box of `area`.
+    fn inside(area: &Area, [lon, lat]: [f64; 2]) -> bool {
+        let b = area.bounds().frame();
+        b.west < lon && lon < b.east && b.south < lat && lat < b.north
+    }
+
+    /// How many lines hold a point within a hair of (`lat`, `lon`).
+    fn lines_through(lines: &Lines, lat: f64, lon: f64) -> usize {
+        lines.iter().filter(|l| l.iter().any(|p| (p[0] - lon).abs() < 1e-7 && (p[1] - lat).abs() < 1e-7)).count()
+    }
+
+    /// `lines` with each coordinate rounded to six decimals, as the context is kept.
+    fn rounded(lines: &Lines) -> Lines {
+        let r6 = |v: f64| (v * 1e6).round() / 1e6;
+        lines.iter().map(|l| l.iter().map(|p| [r6(p[0]), r6(p[1])]).collect()).collect()
+    }
+
+    /// The roads around `on_the_edge`, as tiles 12_9 and 12_10 hold them.
+    fn around_the_edge() -> Lines {
+        let mut merged = parsed(&south());
+        merged.network.absorb(&parsed(&north()).network);
+        merged.network.lines_outside(&AREA, &on_the_edge().bounds().frame())
+    }
+
+    /// The context record kept for `area`, as stored.
+    fn kept_context(ports: &Ports, area: &Area) -> Option<String> {
+        ports.storage.recall(&format!("{CONTEXT_KEY}:{}", area.key()))
+    }
+
+    /// The checksum a context record of `area` was kept with.
+    fn context_checksum(ports: &Ports, area: &Area) -> serde_json::Value {
+        let raw: serde_json::Value = serde_json::from_str(&kept_context(ports, area).expect("a context kept")).unwrap();
+        raw["checksum"].clone()
+    }
+
+    /// Roads around Testville that are none of its tile's.
+    fn elsewhere_lines() -> Lines {
+        vec![vec![[2.5, 1.5], [2.6, 1.6]]]
+    }
+
+    /// Testville with its network kept as made from a tile that had `checksum` and a context kept with the same, and its
+    /// load begun: the ports, the fetcher, the store and what the load said.
+    fn kept_with_context(checksum: &str) -> (Ports, Rc<FakeFetcher>, CityStore, Seen<Result<(), Said>>) {
+        let (ports, fetcher, ..) = test_ports_with_fetcher();
+        let area = Area::new("Testville", 1.0, 2.0);
+        let store = CityStore::for_area(ports.storage.clone(), area.clone());
+        let t = parsed(&kept_before());
+        assert!(store.keep_network_from(&t.network.clip_to(&t.frame, &area.bounds().frame()), Some(checksum)));
+        assert!(store.keep_context(&elsewhere_lines(), Some(checksum)));
+        let result = seen();
+        let r = result.clone();
+        Loader::new(ports.clone()).load(&store, move |x| *r.borrow_mut() = Some(x));
+        (ports, fetcher, store, result)
+    }
+
+    /// The index of Testville's tile, whose checksum is `new`, and that tile, whose one street now runs from the place
+    /// out across the east edge of its box.
+    fn testville_reaching_out() -> (Vec<u8>, Vec<u8>) {
+        let (index, _) = covering(1.0, 2.0, Some("new"), "Long Street");
+        let frame = cityloom_model::Frame { south: 1.0 - 0.015, west: 2.0 - 0.02, north: 1.0 + 0.015, east: 2.0 + 0.02 };
+        (index, tile(&frame, &[(1, "Long Street", &[(1.0, 1.999), (1.0, 2.015)])]))
+    }
+
+    #[test]
+    fn the_context_asks_the_index_then_every_tile_the_box_touches_and_nothing_else() {
+        let (_, fetcher, _, given) = asking_context(&on_the_edge());
+        assert_eq!(urls(&fetcher), vec!["data/metro/index.json"]);
+        fetcher.answer(Ok(INDEX.as_bytes().to_vec()));
+        assert_eq!(urls(&fetcher), vec!["data/metro/12_9.json", "data/metro/12_10.json"], "the tiles the place's box touches");
+        fetcher.answer(Ok(south()));
+        fetcher.answer(Ok(north()));
+        assert!(fetcher.asked().is_empty(), "nothing more is asked");
+        assert_eq!(given.borrow().len(), 1);
+    }
+
+    #[test]
+    fn the_context_is_given_once_every_tile_has_answered() {
+        let (_, fetcher, _, given) = asking_context(&on_the_edge());
+        fetcher.answer(Ok(INDEX.as_bytes().to_vec()));
+        fetcher.answer(Ok(south()));
+        assert!(given.borrow().is_empty(), "the context waits for every tile");
+        fetcher.answer(Ok(north()));
+        assert_eq!(given.borrow().len(), 1, "given once");
+    }
+
+    #[test]
+    fn the_context_is_the_roads_outside_the_box_merged_by_id_and_nothing_inside() {
+        let area = on_the_edge();
+        let (_, fetcher, store, given) = asking_context(&area);
+        fetcher.answer(Ok(INDEX.as_bytes().to_vec()));
+        fetcher.answer(Ok(south()));
+        fetcher.answer(Ok(north()));
+        let given = given.borrow();
+        let [lines] = &given[..] else { panic!("one context: {given:?}") };
+        assert_eq!(*lines, around_the_edge());
+        assert!(!lines.is_empty());
+        assert!(lines.iter().flatten().all(|&p| !inside(&area, p)), "nothing inside the place's box: {lines:?}");
+        assert_eq!(lines_through(lines, 45.381, -74.080), 0, "North Street lies in the box");
+        assert_eq!(lines_through(lines, 45.385, -74.076), 1, "the part of Shared Street north of the box, once");
+        assert_eq!(lines_through(lines, 45.373, -74.076), 1, "the part of Shared Street south of the box, once");
+        assert_eq!(store.context(), Some(rounded(lines)), "kept, to six decimals");
+    }
+
+    #[test]
+    fn a_tile_that_fails_or_cannot_be_read_is_left_out_of_the_context() {
+        let area = on_the_edge();
+        let elsewhere = cityloom_model::Frame { south: 45.0, ..AREA };
+        let only_south = parsed(&south()).network.lines_outside(&AREA, &area.bounds().frame());
+        assert!(!only_south.is_empty());
+        let answers: [Result<Vec<u8>, String>; 3] =
+            [Err("offline".into()), Ok(b"{not json".to_vec()), Ok(tile(&elsewhere, &[(5, "North Street", &[(45.381, -74.080), (45.381, -74.076)])]))];
+        for (step, answer) in answers.into_iter().enumerate() {
+            let (ports, fetcher, store, given) = asking_context(&area);
+            fetcher.answer(Ok(INDEX.as_bytes().to_vec()));
+            fetcher.answer(Ok(south()));
+            fetcher.answer(answer);
+            assert!(fetcher.asked().is_empty(), "step {step}: nothing more is asked");
+            assert_eq!(*given.borrow(), vec![only_south.clone()], "step {step}: the roads of the tile that came, once");
+            assert_eq!(store.context(), None, "step {step}: nothing partial is kept");
+            assert_eq!(kept_context(&ports, &area), None, "step {step}");
+        }
+    }
+
+    #[test]
+    fn a_place_not_covered_or_an_index_not_had_gives_no_context_and_asks_nothing_more() {
+        // no index, and an index that is not one, over roads kept
+        let answers: [Result<Vec<u8>, String>; 2] = [Err("the server answered 404".into()), Ok(b"<html>".to_vec())];
+        for (i, answer) in answers.into_iter().enumerate() {
+            let area = on_the_edge();
+            let (ports, fetcher, store, given) = asking_context(&area);
+            fetcher.answer(answer);
+            assert!(fetcher.asked().is_empty(), "case {i}: nothing more is asked");
+            assert_eq!(*given.borrow(), vec![Lines::new()], "case {i}: an empty context, once");
+            assert_eq!((store.context(), kept_context(&ports, &area)), (None, None), "case {i}: nothing kept");
+        }
+        // a place no tile holds, whose roads are not kept: nothing is asked at all
+        let (ports, fetcher, ..) = test_ports_with_fetcher();
+        let store = CityStore::for_area(ports.storage.clone(), Area::new("Paris", 48.85, 2.35));
+        let given = asking_context_on(&ports, &store);
+        assert!(fetcher.asked().is_empty(), "nothing asked");
+        assert_eq!(*given.borrow(), vec![Lines::new()], "an empty context, at once");
+        assert_eq!(store.context(), None);
+    }
+
+    #[test]
+    fn a_load_that_reads_the_tiles_keeps_the_roads_around_the_place_with_their_checksum() {
+        let area = on_the_edge();
+        let (ports, fetcher, store, result) = loading(area.clone());
+        fetcher.answer(Ok(INDEX.as_bytes().to_vec()));
+        fetcher.answer(Ok(south()));
+        fetcher.answer(Ok(north()));
+        assert_eq!(result.borrow_mut().take(), Some(Ok(())));
+        let context = store.context().expect("the roads around the place are kept with the roads");
+        assert_eq!(context, rounded(&around_the_edge()));
+        assert!(!context.is_empty());
+        assert!(context.iter().flatten().all(|&p| !inside(&area, p)), "nothing inside the place's box: {context:?}");
+        assert_eq!(context_checksum(&ports, &area), serde_json::json!(with_importer("new")), "with the checksum of the roads kept");
+    }
+
+    #[test]
+    fn a_load_that_reads_no_tile_leaves_the_context_as_it_was() {
+        let not_covering = br#"{"lon0":50.0,"lat0":50.0,"dlon":0.0257,"dlat":0.018,"tiles":["0_0"],"checksums":{"0_0":"x"}}"#.to_vec();
+        // the same checksum, no index, and a place no tile holds
+        let answers: [Result<Vec<u8>, String>; 3] = [Ok(testville_reaching_out().0), Err("offline".into()), Ok(not_covering)];
+        for (i, answer) in answers.into_iter().enumerate() {
+            let (ports, fetcher, store, result) = kept_with_context(&with_importer("new"));
+            let before = kept_context(&ports, store.area());
+            assert!(before.is_some(), "case {i}");
+            fetcher.answer(answer);
+            assert!(fetcher.asked().is_empty(), "case {i}: only the index is asked");
+            assert_eq!(result.borrow_mut().take(), Some(Ok(())), "case {i}");
+            assert_eq!(kept_context(&ports, store.area()), before, "case {i}: the context kept is as it was");
+            assert_eq!(store.context(), Some(elsewhere_lines()), "case {i}");
+        }
+    }
+
+    #[test]
+    fn a_refresh_that_fails_leaves_the_context_kept() {
+        // a tile that cannot be had, one that is not a tile, and one with no roads in the box
+        let answers: [Result<Vec<u8>, String>; 3] = [Err("the server answered 404".into()), Ok(b"{not json".to_vec()), Ok(tile(&AREA, &[]))];
+        for (step, answer) in answers.into_iter().enumerate() {
+            let (ports, fetcher, store, result) = kept_with_context("old");
+            let before = kept_context(&ports, store.area());
+            fetcher.answer(Ok(testville_reaching_out().0));
+            fetcher.answer(answer);
+            assert!(fetcher.asked().is_empty(), "step {step}: nothing more is asked");
+            assert_eq!(result.borrow_mut().take(), Some(Ok(())), "step {step}");
+            assert_eq!(kept_context(&ports, store.area()), before, "step {step}: the context kept is as it was");
+            assert_eq!(store.context(), Some(elsewhere_lines()), "step {step}");
+        }
+    }
+
+    #[test]
+    fn a_load_that_reads_again_for_a_changed_tile_keeps_its_new_context() {
+        let (ports, fetcher, store, result) = kept_with_context("old");
+        let (index, tile) = testville_reaching_out();
+        fetcher.answer(Ok(index));
+        assert_eq!(urls(&fetcher), vec!["data/metro/0_0.json"]);
+        fetcher.answer(Ok(tile.clone()));
+        assert_eq!(result.borrow_mut().take(), Some(Ok(())));
+        assert_eq!(store.checksum(), Some(with_importer("new")));
+        let t = parsed(&tile);
+        let now = rounded(&t.network.lines_outside(&t.frame, &store.area().bounds().frame()));
+        assert!(!now.is_empty(), "Long Street runs out of the box");
+        assert_eq!(store.context(), Some(now), "the new tile's roads around the place");
+        assert_eq!(context_checksum(&ports, store.area()), serde_json::json!(with_importer("new")));
+    }
+
+    #[test]
+    fn a_context_that_cannot_be_kept_does_not_fail_the_load() {
+        let area = on_the_edge();
+        let (mut ports, fetcher, ..) = test_ports_with_fetcher();
+        let storage = Rc::new(MemoryStorage::default());
+        storage.refuse(&format!("{CONTEXT_KEY}:{}", area.key()));
+        ports.storage = storage.clone();
+        let store = CityStore::for_area(ports.storage.clone(), area.clone());
+        let result = seen();
+        let r = result.clone();
+        Loader::new(ports.clone()).load(&store, move |x| *r.borrow_mut() = Some(x));
+        fetcher.answer(Ok(INDEX.as_bytes().to_vec()));
+        fetcher.answer(Ok(south()));
+        fetcher.answer(Ok(north()));
+        assert_eq!(result.borrow_mut().take(), Some(Ok(())));
+        assert!(kept_network(&ports, &area).is_some(), "the roads are kept");
+        assert_eq!(store.checksum(), Some(with_importer("new")));
+        assert_eq!(store.context(), None);
+    }
+
+    #[test]
+    fn the_context_kept_with_the_roads_is_given_at_once_and_nothing_is_asked() {
+        let (ports, fetcher, store, result) = loading(on_the_edge());
+        fetcher.answer(Ok(INDEX.as_bytes().to_vec()));
+        fetcher.answer(Ok(south()));
+        fetcher.answer(Ok(north()));
+        assert_eq!(result.borrow_mut().take(), Some(Ok(())));
+        let kept = store.context().expect("kept by the load");
+        let given = asking_context_on(&ports, &store);
+        assert_eq!(*given.borrow(), vec![kept], "given at once");
+        assert!(fetcher.asked().is_empty(), "nothing asked");
+    }
+
+    #[test]
+    fn roads_kept_without_their_context_have_it_fetched_once_and_kept() {
+        let area = on_the_edge();
+        let (ports, fetcher, store, given) = asking_context(&area);
+        fetcher.answer(Ok(INDEX.as_bytes().to_vec()));
+        fetcher.answer(Ok(south()));
+        fetcher.answer(Ok(north()));
+        let first = given.borrow()[..].to_vec();
+        assert_eq!(first, vec![around_the_edge()]);
+        assert_eq!(store.context(), Some(rounded(&first[0])), "kept");
+        assert_eq!(context_checksum(&ports, &area), serde_json::json!(with_importer("new")), "with the checksum of the roads kept");
+
+        let again = asking_context_on(&ports, &store);
+        assert!(fetcher.asked().is_empty(), "nothing more is asked");
+        assert_eq!(*again.borrow(), vec![rounded(&first[0])], "the same roads, as kept");
+    }
+
+    #[test]
+    fn a_context_made_with_other_roads_is_fetched_again() {
+        let area = on_the_edge();
+        let (ports, fetcher, ..) = test_ports_with_fetcher();
+        let store = CityStore::for_area(ports.storage.clone(), area.clone());
+        let t = parsed(&south());
+        assert!(store.keep_network_from(&t.network.clip_to(&t.frame, &area.bounds().frame()), Some(&with_importer("new"))));
+        assert!(store.keep_context(&elsewhere_lines(), Some("old")));
+        let given = asking_context_on(&ports, &store);
+        assert_eq!(urls(&fetcher), vec!["data/metro/index.json"]);
+        fetcher.answer(Ok(INDEX.as_bytes().to_vec()));
+        assert_eq!(urls(&fetcher), vec!["data/metro/12_9.json", "data/metro/12_10.json"]);
+        fetcher.answer(Ok(south()));
+        fetcher.answer(Ok(north()));
+        assert_eq!(*given.borrow(), vec![around_the_edge()]);
+        assert_eq!(context_checksum(&ports, &area), serde_json::json!(with_importer("new")), "kept with the network's checksum");
+        assert_eq!(store.context(), Some(rounded(&around_the_edge())));
     }
 }
