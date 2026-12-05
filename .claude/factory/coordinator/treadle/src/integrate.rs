@@ -3590,13 +3590,13 @@ mod tests {
 
     #[test]
     fn a_signal_during_the_test_run_pushes_nothing_and_is_no_broken_setup() {
-        let r = signalled_at(setup(batch(Some("0.38.0"))), "just test").go(|env, b| test_and_push(env, b));
+        let r = signalled_at(setup(batch(Some("0.38.0"))), "just test").go(test_and_push);
         let Err(Progress::Idle { why }) = &r.result else { panic!("{:?}", r.result) };
         assert!(why.contains("stopped by signal, nothing merged") && why.contains("nothing was pushed"), "{why}");
         assert!(!r.calls.iter().any(|c| c.contains(" push ") || c.starts_with("gh pr ")), "{:?}", r.calls);
         // A signal that arrives while the setup runs, or just before the push, stops it the same way.
         for at in ["just db", "npm ci", "just format-check"] {
-            let r = signalled_at(setup(batch(Some("0.38.0"))), at).go(|env, b| test_and_push(env, b));
+            let r = signalled_at(setup(batch(Some("0.38.0"))), at).go(test_and_push);
             assert!(matches!(&r.result, Err(Progress::Idle { .. })), "{at}: {:?}", r.result);
             assert!(!r.calls.iter().any(|c| c.contains(" push ")), "{at}: {:?}", r.calls);
         }
@@ -3634,7 +3634,7 @@ mod tests {
         assert!(r.cmd("gh pr merge").shielded);
         let r = setup(batch(Some("0.38.0"))).go(|env, b| open_pr(env, b, &Tip(TIP.to_string())));
         assert!(r.cmd("gh pr create").shielded);
-        let r = setup(batch(Some("0.38.0"))).go(|env, b| test_and_push(env, b));
+        let r = setup(batch(Some("0.38.0"))).go(test_and_push);
         assert!(r.cmd("git -C /w/integration push").shielded);
     }
 
