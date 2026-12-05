@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,7 +39,39 @@ pub enum ExecUser {
 pub enum SandboxError {
     NotFound,
     TimedOut,
+    /// Treadle itself was asked to stop (Ctrl-C, SIGTERM): the command was killed before it finished.
+    Interrupted,
     Failed(String),
+}
+
+/// Set by the SIGINT and SIGTERM handlers; read by [`interrupted`] and by `Process::run_interruptible`.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether Treadle was asked to stop since [`install_signal_handlers`].
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
+/// The handler: only an atomic store (async-signal-safe). A second signal restores the default action and raises
+/// itself again, so a Treadle stuck outside a command (waiting on the network) still dies on the second Ctrl-C.
+extern "C" fn on_signal(signal: libc::c_int) {
+    if INTERRUPTED.swap(true, Ordering::SeqCst) {
+        // SAFETY: signal(2) and raise(3) are async-signal-safe and touch no memory of ours.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
+    }
+}
+
+/// Makes SIGINT and SIGTERM set the flag instead of ending the process, so a running station's sandbox is removed on
+/// the way out. `sbx` runs in its own process group, so the terminal's SIGINT reaches only Treadle, and without a
+/// handler no `Drop` runs and Claude keeps running in the sandbox. Call only for commands that run stations.
+pub fn install_signal_handlers() {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: installs a handler that only stores to an atomic.
+        unsafe { libc::signal(signal, on_signal as *const () as libc::sighandler_t) };
+    }
 }
 
 pub trait Sandbox {
@@ -56,6 +89,19 @@ pub trait Sandbox {
         argv: &[String],
         timeout: Duration,
     ) -> Result<ExecOutput, SandboxError>;
+    /// `exec` that an interrupt of Treadle does not cut short: for the cleanup after an interrupt (the stop signal to
+    /// Claude), which must still run. Implementations that cannot be interrupted need not override it.
+    fn exec_shielded(
+        &self,
+        name: &str,
+        user: ExecUser,
+        env: &[(String, String)],
+        workdir: Option<&str>,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<ExecOutput, SandboxError> {
+        self.exec(name, user, env, workdir, argv, timeout)
+    }
     /// Removes a sandbox; one that is already gone is not an error.
     fn remove(&self, name: &str) -> Result<(), SandboxError>;
     fn list_named(&self, prefix: &str) -> Result<Vec<String>, SandboxError>;
@@ -64,13 +110,40 @@ pub trait Sandbox {
 /// Runs a program with an argument vector (no shell) and a hard timeout.
 pub trait CommandRunner {
     fn run(&self, program: &str, args: &[String], stdin: Option<&str>, timeout: Duration) -> Result<ExecOutput, SandboxError>;
+    /// `run`, but an interrupt of Treadle kills the program and gives `Interrupted`. Runners that cannot be
+    /// interrupted (the test fakes) need not override it.
+    fn run_interruptible(&self, program: &str, args: &[String], stdin: Option<&str>, timeout: Duration) -> Result<ExecOutput, SandboxError> {
+        self.run(program, args, stdin, timeout)
+    }
 }
 
-/// The real runner: spawns the program and kills it (and its process group) at the timeout.
+/// The real runner: spawns the program and kills it (and its process group) at the timeout, and, for
+/// `run_interruptible`, when Treadle is interrupted.
 pub struct Process;
 
 impl CommandRunner for Process {
     fn run(&self, program: &str, args: &[String], stdin: Option<&str>, timeout: Duration) -> Result<ExecOutput, SandboxError> {
+        self.run_polling(program, args, stdin, timeout, &|| false)
+    }
+
+    fn run_interruptible(&self, program: &str, args: &[String], stdin: Option<&str>, timeout: Duration) -> Result<ExecOutput, SandboxError> {
+        self.run_polling(program, args, stdin, timeout, &interrupted)
+    }
+}
+
+impl Process {
+    /// Runs the program, polling every 10 ms for its exit, the deadline and `interrupted`.
+    fn run_polling(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: Option<&str>,
+        timeout: Duration,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<ExecOutput, SandboxError> {
+        if interrupted() {
+            return Err(SandboxError::Interrupted);
+        }
         let mut command = Command::new(program);
         command.args(args).stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         // Its own process group, so the timeout can stop the program's children too.
@@ -90,9 +163,14 @@ impl CommandRunner for Process {
         let stderr = drain(child.stderr.take());
 
         let deadline = Instant::now() + timeout;
+        let mut was_interrupted = false;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
+                Ok(None) if interrupted() => {
+                    was_interrupted = true;
+                    break None;
+                }
                 Ok(None) if Instant::now() >= deadline => break None,
                 Ok(None) => thread::sleep(Duration::from_millis(10)),
                 Err(e) => return Err(SandboxError::Failed(format!("waiting for {program}: {e}"))),
@@ -103,7 +181,7 @@ impl CommandRunner for Process {
             unsafe { libc::kill(-pid, libc::SIGKILL) };
             let _ = child.kill();
             let _ = child.wait();
-            return Err(SandboxError::TimedOut);
+            return Err(if was_interrupted { SandboxError::Interrupted } else { SandboxError::TimedOut });
         };
         // The program is gone, but a child of it may still hold a pipe open. Wait a
         // little for the ends, then keep what was read and stop the leftovers.
@@ -178,11 +256,45 @@ impl<R: CommandRunner> Sbx<R> {
         self.runner.run("sbx", &args, None, timeout)
     }
 
-    /// Runs an `sbx` verb that has no answer but success.
-    fn succeeds(&self, args: &[&str], timeout: Duration) -> Result<(), SandboxError> {
-        let output = self.sbx(args, timeout)?;
+    /// Runs an `sbx` verb that has no answer but success. Only `create` may be interrupted: `rm` and `ls` are the
+    /// cleanup after one.
+    fn succeeds(&self, args: &[&str], timeout: Duration, interruptible: bool) -> Result<(), SandboxError> {
+        let output = if interruptible {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            self.runner.run_interruptible("sbx", &args, None, timeout)?
+        } else {
+            self.sbx(args, timeout)?
+        };
         if output.status == 0 { Ok(()) } else { Err(SandboxError::Failed(failure(args[0], &output))) }
     }
+}
+
+/// The `sbx exec` argument vector.
+fn exec_args(name: &str, user: ExecUser, env: &[(String, String)], workdir: Option<&str>, argv: &[String]) -> Vec<String> {
+    let mut args = vec![
+        "exec".to_string(),
+        "--user".to_string(),
+        match user {
+            ExecUser::Root => "root".to_string(),
+            ExecUser::Uid(uid) => uid.to_string(),
+        },
+    ];
+    for (key, value) in env {
+        args.push("--env".into());
+        args.push(format!("{key}={value}"));
+    }
+    if let Some(dir) = workdir {
+        args.push("--workdir".into());
+        args.push(dir.into());
+    }
+    args.push(name.into());
+    args.extend(argv.iter().cloned());
+    args
+}
+
+/// `sbx exec` exits 125 when it could not run the command: that is not the command's own status.
+fn exec_answer(output: ExecOutput) -> Result<ExecOutput, SandboxError> {
+    if output.status == SBX_COULD_NOT_RUN { Err(SandboxError::NotFound) } else { Ok(output) }
 }
 
 impl<R: CommandRunner> Sandbox for Sbx<R> {
@@ -206,7 +318,7 @@ impl<R: CommandRunner> Sandbox for Sbx<R> {
             &spec.memory,
             "--no-progress",
         ];
-        self.succeeds(&args, CREATE_TIMEOUT)
+        self.succeeds(&args, CREATE_TIMEOUT, true)
     }
 
     fn exec(
@@ -218,30 +330,23 @@ impl<R: CommandRunner> Sandbox for Sbx<R> {
         argv: &[String],
         timeout: Duration,
     ) -> Result<ExecOutput, SandboxError> {
-        let mut args = vec![
-            "exec".to_string(),
-            "--user".to_string(),
-            match user {
-                ExecUser::Root => "root".to_string(),
-                ExecUser::Uid(uid) => uid.to_string(),
-            },
-        ];
-        for (key, value) in env {
-            args.push("--env".into());
-            args.push(format!("{key}={value}"));
-        }
-        if let Some(dir) = workdir {
-            args.push("--workdir".into());
-            args.push(dir.into());
-        }
-        args.push(name.into());
-        args.extend(argv.iter().cloned());
-        let output = self.runner.run("sbx", &args, None, timeout)?;
-        if output.status == SBX_COULD_NOT_RUN { Err(SandboxError::NotFound) } else { Ok(output) }
+        exec_answer(self.runner.run_interruptible("sbx", &exec_args(name, user, env, workdir, argv), None, timeout)?)
+    }
+
+    fn exec_shielded(
+        &self,
+        name: &str,
+        user: ExecUser,
+        env: &[(String, String)],
+        workdir: Option<&str>,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<ExecOutput, SandboxError> {
+        exec_answer(self.runner.run("sbx", &exec_args(name, user, env, workdir, argv), None, timeout)?)
     }
 
     fn remove(&self, name: &str) -> Result<(), SandboxError> {
-        let error = match self.succeeds(&["rm", "--force", name], QUICK_TIMEOUT) {
+        let error = match self.succeeds(&["rm", "--force", name], QUICK_TIMEOUT, false) {
             Ok(()) => return Ok(()),
             Err(error @ (SandboxError::Failed(_) | SandboxError::TimedOut)) => error,
             Err(other) => return Err(other),
@@ -274,6 +379,9 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
+    /// The two tests that touch the process-wide flag take this, so they never interleave.
+    static PROCESS_FLAG: Mutex<()> = Mutex::new(());
+
     /// Program, arguments and stdin of one call.
     type Call = (String, Vec<String>, Option<String>);
 
@@ -281,15 +389,21 @@ mod tests {
     struct Fake {
         calls: RefCell<Vec<Call>>,
         answers: RefCell<VecDeque<Result<ExecOutput, SandboxError>>>,
+        /// The verb (`args[0]`, or `exec`'s command word) of each call that came through `run_interruptible`.
+        interruptible: RefCell<Vec<String>>,
     }
 
     impl Fake {
         fn new(answers: Vec<Result<ExecOutput, SandboxError>>) -> Fake {
-            Fake { calls: RefCell::default(), answers: RefCell::new(answers.into()) }
+            Fake { calls: RefCell::default(), answers: RefCell::new(answers.into()), interruptible: RefCell::default() }
         }
     }
 
     impl CommandRunner for &Fake {
+        fn run_interruptible(&self, program: &str, args: &[String], stdin: Option<&str>, timeout: Duration) -> Result<ExecOutput, SandboxError> {
+            self.interruptible.borrow_mut().push(args[0].clone());
+            self.run(program, args, stdin, timeout)
+        }
         fn run(&self, program: &str, args: &[String], stdin: Option<&str>, _timeout: Duration) -> Result<ExecOutput, SandboxError> {
             self.calls.borrow_mut().push((program.to_string(), args.to_vec(), stdin.map(str::to_string)));
             self.answers.borrow_mut().pop_front().expect("an unexpected extra call")
@@ -370,6 +484,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn only_create_and_exec_can_be_interrupted_and_the_shielded_exec_rm_and_ls_cannot() {
+        let ok = || out(0, "[]", "");
+        let fake = Fake::new(vec![ok(), ok(), ok(), ok(), ok()]);
+        let sbx = Sbx::new(&fake);
+        let spec = SandboxSpec { name: "n".into(), source_repo: "/r".into(), cpus: 1, memory: "1g".into() };
+        sbx.create(&spec).unwrap();
+        sbx.exec("n", ExecUser::Root, &[], None, &strings(&["id"]), Duration::from_secs(1)).unwrap();
+        sbx.exec_shielded("n", ExecUser::Root, &[], None, &strings(&["pkill"]), Duration::from_secs(1)).unwrap();
+        sbx.remove("n").unwrap();
+        sbx.list_named("t").unwrap();
+        assert_eq!(*fake.interruptible.borrow(), ["create", "exec"]);
+        // The shielded exec is the same sbx command line as exec.
+        assert_eq!(fake.calls.borrow()[2].1, strings(&["exec", "--user", "root", "n", "pkill"]));
+    }
+
+    #[test]
+    fn an_interrupted_exec_is_interrupted_not_a_failure() {
+        let fake = Fake::new(vec![Err(SandboxError::Interrupted)]);
+        assert_eq!(Sbx::new(&fake).exec("n", ExecUser::Root, &[], None, &strings(&["x"]), Duration::from_secs(1)), Err(SandboxError::Interrupted));
     }
 
     #[test]
@@ -468,6 +604,74 @@ mod tests {
         let result = Process.run("sh", &strings(&["-c", "sleep 30 & echo hi"]), None, Duration::from_secs(20)).unwrap();
         assert_eq!((result.status, result.stdout.as_str()), (0, "hi\n"));
         assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn an_interrupt_kills_the_running_program_and_its_children_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("child.pid");
+        let script = format!("sleep 30 & echo $! > {}; sleep 30", pidfile.display());
+        // An injected flag, not the process-wide one: parallel tests never see it.
+        let flag = Arc::new(AtomicBool::new(false));
+        let raised = Arc::clone(&flag);
+        let raiser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            raised.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let result = Process.run_polling("sh", &strings(&["-c", &script]), None, Duration::from_secs(30), &|| flag.load(Ordering::SeqCst));
+        raiser.join().unwrap();
+        assert_eq!(result, Err(SandboxError::Interrupted));
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+        // The background `sleep` is gone too: the whole process group was killed.
+        let pid: libc::pid_t = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only checks that the process exists.
+        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the child {pid} is still running");
+    }
+
+    #[test]
+    fn a_program_is_not_started_once_the_interrupt_is_already_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let result = Process.run_polling("touch", &strings(&[marker.to_str().unwrap()]), None, Duration::from_secs(5), &|| true);
+        assert_eq!(result, Err(SandboxError::Interrupted));
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn plain_run_ignores_the_interrupt_flag_so_cleanup_can_still_run() {
+        let result = Process.run_polling("sh", &strings(&["-c", "exit 0"]), None, Duration::from_secs(5), &|| false).unwrap();
+        assert_eq!(result.status, 0);
+        // `run` (rm, ls, the shielded exec) passes a flag that is never set.
+        let _guard = PROCESS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        INTERRUPTED.store(true, Ordering::SeqCst);
+        let plain = Process.run("sh", &strings(&["-c", "exit 4"]), None, Duration::from_secs(5));
+        let interruptible = Process.run_interruptible("sh", &strings(&["-c", "exit 4"]), None, Duration::from_secs(5));
+        INTERRUPTED.store(false, Ordering::SeqCst);
+        assert_eq!(plain.unwrap().status, 4);
+        assert_eq!(interruptible, Err(SandboxError::Interrupted));
+    }
+
+    #[test]
+    fn sigterm_and_sigint_set_the_flag_through_the_installed_handlers() {
+        let _guard = PROCESS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        install_signal_handlers();
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            INTERRUPTED.store(false, Ordering::SeqCst);
+            // SAFETY: raise(3) to this process, whose handler only stores to the atomic.
+            unsafe { libc::raise(signal) };
+            assert!(interrupted(), "signal {signal}");
+        }
+        INTERRUPTED.store(false, Ordering::SeqCst);
+        // Put the default back, so a later signal in this test process is not swallowed.
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: restores the default action.
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+        }
     }
 
     #[test]

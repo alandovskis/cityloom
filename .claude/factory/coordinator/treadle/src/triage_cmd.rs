@@ -69,6 +69,8 @@ pub struct Env<'a> {
     pub git: &'a dyn CommandRunner,
     pub store: &'a Store,
     pub now: &'a dyn Fn() -> i64,
+    /// Whether Treadle was asked to stop (Ctrl-C, SIGTERM): `compare` then runs no further issue.
+    pub interrupted: &'a dyn Fn() -> bool,
     /// Values a failure reason must never repeat (the Linear key).
     pub secrets: &'a [String],
 }
@@ -245,9 +247,21 @@ pub fn compare(env: &Env, limit: usize, out: &mut dyn Write, err: &mut dyn Write
             return EXIT_REFUSED;
         }
         let (mut agree, mut disagree, mut failed) = (0, 0, 0);
+        let mut stopped = false;
         for issue in &comparable {
+            if (env.interrupted)() {
+                stopped = true;
+                break;
+            }
             let session = issue.labels.iter().find_map(|l| verdict_of_label(env.cfg, l)).unwrap_or("none");
-            match run_one(env, &texts, issue).0 {
+            let result = run_one(env, &texts, issue).0;
+            if (env.interrupted)() {
+                // The run was cut short: its answer is not a result, and no later issue is run.
+                let _ = writeln!(out, "INTERRUPTED {}", issue.identifier);
+                stopped = true;
+                break;
+            }
+            match result {
                 Ok(value) => {
                     // The runner has validated the result, so the verdict is one of the three names.
                     let verdict = value.get("verdict").and_then(Value::as_str).unwrap_or("unknown").to_string();
@@ -264,8 +278,9 @@ pub fn compare(env: &Env, limit: usize, out: &mut dyn Write, err: &mut dyn Write
         for issue in &ambiguous {
             let _ = writeln!(out, "AMBIGUOUS-LABELS {}", issue.identifier);
         }
-        let _ = writeln!(out, "compared {}: {agree} agree, {disagree} DISAGREE, {failed} failed, {} AMBIGUOUS-LABELS", comparable.len(), ambiguous.len());
-        return if failed > 0 { EXIT_FAILED } else { EXIT_OK };
+        let _ =
+            writeln!(out, "compared {}: {agree} agree, {disagree} DISAGREE, {failed} failed, {} AMBIGUOUS-LABELS", agree + disagree + failed, ambiguous.len());
+        return if failed > 0 || stopped { EXIT_FAILED } else { EXIT_OK };
     }
     for issue in &ambiguous {
         let _ = writeln!(out, "AMBIGUOUS-LABELS {}", issue.identifier);
@@ -451,6 +466,17 @@ mod tests {
         git: &dyn CommandRunner,
         act: impl FnOnce(&Env, &mut Vec<u8>, &mut Vec<u8>) -> u8,
     ) -> Ran {
+        with_env_interrupt(f, issues, sandbox, git, &|| false, act)
+    }
+
+    fn with_env_interrupt(
+        f: &Fixture,
+        issues: &dyn IssueReader,
+        sandbox: &dyn Sandbox,
+        git: &dyn CommandRunner,
+        interrupted: &dyn Fn() -> bool,
+        act: impl FnOnce(&Env, &mut Vec<u8>, &mut Vec<u8>) -> u8,
+    ) -> Ran {
         let secrets = vec!["lin_api_SECRET".to_string()];
         let now = || NOW;
         let env = Env {
@@ -462,6 +488,7 @@ mod tests {
             git,
             store: &f.store,
             now: &now,
+            interrupted,
             secrets: &secrets,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -551,6 +578,32 @@ mod tests {
             assert!(!text.contains("Description 12") && !text.contains("RUN-TEXT") && !text.contains("lin_api_SECRET"), "{text}");
         }
         assert!(ran.out.is_empty());
+    }
+
+    #[test]
+    fn an_interrupt_stops_compare_after_the_run_it_cut_short() {
+        let f = fixture();
+        let c = &f.cfg;
+        let issues =
+            FakeIssues { issues: vec![issue(1, &[&c.feasible_label]), issue(2, &[&c.feasible_label]), issue(3, &[&c.feasible_label])], ..Default::default() };
+        let stop = std::rc::Rc::new(std::cell::Cell::new(false));
+        let raised = stop.clone();
+        let sandbox = FakeSandbox::answering(Box::new(move |prompt| {
+            if prompt.contains("Key: CLM-2") {
+                raised.set(true);
+                return Err(SandboxError::Interrupted);
+            }
+            Ok(ExecOutput { status: 0, stdout: stream(&verdict_json("feasible")), stderr: String::new() })
+        }));
+        let seen = stop.clone();
+        let ran = with_env_interrupt(&f, &issues, &sandbox, &FakeGit { status: 0 }, &move || seen.get(), |env, out, err| compare(env, 10, out, err));
+        assert_eq!(ran.code, EXIT_FAILED, "{}", ran.err);
+        let lines: Vec<&str> = ran.out.lines().collect();
+        assert_eq!(lines[0], "CLM-1 treadle=feasible session=feasible agree");
+        assert_eq!(lines[1], "INTERRUPTED CLM-2");
+        assert_eq!(lines[2], "compared 1: 1 agree, 0 DISAGREE, 0 failed, 0 AMBIGUOUS-LABELS");
+        assert_eq!(sandbox.station_sandboxes().len(), 2, "CLM-3 got no sandbox");
+        assert!(f.store.attempts().last().unwrap().detail.starts_with("interrupted"));
     }
 
     #[test]

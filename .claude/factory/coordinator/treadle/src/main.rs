@@ -40,6 +40,9 @@ const USAGE: &str = "usage:
   treadle station run triage <ISSUE> --config <treadle.toml> [--root <repository>]
   treadle triage compare [--limit <N>] --config <treadle.toml> [--root <repository>]";
 
+/// The exit code of a station command that Ctrl-C or SIGTERM ended (128 + SIGINT, as a shell reports it).
+const EXIT_INTERRUPTED: u8 = 130;
+
 /// The live site the deploy loop probes (`.claude/agents/deploy.md`, step 3).
 const SITE: &str = "https://cityloom.app";
 
@@ -248,6 +251,8 @@ fn run_triage(args: &Args, command: &triage_cmd::TriageCmd) -> Result<u8, String
     let secrets = vec![token.expose().to_string()];
     let linear = linear::LinearClient::new(linear::LINEAR_URL.to_string(), token).with_repo(cfg.repo.clone());
     let store = store::Store::open(&cfg.db_path).map_err(|e| e.to_string())?;
+    // Stations run sandboxes: an interrupt must end the running one and remove it, not leave Claude running.
+    sandbox::install_signal_handlers();
     let sbx = sandbox::Sbx::new(sandbox::Process);
     let now = || SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0);
     let env = triage_cmd::Env {
@@ -259,6 +264,7 @@ fn run_triage(args: &Args, command: &triage_cmd::TriageCmd) -> Result<u8, String
         git: &sandbox::Process,
         store: &store,
         now: &now,
+        interrupted: &sandbox::interrupted,
         secrets: &secrets,
     };
     let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
@@ -299,7 +305,14 @@ fn run(args: &[String]) -> Result<bool, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    let result = run(&args);
+    // Set only by the handlers a station command installs: the run was ended by Ctrl-C or SIGTERM, and its sandbox
+    // was removed on the way out.
+    if sandbox::interrupted() {
+        eprintln!("treadle: interrupted");
+        return ExitCode::from(EXIT_INTERRUPTED);
+    }
+    match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(message) => {

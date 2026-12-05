@@ -55,7 +55,7 @@ fn commit(output: &str) -> Result<String, String> {
 fn git(runner: &dyn CommandRunner, args: &[&str], timeout: Duration) -> Result<String, String> {
     let verb = args.iter().find(|a| matches!(**a, "clone" | "fetch" | "rev-parse" | "checkout" | "get-url")).copied().unwrap_or("git");
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    let output = runner.run("git", &args, None, timeout).map_err(|e| format!("git {verb} did not finish: {e:?}"))?;
+    let output = runner.run_interruptible("git", &args, None, timeout).map_err(|e| format!("git {verb} did not finish: {e:?}"))?;
     if output.status != 0 {
         let line = output.stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
         return Err(format!("git {verb} exited {}: {line}", output.status));

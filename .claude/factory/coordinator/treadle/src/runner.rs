@@ -30,7 +30,10 @@ const PROVIDER: &str = "claude";
 pub(crate) const HOME: &str = "/home/station";
 /// Each setup command is quick; this stops one from hanging the run.
 const STEP_TIMEOUT: Duration = Duration::from_secs(60);
-const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Claude runs under coreutils `timeout` for the run's timeout plus this, so a `claude` that outlives a lost `sbx exec`
+/// ends itself.
+const CLAUDE_BACKSTOP_SLACK_SECS: u64 = 60;
 /// How much of a reason, an error or a note is kept in the attempt row.
 const DETAIL_MAX_CHARS: usize = 200;
 
@@ -133,6 +136,7 @@ pub(crate) fn describe(error: &SandboxError) -> String {
     match error {
         SandboxError::NotFound => "the sandbox was not found".to_string(),
         SandboxError::TimedOut => "the command timed out".to_string(),
+        SandboxError::Interrupted => "interrupted".to_string(),
         SandboxError::Failed(message) => message.clone(),
     }
 }
@@ -233,20 +237,31 @@ fn prepare(cfg: &RunnerConfig, job: &StationJob, started_at: i64) -> Result<(Str
     Ok((name, command, check))
 }
 
-/// The run's argument vector: `build`'s, behind `env -u NAME ...` for each of [`UNSET_ENV`], so those variables are
-/// gone even if the sandbox's environment holds them (the subscription sign-in must be what is used). `env` replaces
-/// itself with `claude`, so `pkill -f 'claude -p .*<marker>'` still matches the process's command line.
-fn claude_argv(command: &StationCommand) -> Vec<String> {
+/// The run's argument vector: `build`'s, behind `timeout <timeout_seconds + 60> env -u NAME ...` (a `-u` for each of
+/// [`UNSET_ENV`]). The `-u`s remove those variables even if the sandbox's environment holds them (the subscription
+/// sign-in must be what is used). `timeout` is the backstop: a `claude` that outlives a lost `sbx exec` ends itself.
+/// `env` replaces itself with `claude`, so `pkill -f 'claude -p .*<marker>'` still matches the process's command line
+/// (the marker is the prompt's first bytes, well inside the 4096 that `pkill` reads).
+fn claude_argv(command: &StationCommand, timeout_seconds: u64) -> Vec<String> {
     let unset = UNSET_ENV.iter().flat_map(|name| ["-u".to_string(), name.to_string()]);
-    std::iter::once("env".to_string()).chain(unset).chain(command.argv.iter().cloned()).collect()
+    let backstop = timeout_seconds.saturating_add(CLAUDE_BACKSTOP_SLACK_SECS).to_string();
+    ["timeout".to_string(), backstop, "env".to_string()].into_iter().chain(unset).chain(command.argv.iter().cloned()).collect()
 }
 
 /// Everything between creating the sandbox and removing it.
 /// Creates the sandbox and makes the restricted user in it. The error is the reason (redacted, clipped) and the fixed
 /// detail for the attempt row.
+/// The reason and the fixed detail of a run that Treadle's own interrupt ended.
+fn interrupted_run() -> (String, String) {
+    ("the station was interrupted".to_string(), "interrupted".to_string())
+}
+
 pub(crate) fn provision(sandbox: &dyn Sandbox, cfg: &RunnerConfig, name: &str, secrets: &[String]) -> Result<(), (String, String)> {
     let spec = SandboxSpec { name: name.to_string(), source_repo: cfg.source_repo.clone(), cpus: cfg.cpus, memory: cfg.memory.clone() };
     if let Err(e) = sandbox.create(&spec) {
+        if e == SandboxError::Interrupted {
+            return Err(interrupted_run());
+        }
         return Err((format!("the sandbox could not be created: {}", clip(&describe(&e), secrets)), "the sandbox could not be created".to_string()));
     }
     let clone = cfg.source_repo.to_string_lossy();
@@ -255,6 +270,7 @@ pub(crate) fn provision(sandbox: &dyn Sandbox, cfg: &RunnerConfig, name: &str, s
         let (problem, detail) = match sandbox.exec(name, ExecUser::Root, &[], None, step, STEP_TIMEOUT) {
             Ok(output) if output.status == 0 => continue,
             Ok(output) => (format!("exited {}", output.status), format!("setup step {index} failed with status {}", output.status)),
+            Err(SandboxError::Interrupted) => return Err(interrupted_run()),
             Err(e) => (describe(&e), format!("setup step {index} failed")),
         };
         return Err((format!("sandbox setup failed at step {index} ({}): {}", step[0], clip(&problem, secrets)), detail));
@@ -280,12 +296,12 @@ fn execute(
     let mut env = command.env.clone();
     env.push(("HOME".to_string(), HOME.to_string()));
     let timeout = Duration::from_secs(cfg.timeout_seconds);
-    match sandbox.exec(name, ExecUser::Uid(cfg.restricted_uid), &env, Some(&clone), &claude_argv(command), timeout) {
+    match sandbox.exec(name, ExecUser::Uid(cfg.restricted_uid), &env, Some(&clone), &claude_argv(command, cfg.timeout_seconds), timeout) {
         Ok(output) => interpret(job, check, output.status, &output.stdout, parse),
-        Err(SandboxError::TimedOut) => {
+        Err(stopped @ (SandboxError::TimedOut | SandboxError::Interrupted)) => {
             // The host-side `sbx exec` is already killed; this stops Claude itself, which would otherwise outlive it
-            // until the sandbox is removed.
-            let note = match sandbox.exec(name, ExecUser::Root, &[], None, &stop_command(&command.marker), STOP_TIMEOUT) {
+            // until the sandbox is removed. Shielded: an interrupt must not cut the cleanup short.
+            let note = match sandbox.exec_shielded(name, ExecUser::Root, &[], None, &stop_command(&command.marker), STOP_TIMEOUT) {
                 Ok(output) => match output.status {
                     0 => "stop signal sent to claude".to_string(),
                     1 => "stop signal matched nothing".to_string(),
@@ -293,7 +309,12 @@ fn execute(
                 },
                 Err(_) => "stop signal could not be sent".to_string(),
             };
-            Body { notes: vec![note], ..Body::failed(format!("the station timed out after {} seconds", cfg.timeout_seconds), "timed out") }
+            let (reason, detail) = if stopped == SandboxError::Interrupted {
+                interrupted_run()
+            } else {
+                (format!("the station timed out after {} seconds", cfg.timeout_seconds), "timed out".to_string())
+            };
+            Body { notes: vec![note], ..Body::failed(reason, detail) }
         }
         Err(SandboxError::NotFound) => {
             // `sbx exec` exits 125 for "could not run the command", which is not always a missing sandbox.
@@ -415,7 +436,8 @@ pub struct Sweep {
 /// sweep.
 ///
 /// Limits: a coordinator killed with SIGKILL leaves its sandbox until that sandbox is old enough for a sweep.
-/// Ctrl-C or SIGTERM of Treadle itself is not handled here, so the same applies to them.
+/// Ctrl-C and SIGTERM of a station command are handled (the run is stopped and its sandbox removed), so only a
+/// kill that cannot be caught leaves one.
 pub fn remove_stale(sandbox: &dyn Sandbox, now: i64, max_age_secs: i64) -> Sweep {
     let mut sweep = Sweep::default();
     let names = match sandbox.list_named(SANDBOX_PREFIX) {
@@ -466,6 +488,10 @@ mod tests {
         pkill_status: i32,
         /// Index of a setup command that fails with this status.
         setup_fails_at: Option<(usize, i32)>,
+        /// What `create` answers.
+        create: Result<(), SandboxError>,
+        /// How many commands came through `exec_shielded`.
+        shielded: RefCell<Vec<String>>,
     }
 
     impl Fake {
@@ -478,6 +504,8 @@ mod tests {
                 lists_what_is_asked: false,
                 pkill_status: 0,
                 setup_fails_at: None,
+                create: Ok(()),
+                shielded: RefCell::default(),
             }
         }
         fn calls(&self) -> Vec<Call> {
@@ -491,7 +519,19 @@ mod tests {
     impl Sandbox for Fake {
         fn create(&self, spec: &SandboxSpec) -> Result<(), SandboxError> {
             self.calls.borrow_mut().push(Call::Create(spec.clone()));
-            Ok(())
+            self.create.clone()
+        }
+        fn exec_shielded(
+            &self,
+            name: &str,
+            user: ExecUser,
+            env: &[(String, String)],
+            workdir: Option<&str>,
+            argv: &[String],
+            timeout: Duration,
+        ) -> Result<ExecOutput, SandboxError> {
+            self.shielded.borrow_mut().push(argv[0].clone());
+            self.exec(name, user, env, workdir, argv, timeout)
         }
         fn exec(
             &self,
@@ -506,7 +546,7 @@ mod tests {
             self.calls.borrow_mut().push(Call::Exec { name: name.into(), user, env: env.to_vec(), workdir: workdir.map(str::to_string), argv: argv.to_vec() });
             let ok = Ok(ExecOutput { status: 0, stdout: String::new(), stderr: String::new() });
             match (user, argv[0].as_str()) {
-                (ExecUser::Uid(_), "env") => self.claude.clone(),
+                (ExecUser::Uid(_), "timeout") => self.claude.clone(),
                 (ExecUser::Root, "pkill") => Ok(ExecOutput { status: self.pkill_status, stdout: String::new(), stderr: String::new() }),
                 (ExecUser::Root, _) => match self.setup_fails_at {
                     Some((i, status)) if i == setup_index => Ok(ExecOutput { status, stdout: String::new(), stderr: "boom".into() }),
@@ -647,8 +687,11 @@ mod tests {
         assert_eq!(env, vec![("HOME".to_string(), "/home/station".to_string())]);
         assert_eq!(workdir.as_deref(), Some("/srv/repo"));
         assert_eq!(name, run.sandbox);
-        assert_eq!(&argv[..11], ["env", "-u", "ANTHROPIC_API_KEY", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN", "-u", "MCP_SENTINEL_TOKEN_NAME", "claude", "-p"]);
-        assert!(argv[11].contains(PROMPT_TEXT) && argv[11].contains("Judge the issue.") && !argv[11].contains("name: triage"));
+        assert_eq!(
+            &argv[..13],
+            ["timeout", "960", "env", "-u", "ANTHROPIC_API_KEY", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN", "-u", "MCP_SENTINEL_TOKEN_NAME", "claude", "-p"]
+        );
+        assert!(argv[13].contains(PROMPT_TEXT) && argv[13].contains("Judge the issue.") && !argv[13].contains("name: triage"));
     }
 
     #[test]
@@ -664,7 +707,7 @@ mod tests {
         assert_eq!(&argv[..3], ["pkill", "-TERM", "-f"]);
         assert!(argv[3].starts_with("claude -p .*treadle-run:CLM-12:") && argv[3].ends_with(":end"));
         // The marker in the pattern is the one in Claude's prompt.
-        let prompt = execs_of(&fake, ExecUser::Uid(2001)).remove(0)[11].clone();
+        let prompt = execs_of(&fake, ExecUser::Uid(2001)).remove(0)[13].clone();
         assert!(prompt.contains(argv[3].strip_prefix("claude -p .*").unwrap()));
         assert_eq!(calls[n - 1], Call::Remove(run.sandbox.clone()));
         // Nothing else waited on the sandbox after the timeout.
@@ -849,7 +892,7 @@ mod tests {
         assert_ne!(a.sandbox, b.sandbox);
         assert!(a.sandbox.starts_with("treadle-triage-500-") && b.sandbox.starts_with("treadle-triage-500-"));
         // The fragment is its own draw: the marker nonce is not in the name.
-        let prompt_marker = |fake: &Fake| execs_of(fake, ExecUser::Uid(2001))[0][11].rsplit_once("treadle-run:").unwrap().1.to_string();
+        let prompt_marker = |fake: &Fake| execs_of(fake, ExecUser::Uid(2001))[0][13].rsplit_once("treadle-run:").unwrap().1.to_string();
         let fake = Fake::answering(done(stream(VALID, "[]", false, "ok")));
         let c = one(&fake);
         let nonce = prompt_marker(&fake).split(':').nth(1).unwrap().to_string();
@@ -857,22 +900,65 @@ mod tests {
     }
 
     #[test]
-    fn claude_runs_behind_env_unsetting_the_host_credential_variables_and_pkill_still_matches_it() {
+    fn claude_runs_behind_timeout_and_env_unsetting_the_host_credential_variables_and_pkill_still_matches_it() {
         let (_dir, store) = new_store();
         let fake = Fake::answering(done(stream(VALID, "[]", false, "ok")));
         run(&fake, &store, NONE);
         let argv = execs_of(&fake, ExecUser::Uid(2001)).remove(0);
-        assert_eq!(&argv[..10], ["env", "-u", "ANTHROPIC_API_KEY", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN", "-u", "MCP_SENTINEL_TOKEN_NAME", "claude"]);
+        assert_eq!(
+            &argv[..12],
+            ["timeout", "960", "env", "-u", "ANTHROPIC_API_KEY", "-u", "GH_TOKEN", "-u", "GITHUB_TOKEN", "-u", "MCP_SENTINEL_TOKEN_NAME", "claude"]
+        );
         // `env` execs claude, so the process's command line is `claude -p <prompt> ... ` (the kernel joins argv with
         // spaces). The pattern `claude -p .*<marker>` is a regex: literal text, any characters, literal text.
-        let cmdline = argv[9..].join(" ");
+        let cmdline = argv[11..].join(" ");
         let marker = cmdline.split("treadle-run:").nth(1).and_then(|m| m.split_whitespace().next()).map(|m| format!("treadle-run:{m}")).unwrap();
         let stop = stop_command(&marker);
         let (head, tail) = stop[3].split_once(".*").unwrap();
         let start = cmdline.find(head).expect("the cmdline starts with the pattern's head");
         assert!(cmdline[start + head.len()..].contains(tail), "the marker follows the head");
         // The wrapper's own line, which `env` replaces, would also match: no extra process matches differently.
-        assert!(!argv[..9].join(" ").contains(head));
+        assert!(!argv[..11].join(" ").contains(head));
+        // Whole-line match as procps sees it: the line starts `timeout 960 env ...` and holds the pattern well inside 4096 bytes.
+        assert!(argv.join(" ").find(head).unwrap() < 200 && argv.join(" ").find(tail).unwrap() < 4096);
+    }
+
+    #[test]
+    fn an_interrupt_during_claude_signals_it_inside_then_removes_the_sandbox_and_records_interrupted() {
+        let (_dir, store) = new_store();
+        let fake = Fake::answering(Err(SandboxError::Interrupted));
+        let run = run(&fake, &store, &[]);
+        assert!(reason(&run).contains("interrupted"), "{}", reason(&run));
+        let calls = fake.calls();
+        let n = calls.len();
+        let Call::Exec { user, argv, .. } = &calls[n - 2] else { panic!("{calls:?}") };
+        assert_eq!((*user, &argv[..3]), (ExecUser::Root, &["pkill".to_string(), "-TERM".to_string(), "-f".to_string()][..]));
+        assert_eq!(calls[n - 1], Call::Remove(run.sandbox.clone()));
+        // The stop signal went through the shielded path, so an interrupt could not have cut it short.
+        assert_eq!(*fake.shielded.borrow(), ["pkill"]);
+        assert_eq!(store.attempts()[0].detail, "interrupted; stop signal sent to claude");
+        assert_eq!(store.attempts()[0].outcome, "failed");
+    }
+
+    #[test]
+    fn an_interrupt_during_create_still_removes_the_sandbox_and_records_interrupted() {
+        let (_dir, store) = new_store();
+        let mut fake = Fake::answering(done(String::new()));
+        fake.create = Err(SandboxError::Interrupted);
+        let run = run(&fake, &store, &[]);
+        assert!(reason(&run).contains("interrupted"), "{}", reason(&run));
+        assert_eq!(fake.removed(), vec![run.sandbox.clone()]);
+        assert!(execs_of(&fake, ExecUser::Uid(2001)).is_empty());
+        assert!(execs_of(&fake, ExecUser::Root).is_empty());
+        assert_eq!(store.attempts()[0].detail, "interrupted");
+    }
+
+    #[test]
+    fn the_backstop_timeout_is_the_run_timeout_plus_a_minute() {
+        let command = build(Station::Triage, "p", "{}", &cfg(), "r1", "0123456789abcdef0123456789abcdef").unwrap();
+        assert_eq!(&claude_argv(&command, 900)[..3], ["timeout", "960", "env"]);
+        assert_eq!(&claude_argv(&command, 1)[..2], ["timeout", "61"]);
+        assert_eq!(&claude_argv(&command, u64::MAX)[..2], ["timeout", &u64::MAX.to_string()]);
     }
 
     #[test]
