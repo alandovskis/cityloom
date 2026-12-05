@@ -270,8 +270,8 @@ pub fn build_batch(env: &Env, approved: &[ApprovedPr]) -> Result<Batch, Stop> {
     }
     let mut prs = approved.to_vec();
     prs.sort_by_key(|p| p.number);
-    if let Some(bad) = prs.iter().find(|p| p.head.len() != 40 || !p.head.bytes().all(|b| b.is_ascii_hexdigit())) {
-        return Err(early("step 1", format!("PR #{} has no full head (40 hex characters): {:?}", bad.number, bad.head)));
+    if let Some(bad) = prs.iter().find(|p| p.head.len() != 40 || !p.head.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) {
+        return Err(early("step 1", format!("PR #{} has no full head (40 lowercase hex characters): {:?}", bad.number, bad.head)));
     }
     if prs.windows(2).any(|w| w[0].number == w[1].number) {
         return Err(early("step 1", "a PR is on the approved list twice".to_string()));
@@ -309,8 +309,9 @@ pub fn build_batch(env: &Env, approved: &[ApprovedPr]) -> Result<Batch, Stop> {
     if !added {
         return Err(early("step 2.3", "the branch already exists after five waits".to_string()));
     }
-    let start = env.git_ok(w, &["rev-parse", "HEAD"]).map_err(|e| early("step 2.4", e))?.trim().to_string();
+    // From here the worktree and the branch exist: every stop names them.
     let run = Run { env, stamp: stamp.clone() };
+    let start = env.git_ok(w, &["rev-parse", "HEAD"]).map_err(|e| run.stop("step 2.4", e))?.trim().to_string();
 
     // 3. Merge each PR.
     let mut included: Vec<Included> = Vec::new();
@@ -1053,5 +1054,25 @@ mod tests {
         let r = run(&prs, |l| l.contains("worktree add").then(|| status(128, "", "fatal: no")));
         let left = &stop_of(&r).state_left;
         assert!(left.contains(W) && !left.contains("nothing was changed"), "{left}");
+    }
+
+    #[test]
+    fn a_failed_start_read_names_the_worktree_and_branch_left_in_place() {
+        let prs = [approved(5, 'a', None)];
+        let r = run(&prs, |l| (l == format!("git -C {W} rev-parse HEAD")).then(|| status(128, "", "fatal: bad")));
+        let stop = stop_of(&r);
+        assert_eq!(stop.step, "step 2.4");
+        assert!(stop.state_left.contains(W) && stop.state_left.contains("integration/20261205-1000"), "{stop:?}");
+        assert!(!stop.state_left.contains("no integration branch was made"), "{stop:?}");
+    }
+
+    #[test]
+    fn a_head_must_be_lowercase_hex_of_exactly_40_characters() {
+        // gh prints lowercase heads, so an uppercase one is refused as not the head the loop read.
+        for bad in [&"a".repeat(39), &"A".repeat(40)] {
+            let prs = [ApprovedPr { head: bad.to_string(), ..approved(5, 'a', None) }];
+            let r = run(&prs, |_| None);
+            assert!(stop_of(&r).why.contains("full head"), "{bad}");
+        }
     }
 }
