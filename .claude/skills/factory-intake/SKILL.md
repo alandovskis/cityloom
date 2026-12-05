@@ -13,6 +13,8 @@ One pass of the factory's intake loop (README, **Four loops**): while there is r
 
 README, **Before a pass**, steps 1 and 4 (the configuration and Linear). The intake builds nothing and touches no GitHub branch, so it needs no token and no database; `git fetch -q origin` is enough for the queue's look at branches.
 
+If `.claude/factory/owners.json` says `"intake": "treadle"`, say so and stop this pass: Treadle owns the intake loop (README, **Four loops**).
+
 ## 1. Issues it owns
 
 The issues of `linear.team` in `linear.states.working` with a `**Factory · triage: feasible**` record and no `**Factory · plan**` record, and no waiting label (README, **Where an issue is**, step 9): a pass stopped between triage and plan. Plan each (section 3) before taking new ones.
