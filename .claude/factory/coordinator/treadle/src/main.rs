@@ -9,6 +9,7 @@ mod linear;
 mod projects;
 mod runner;
 mod sandbox;
+mod selfcheck;
 mod shadow;
 mod site;
 mod source;

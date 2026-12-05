@@ -27,10 +27,10 @@ use crate::sandbox::{ExecUser, Sandbox, SandboxError, SandboxSpec};
 use crate::store::{StationAttempt, Store};
 
 /// What a stale sweep removes: every sandbox this program made. Others (`p0-claude`) are left alone.
-const SANDBOX_PREFIX: &str = "treadle-";
+pub(crate) const SANDBOX_PREFIX: &str = "treadle-";
 const PROVIDER: &str = "claude";
 /// The restricted user's home inside the sandbox.
-const HOME: &str = "/home/station";
+pub(crate) const HOME: &str = "/home/station";
 /// Each setup command is quick; this stops one from hanging the run.
 const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -99,10 +99,15 @@ fn station_name(station: Station) -> String {
 /// sandbox from a live one; `fragment` comes from its own random draw (not the run's marker nonce, which must stay
 /// unguessable) and keeps two runs that start in the same second apart.
 fn sandbox_name(station: Station, started_at: i64, fragment: &str) -> Result<String, String> {
+    named(&station_name(station), started_at, fragment)
+}
+
+/// `sandbox_name` for any label: a station's name, or `selfcheck` for the start-up check.
+pub(crate) fn named(label: &str, started_at: i64, fragment: &str) -> Result<String, String> {
     if started_at < 0 || fragment.is_empty() || !fragment.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err("a sandbox name needs a non-negative start time and a hex fragment".to_string());
     }
-    Ok(format!("{SANDBOX_PREFIX}{}-{started_at}-{}", station_name(station), &fragment[..fragment.len().min(8)]))
+    Ok(format!("{SANDBOX_PREFIX}{label}-{started_at}-{}", &fragment[..fragment.len().min(8)]))
 }
 
 /// The start time inside a name made by `sandbox_name`; `None` for any other `treadle-` name.
@@ -125,7 +130,7 @@ fn validator(station: Station) -> Option<Validator> {
     }
 }
 
-fn describe(error: &SandboxError) -> String {
+pub(crate) fn describe(error: &SandboxError) -> String {
     match error {
         SandboxError::NotFound => "the sandbox was not found".to_string(),
         SandboxError::TimedOut => "the command timed out".to_string(),
@@ -139,14 +144,19 @@ fn clip(text: &str, secrets: &[String]) -> String {
 
 /// Removes the sandbox when dropped, unless `remove` already did. This is the net under a panic that gets past
 /// `run_with`'s own handling; `remove` is the normal path and reports its error.
-struct Guard<'a> {
+pub(crate) struct Guard<'a> {
     sandbox: &'a dyn Sandbox,
     name: String,
     armed: bool,
 }
 
-impl Guard<'_> {
-    fn remove(&mut self) -> Option<String> {
+impl<'a> Guard<'a> {
+    /// Armed from the start: build it before `create`, as a create that failed half-way may have left a sandbox.
+    pub(crate) fn new(sandbox: &'a dyn Sandbox, name: String) -> Guard<'a> {
+        Guard { sandbox, name, armed: true }
+    }
+
+    pub(crate) fn remove(&mut self) -> Option<String> {
         self.armed = false;
         self.sandbox.remove(&self.name).err().map(|e| describe(&e))
     }
@@ -200,7 +210,7 @@ fn run_with(
         Err(reason) => (String::new(), Body::failed(reason, "the run could not be prepared")),
         Ok((name, command, check)) => {
             // Armed before `create`: a create that failed half-way may have left a sandbox behind.
-            let mut guard = Guard { sandbox, name: name.clone(), armed: true };
+            let mut guard = Guard::new(sandbox, name.clone());
             let mut body = catch_unwind(AssertUnwindSafe(|| execute(sandbox, cfg, job, &name, &command, check, parse)))
                 // The panic's text may quote the model's output, so it is not kept.
                 .unwrap_or_else(|_| Body::failed("internal error while running the station", "internal error"));
@@ -232,18 +242,12 @@ fn claude_argv(command: &StationCommand) -> Vec<String> {
 }
 
 /// Everything between creating the sandbox and removing it.
-fn execute(
-    sandbox: &dyn Sandbox,
-    cfg: &RunnerConfig,
-    job: &StationJob,
-    name: &str,
-    command: &StationCommand,
-    check: Validator,
-    parse: &dyn Fn(&str) -> Result<StreamResult, String>,
-) -> Body {
+/// Creates the sandbox and makes the restricted user in it. The error is the reason (redacted, clipped) and the fixed
+/// detail for the attempt row.
+pub(crate) fn provision(sandbox: &dyn Sandbox, cfg: &RunnerConfig, name: &str, secrets: &[String]) -> Result<(), (String, String)> {
     let spec = SandboxSpec { name: name.to_string(), source_repo: cfg.source_repo.clone(), cpus: cfg.cpus, memory: cfg.memory.clone() };
     if let Err(e) = sandbox.create(&spec) {
-        return Body::failed(format!("the sandbox could not be created: {}", clip(&describe(&e), job.secrets)), "the sandbox could not be created");
+        return Err((format!("the sandbox could not be created: {}", clip(&describe(&e), secrets)), "the sandbox could not be created".to_string()));
     }
     let clone = cfg.source_repo.to_string_lossy();
     for (index, step) in setup_commands(cfg.restricted_uid, &clone).iter().enumerate() {
@@ -253,8 +257,25 @@ fn execute(
             Ok(output) => (format!("exited {}", output.status), format!("setup step {index} failed with status {}", output.status)),
             Err(e) => (describe(&e), format!("setup step {index} failed")),
         };
-        return Body::failed(format!("sandbox setup failed at step {index} ({}): {}", step[0], clip(&problem, job.secrets)), detail);
+        return Err((format!("sandbox setup failed at step {index} ({}): {}", step[0], clip(&problem, secrets)), detail));
     }
+
+    Ok(())
+}
+
+fn execute(
+    sandbox: &dyn Sandbox,
+    cfg: &RunnerConfig,
+    job: &StationJob,
+    name: &str,
+    command: &StationCommand,
+    check: Validator,
+    parse: &dyn Fn(&str) -> Result<StreamResult, String>,
+) -> Body {
+    if let Err((reason, detail)) = provision(sandbox, cfg, name, job.secrets) {
+        return Body::failed(reason, detail);
+    }
+    let clone = cfg.source_repo.to_string_lossy();
 
     let mut env = command.env.clone();
     env.push(("HOME".to_string(), HOME.to_string()));
