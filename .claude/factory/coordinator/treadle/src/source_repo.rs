@@ -12,6 +12,24 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Brings the clone at `path` up to date with `remote` and returns the commit `origin/main` is at. A missing clone is
 /// made with `git clone`; an existing one is fetched. No shell is used, and `remote` may not look like an option.
 pub fn refresh(path: &Path, remote: &str, runner: &dyn CommandRunner) -> Result<String, String> {
+    // Config refuses an address with credentials, but an error must never repeat one: show only host and path.
+    let shown = host_and_path(remote);
+    refresh_inner(path, remote, runner).map_err(|error| if remote.is_empty() { error } else { error.replace(remote, &shown) })
+}
+
+/// An address without its scheme and user information: `https://user:tok@host/o/r.git` and `git@host:o/r.git` both
+/// give the host and the path.
+fn host_and_path(remote: &str) -> String {
+    let rest = remote.split_once("://").map_or(remote, |(_, rest)| rest);
+    let (authority, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    // The user information ends at the last `@` of the authority; an scp-like address has it before its `:path`.
+    match authority.rfind('@') {
+        Some(at) => format!("{}{tail}", &authority[at + 1..]),
+        None => rest.to_string(),
+    }
+}
+
+fn refresh_inner(path: &Path, remote: &str, runner: &dyn CommandRunner) -> Result<String, String> {
     // `--` guards `git clone`, but a remote that looks like an option is refused outright; `ext::` and its kin run a
     // command as a transport.
     if remote.is_empty() || remote.starts_with('-') || remote.contains("::") {
@@ -22,7 +40,7 @@ pub fn refresh(path: &Path, remote: &str, runner: &dyn CommandRunner) -> Result<
         // Never reuse a repository that is not this remote's.
         let origin = git(runner, &["-C", &shown, "remote", "get-url", "origin"], GIT_TIMEOUT)?;
         if origin.trim() != remote {
-            return Err(format!("{shown} is a clone of another repository, not {remote}"));
+            return Err(format!("{shown} is a clone of another repository, not {remote} (it is {})", host_and_path(origin.trim())));
         }
         git(runner, &["-C", &shown, "fetch", "--prune", "origin"], GIT_TIMEOUT)?;
     } else {
@@ -165,6 +183,32 @@ mod tests {
 
         let odd = Fake { fail_with: Some(ExecOutput { status: 0, stdout: "not a sha\n".into(), stderr: String::new() }), ..Fake::new() };
         assert!(refresh(&dir.path().join("repo"), "https://example.com/o/r.git", &odd).is_err());
+    }
+
+    #[test]
+    fn an_error_shows_the_remote_as_host_and_path_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "https://user:s3cr3t-tok@example.com/o/r.git";
+        // A failing git whose own message quotes the address.
+        let failing = Fake {
+            fail_with: Some(ExecOutput { status: 128, stdout: String::new(), stderr: format!("fatal: unable to access '{secret}/': timed out") }),
+            ..Fake::new()
+        };
+        let error = refresh(&dir.path().join("repo"), secret, &failing).unwrap_err();
+        assert!(!error.contains("s3cr3t-tok") && !error.contains("user:"), "{error}");
+        assert!(error.contains("example.com/o/r.git"), "{error}");
+        // An existing clone of another repository: neither side's credentials are repeated.
+        let path = dir.path().join("clone");
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        let other = Fake { origin: "https://bob:hunter2@example.com/x/y.git".into(), ..Fake::new() };
+        let error = refresh(&path, secret, &other).unwrap_err();
+        assert!(!error.contains("s3cr3t-tok") && !error.contains("hunter2") && !error.contains("bob"), "{error}");
+        assert!(error.contains("example.com/x/y.git"), "{error}");
+        // scp-like addresses lose their user name too; a bad address is refused without echoing credentials.
+        assert_eq!(host_and_path("git@github.com:o/r.git"), "github.com:o/r.git");
+        assert_eq!(host_and_path("https://example.com/o/r.git"), "example.com/o/r.git");
+        let bad = refresh(&dir.path().join("repo"), "--upload-pack=https://u:p@h/x", &Fake::new()).unwrap_err();
+        assert!(!bad.contains("u:p"), "{bad}");
     }
 
     #[test]

@@ -116,6 +116,16 @@ struct RawProject {
     paused: bool,
 }
 
+/// Whether an `http://` or `https://` address has a user name or password: an `@` before the first `/` after `://`.
+/// An scp-like `git@host:path` has no secret in it and is not what this asks about.
+fn http_userinfo(address: &str) -> bool {
+    let lower = address.to_ascii_lowercase();
+    let Some(rest) = ["http://", "https://"].iter().find(|scheme| lower.starts_with(**scheme)).map(|scheme| &address[scheme.len()..]) else {
+        return false;
+    };
+    rest.split('/').next().is_some_and(|authority| authority.contains('@'))
+}
+
 fn get<'a>(config: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').try_fold(config, |v, key| v.get(key))
 }
@@ -197,8 +207,17 @@ fn parse_runner(section: Option<&toml::Value>) -> Result<RunnerConfig, Vec<Strin
         let ok = !r.starts_with('-') && !r.contains("::") && !r.chars().any(char::is_whitespace);
         if !ok {
             problems.push("runner.source_remote must be a repository address (no spaces, not starting with -, no ::)".to_string());
+            return false;
         }
-        ok
+        // The address lands in the clone's `.git/config`, which the sandbox mounts and Claude can read.
+        if http_userinfo(r) {
+            problems.push(
+                "runner.source_remote must not carry a user name or password (https://user:token@host/...); use a credential helper, or an ssh address"
+                    .to_string(),
+            );
+            return false;
+        }
+        true
     });
     // A whole number from 1 to `max`, or one problem naming the key.
     let number = |key: &str, max: u64, problems: &mut Vec<String>| match table.get(key) {
@@ -652,6 +671,30 @@ mod tests {
             assert_eq!(problems.iter().filter(|p| p.starts_with(&format!("runner.{key} "))).count(), 1, "{key}: {problems:?}");
         }
         assert_eq!(problems.len(), 8, "{problems:?}");
+    }
+
+    #[test]
+    fn a_source_remote_with_a_user_name_or_password_is_one_named_problem() {
+        let (dir, token) = setup();
+        for remote in ["https://user:tok@example.com/o/r.git", "http://tok@example.com/o/r.git", "HTTPS://u:p@example.com", "https://u:p@example.com?x=/y"] {
+            let body = GOOD_RUNNER.replace("https://example.com/o/r.git", remote);
+            let toml = toml_for(dir.path(), &runner_toml(&token, &body));
+            let problems = load(dir.path(), &toml).expect("loads").runner().unwrap_err().to_vec();
+            assert_eq!(problems.len(), 1, "{remote}: {problems:?}");
+            assert!(problems[0].starts_with("runner.source_remote must not carry a user name or password"), "{problems:?}");
+            assert!(!problems[0].contains("tok") || problems[0].contains("token@host"), "the problem never repeats the address: {problems:?}");
+        }
+    }
+
+    #[test]
+    fn scp_like_ssh_and_plain_addresses_are_fine_and_an_at_sign_in_the_path_is_not_userinfo() {
+        let (dir, token) = setup();
+        for remote in ["git@github.com:o/r.git", "ssh://git@github.com/o/r.git", "https://example.com/o/r.git", "https://example.com/users/@me/r.git", "/srv/local/r.git"] {
+            let body = GOOD_RUNNER.replace("https://example.com/o/r.git", remote);
+            let toml = toml_for(dir.path(), &runner_toml(&token, &body));
+            let cfg = load(dir.path(), &toml).expect("loads");
+            assert_eq!(cfg.runner().expect(remote).source_remote, remote);
+        }
     }
 
     #[test]
