@@ -160,11 +160,18 @@ impl BatchPy<'_> {
     }
 
     pub fn level(&self, repo: &Path, base: &str, head: &str, body_file: &Path) -> LevelOutcome {
+        self.level_decided(repo, base, head, body_file).0
+    }
+
+    /// `level`, with the first line `batch.py level` printed: the words that decided a hand-back
+    /// (`the release level is none ...`), which a caller quotes. Empty when it printed nothing.
+    pub fn level_decided(&self, repo: &Path, base: &str, head: &str, body_file: &Path) -> (LevelOutcome, String) {
         let (repo, body) = (repo.to_string_lossy(), body_file.to_string_lossy());
         let (out, exit) = self.batch(&["level", "--repo", &repo, "--base", base, "--head", head, "--body-file", &body]);
+        let first = redact(out.stdout.lines().next().unwrap_or("").trim(), &[]);
         match parse_level(&out.stdout, exit) {
-            LevelOutcome::Unreadable(m) => LevelOutcome::Unreadable(with_stderr(m, &out.stderr)),
-            other => other,
+            LevelOutcome::Unreadable(m) => (LevelOutcome::Unreadable(with_stderr(m, &out.stderr)), first),
+            other => (other, first),
         }
     }
 

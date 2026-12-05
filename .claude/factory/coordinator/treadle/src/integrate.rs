@@ -666,7 +666,7 @@ pub fn private_scratch(parent: &Path) -> Result<PathBuf, String> {
 }
 
 /// Writes a file only the owner can read, never through a link.
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?;
     file.write_all(text.as_bytes())

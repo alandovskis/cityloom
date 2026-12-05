@@ -19,6 +19,9 @@ mod lock;
 // Task 12 (the merge pass) and Task 13 (the command) use it; until then only its tests do.
 #[cfg_attr(not(test), expect(dead_code))]
 mod merge_github;
+// Task 13 (the command) uses the pass; until then only its tests do.
+#[cfg_attr(not(test), expect(dead_code))]
+mod merge_pass;
 mod projects;
 mod runner;
 mod sandbox;
