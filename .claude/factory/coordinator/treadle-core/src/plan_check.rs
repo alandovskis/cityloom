@@ -112,16 +112,20 @@ fn mentions(text: &str, word: &str) -> bool {
     text.to_lowercase().contains(&word.to_lowercase())
 }
 
-const KNOWN_EXTENSIONS: [&str; 16] = ["rs", "toml", "md", "mdx", "json", "ts", "tsx", "js", "css", "ftl", "py", "sh", "yml", "yaml", "html", "sql"];
+const KNOWN_EXTENSIONS: [&str; 19] =
+    ["rs", "toml", "md", "mdx", "json", "ts", "tsx", "js", "css", "ftl", "py", "sh", "yml", "yaml", "html", "sql", "lock", "txt", "mjs"];
 
 /// A word that looks like a file: a path whose last segment has an extension,
 /// or a bare name with a known extension.
 fn names_a_file(item: &str) -> bool {
     item.split_whitespace().any(|token| {
-        let token = token.trim_matches(|c: char| "`,;:()[]\"'!?*_.".contains(c));
         if token.contains("://") {
             return false;
         }
+        let token = token.trim_start_matches(|c: char| "`,;:()[]\"'!?*_.".contains(c));
+        // A line, symbol or possessive after the name: `a.rs:42`, `a.rs::Type`, `a.rs#L10`, `a.rs's`.
+        let token = token.split([':', '#', '(', '\'']).next().unwrap_or("");
+        let token = token.trim_end_matches(|c: char| "`,;:()[]\"'!?*_.".contains(c));
         let last = token.rsplit('/').next().unwrap_or("");
         let Some((name, ext)) = last.rsplit_once('.') else {
             return false;
@@ -543,6 +547,8 @@ mod tests {
             "v1.2",
             "src/a/",
             "docs/1.2",
+            "https://x.y/a.rs",
+            "https://x.y/a.rs:42",
         ] {
             assert!(!names_a_file(text), "{text}");
         }
