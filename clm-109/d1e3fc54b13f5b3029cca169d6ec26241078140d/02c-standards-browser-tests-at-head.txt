@@ -1,0 +1,13 @@
+$ E2E_PORT=20109 npx playwright test tests/standards.spec.ts --project=ui
+Running 8 tests using 7 workers
+
+  ✓  1 [ui] › tests/standards.spec.ts:45:3 › standards profiles on the street page › with no profile the checks name no standard and the built-in standards are in force (3.8s)
+  ✓  6 [ui] › tests/standards.spec.ts:92:3 › standards profiles on the street page › a looser figure is allowed and shown as a warning (3.9s)
+  ✓  2 [ui] › tests/standards.spec.ts:101:3 › standards profiles on the street page › a target speed adds a check for the street's class that names the standard (4.0s)
+  ✓  4 [ui] › tests/standards.spec.ts:114:3 › standards profiles on the street page › a piece's width range names the standard that sets it (4.0s)
+  ✓  3 [ui] › tests/standards.spec.ts:76:3 › standards profiles on the street page › an invalid figure is refused with its range and nothing is kept (4.1s)
+  ✓  7 [ui] › tests/standards.spec.ts:54:3 › standards profiles on the street page › a profile is created, edited, chosen, and the access check names it with both figures (4.4s)
+  ✓  5 [ui] › tests/standards.spec.ts:130:3 › standards profiles on the street page › a profile is exported as a file, imported again, and removed after a question (4.6s)
+  ✓  8 [ui] › tests/standards.spec.ts:183:3 › the figures of the street checks, grouped as the checks are › a calming figure set in its group changes the raised-element check, and the built-in standards give the result back (2.7s)
+
+  8 passed (9.4s)

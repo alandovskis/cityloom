@@ -1,0 +1,29 @@
+PASS red gate
+  new test: cityloom_editor unittests src/lib.rs::shared::said::tests::an_area_is_said_in_the_page_s_units
+  new test: cityloom_editor unittests src/lib.rs::shared::units::tests::an_area_is_written_and_read_in_the_page_s_units
+  new test: cityloom_editor unittests src/lib.rs::standards::model::tests::a_speed_or_area_refusal_says_the_figure_and_its_range
+  new test: cityloom_editor unittests src/lib.rs::standards::model::tests::a_version_1_profile_reads_with_the_built_in_new_figures
+  new test: cityloom_editor unittests src/lib.rs::standards::model::tests::an_active_profile_s_new_figures_are_read_and_noted
+  new test: cityloom_editor unittests src/lib.rs::standards::model::tests::each_new_figure_ranges_from_half_to_double_its_built_in_value
+  new test: cityloom_editor unittests src/lib.rs::standards::model::tests::every_figure_s_built_in_value_is_today_s
+  new test: cityloom_editor unittests src/lib.rs::standards::model::tests::the_groups_hold_every_figure_once_in_form_order
+  new test: cityloom_editor unittests src/lib.rs::standards::store::tests::a_version_1_document_is_read_and_written_back_as_version_2
+  new test: cityloom_editor unittests src/lib.rs::standards::store::tests::a_version_1_export_imports_with_the_built_in_figures_for_what_it_does_not_set
+  new test: cityloom_editor unittests src/lib.rs::standards::store::tests::an_export_is_version_2_and_holds_the_new_figures
+  new test: cityloom_editor unittests src/lib.rs::standards::tests::an_out_of_range_new_figure_is_refused_with_its_range_and_nothing_is_kept
+  new test: cityloom_editor unittests src/lib.rs::standards::tests::the_edit_form_has_one_group_per_family_of_checks
+  new test: cityloom_editor unittests src/lib.rs::standards::tests::the_form_holds_every_figure_and_saves_each_in_its_measure
+  new test: cityloom_editor unittests src/lib.rs::standards::tests::the_groups_and_new_figures_are_worded_in_french
+  new test: cityloom_editor unittests src/lib.rs::street::model::calming::tests::a_profile_s_chicane_figures_set_its_build_outs_and_its_lengths
+  new test: cityloom_editor unittests src/lib.rs::street::model::calming::tests::a_profile_s_clearances_and_shortest_filter_set_their_checks
+  new test: cityloom_editor unittests src/lib.rs::street::model::calming::tests::a_profile_s_speed_ceilings_set_the_calming_speed_check
+  new test: cityloom_editor unittests src/lib.rs::street::model::calming::tests::a_profile_s_table_figures_set_the_length_check_the_shortest_and_the_default_table
+  new test: cityloom_editor unittests src/lib.rs::street::model::calming_shown::tests::the_drawn_ramp_is_the_profile_s
+  new test: cityloom_editor unittests src/lib.rs::street::model::green::tests::a_new_element_on_a_sidewalk_leaves_the_profile_s_clear_path
+  new test: cityloom_editor unittests src/lib.rs::street::model::green::tests::a_profile_s_green_figures_set_the_clear_path_sightline_and_bioswale_checks
+  new test: cityloom_editor unittests src/lib.rs::street::model::green::tests::a_profile_s_tree_figures_set_spacing_soil_and_a_new_tree_s_length
+  new test: cityloom_editor unittests src/lib.rs::street::model::profile::tests::a_check_that_reads_a_new_figure_names_the_standard
+  new test: cityloom_editor unittests src/lib.rs::street::model::profile::tests::with_no_profile_every_street_check_is_as_built_in
+  new test: cityloom_editor unittests src/lib.rs::street::model::stop::tests::a_profile_s_stop_figures_set_the_width_bike_shelter_and_junction_checks
+  new test: cityloom_editor unittests src/lib.rs::street::model::transition::tests::a_street_with_no_speed_takes_the_profile_s_transition_speed
+  new test: standards.spec.ts::the figures of the street checks, grouped as the checks are > a calming figure set in its group changes the raised-element check, and the built-in standards give the result back::ui

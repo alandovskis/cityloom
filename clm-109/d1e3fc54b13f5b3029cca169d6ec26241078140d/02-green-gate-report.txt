@@ -1,0 +1,5 @@
+FAIL green gate
+  problem: crates/cityloom_editor/src/street/model/school.rs: a #[cfg(test)] block changed since the red commit
+  problem: crates/cityloom_editor/src/street/model/stop.rs: a #[cfg(test)] block changed since the red commit
+
+A person accepted these two test-module import lines (added by the merge agent's SonarCloud fixes); every check of the gate passed at this head. See the green record on CLM-109.

@@ -1,0 +1,21 @@
+$ E2E_PORT=20109 npx playwright test tests/zz-capture-clm109.spec.ts
+en: 38 inputs: standards-rename, standards-access-lane, standards-speeds, standards-target-motorway, standards-target-arterial, standards-target-collector, standards-target-local, standards-target-pedestrian, standards-crossing-clearance, standards-door-buffer, standards-patio-walk, standards-stop-min, standards-boarding, standards-shelter-depth, standards-island-bike, standards-stop-junction-clear, standards-ramp, standards-table-min, standards-plateau-min, standards-table-speed, standards-calming-stop-clear, standards-calming-junction-clear, standards-chicane-buildout, standards-chicane-gap, standards-chicane-speed, standards-filter-min, standards-clear-path, standards-sightline, standards-bioswale-min, standards-tree-spacing-s, standards-tree-spacing-m, standards-tree-spacing-l, standards-tree-soil-s, standards-tree-soil-m, standards-tree-soil-l, standards-transition-speed, standards-width-min, standards-width-max
+fr-CA: groups 6: Rue | Bord de rue | Arrêts de transport en commun | Apaisement de la circulation | Arbres et plantations | Transitions entre les zones
+fr-CA: 38 inputs: standards-rename, standards-access-lane, standards-speeds, standards-target-motorway, standards-target-arterial, standards-target-collector, standards-target-local, standards-target-pedestrian, standards-crossing-clearance, standards-door-buffer, standards-patio-walk, standards-stop-min, standards-boarding, standards-shelter-depth, standards-island-bike, standards-stop-junction-clear, standards-ramp, standards-table-min, standards-plateau-min, standards-table-speed, standards-calming-stop-clear, standards-calming-junction-clear, standards-chicane-buildout, standards-chicane-gap, standards-chicane-speed, standards-filter-min, standards-clear-path, standards-sightline, standards-bioswale-min, standards-tree-spacing-s, standards-tree-spacing-m, standards-tree-spacing-l, standards-tree-soil-s, standards-tree-soil-m, standards-tree-soil-l, standards-transition-speed, standards-width-min, standards-width-max
+with "Long tables": class bad; text: Raised elements long enough, on a roadway: raised table at 0.0 m : fails A raised element of 7.0 m is too short: with ramps of 1.2 m it needs 9.0 m or more. Standard Long tables: 9.0 m (built-in 6.0 m) Source: named, figures not checked
+with the built-in standards: class ok; text: Raised elements long enough, on a roadway : passes Every raised element is long enough and stands on a roadway. Source: named, figures not checked
+  ✓  2 [ui] › tests/zz-capture-clm109.spec.ts:54:1 › a calming figure set in its group changes the raised-element check (en) (3.1s)
+en: ramp label: Ramp of a raised table (m)
+en: table speed label: Highest speed limit for a raised table (km/h)
+en: small tree soil label: Soil area for a small tree (m²)
+en: table-min 2 -> error: Shortest raised table must be between 3.0 m and 12.0 m.
+fr-CA: ramp label: Rampe d’un plateau surélevé (m)
+fr-CA: table speed label: Limite de vitesse la plus élevée pour un plateau surélevé (km/h)
+fr-CA: small tree soil label: Surface de terre pour un petit arbre (m²)
+en: table-speed 120 -> error: Highest speed limit for a raised table must be between 25 and 100 km/h.
+fr-CA: table-min 2 -> error: Plateau surélevé le plus court doit se situer entre 3,0 m et 12,0 m.
+fr-CA: table-speed 120 -> error: Limite de vitesse la plus élevée pour un plateau surélevé doit se situer entre 25 et 100 km/h.
+  ✓  3 [ui] › tests/zz-capture-clm109.spec.ts:16:3 › the profile's edit form (en) (3.8s)
+  ✓  1 [ui] › tests/zz-capture-clm109.spec.ts:16:3 › the profile's edit form (fr-CA) (3.9s)
+
+  3 passed (5.0s)

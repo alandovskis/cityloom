@@ -1,0 +1,43 @@
+$ git diff f0abd05d d1e3fc54
+diff --git a/crates/cityloom_editor/src/street/model/school.rs b/crates/cityloom_editor/src/street/model/school.rs
+index e56a6a34..8703e5bd 100644
+--- a/crates/cityloom_editor/src/street/model/school.rs
++++ b/crates/cityloom_editor/src/street/model/school.rs
+@@ -8,7 +8,7 @@
+ //! Every figure is a placeholder, UNVERIFIED: the speed and the length of a school zone are CityLoom's own.
+ 
+ use super::CalmingKind as Kind;
+-use super::calming::*;
++use super::calming::CalmingKindExt;
+ use super::zones::MIN_ZONE_MM;
+ use super::{Arg, Editor, Pick, Said, Segment, Speed, snap};
+ use cityloom_model::street::speed_in;
+@@ -134,6 +134,7 @@ impl Editor {
+ mod tests {
+     use super::*;
+     use crate::street::model::StreetExt;
++    use crate::street::model::calming::DEFAULT_TABLE_MM;
+     use crate::street::model::{Side, Speed, Street, Template, ZoneEnd, ZoneFrame};
+ 
+     fn editor(length_mm: i32, speed: Speed) -> Editor {
+diff --git a/crates/cityloom_editor/src/street/model/stop.rs b/crates/cityloom_editor/src/street/model/stop.rs
+index c7ca6a8d..e74a2d92 100644
+--- a/crates/cityloom_editor/src/street/model/stop.rs
++++ b/crates/cityloom_editor/src/street/model/stop.rs
+@@ -9,7 +9,7 @@ use super::{Stop, StopKind};
+ use serde::Serialize;
+ 
+ use super::curb::{CurbRefusal, Failure, SideView, StripCell, StripView, check_rows, curbside, selected_cell, side_word, strip_cells, toward_edge};
+-use super::stop_end::*;
++use super::stop_end::stop_gap_mm;
+ use super::{Arg, Check, Content, Editor, SNAP_MM, Said, Segment, ZoneEnd, ZoneFrame, snap, widest_walkway_mm};
+ use crate::shared::catalogue::{KINDS, REGIONS, Side, is_motor};
+ 
+@@ -544,6 +544,7 @@ mod tests {
+     use crate::street::model::Street;
+     use crate::street::model::StreetExt;
+     use crate::street::model::ZoneEnd;
++    use crate::street::model::stop_end::STOP_CLEAR_MM;
+     use crate::street::model::{Instance, Use};
+ 
+     const LEN: i32 = 60_000;
