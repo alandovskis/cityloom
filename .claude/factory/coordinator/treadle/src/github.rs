@@ -147,6 +147,7 @@ impl<R: GhRunner> OpenPrs for GitHub<R> {
             }
             let number = pr.get("number").and_then(Value::as_u64).ok_or_else(|| SourceError::Malformed("a pull request has no number".to_string()))?;
             let endpoint = format!("repos/{}/pulls/{number}", self.repo);
+            // The jq expression is a fixed constant, never built from input.
             let author = self.runner.run(&["api".to_string(), endpoint, "--jq".to_string(), ".user.type".to_string()])?;
             if author.trim() == "Bot" {
                 count += 1;

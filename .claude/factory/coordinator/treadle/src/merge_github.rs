@@ -400,7 +400,8 @@ fn check_git(args: &[String]) -> Result<(), SourceError> {
 
 /// Whether a `gh` call is a read of the allowed kind, by a strict grammar (an attached or `=`
 /// form of a flag is no flag of the grammar, so it is refused):
-/// - `api [--paginate] [-q|--jq <expr>] repos/<endpoint>`: a GET of one repository endpoint.
+/// - `api [--paginate] repos/<endpoint>`: a GET of one repository endpoint, with no `..`. No
+///   `--jq`: a jq expression is evaluated in the process and can read the environment (`$ENV`).
 /// - `pr list|view|checks [<number>] [--repo|--base|--state|--limit|--json <value>]...`
 /// - `run list [--repo|--branch|--workflow|--limit|--json <value>]...`
 ///
@@ -417,22 +418,20 @@ fn gh_call_allowed(args: &[String]) -> bool {
 }
 
 fn api_allowed(rest: &[&str]) -> bool {
-    let (mut endpoints, mut i) = (0, 0);
-    while i < rest.len() {
-        match rest[i] {
+    let mut endpoints = 0;
+    for word in rest {
+        match *word {
             "--paginate" => {}
-            "-q" | "--jq" => {
-                i += 1;
-                if rest.get(i).is_none_or(|v| v.starts_with('-')) {
-                    return false;
-                }
-            }
-            endpoint if endpoint.starts_with("repos/") => endpoints += 1,
+            endpoint if endpoint.starts_with("repos/") && !climbs_out(endpoint) => endpoints += 1,
             _ => return false,
         }
-        i += 1;
     }
     endpoints == 1
+}
+
+/// Whether an endpoint has a `..` segment (or an encoded dot), which could leave `repos/`.
+fn climbs_out(endpoint: &str) -> bool {
+    endpoint.to_ascii_lowercase().contains("%2e") || endpoint.split(['/', '?', '&', '=']).any(|segment| segment == "..")
 }
 
 /// Flags of `allowed` with a value that does not start with `-`, and, when `number`, one
@@ -1084,12 +1083,37 @@ mod tests {
         "fetch_base",
     ];
 
+    /// The names of the functions a source declares `pub`, whatever the visibility and the
+    /// qualifiers (`pub(crate)`, `const`, `async`, `unsafe`). A guard against forgetting a
+    /// method, not a proof: it reads the start of each line.
+    fn pub_fn_names(source: &str) -> Vec<&str> {
+        source
+            .lines()
+            .filter_map(|line| {
+                let mut rest = line.trim_start().strip_prefix("pub")?;
+                if let Some(inner) = rest.strip_prefix('(') {
+                    rest = &inner[inner.find(')')? + 1..];
+                }
+                rest = rest.strip_prefix(' ')?;
+                while let Some(tail) = ["const ", "async ", "unsafe "].iter().find_map(|q| rest.strip_prefix(q)) {
+                    rest = tail;
+                }
+                rest.strip_prefix("fn ")?.split(['(', '<']).next()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_method_scanner_finds_every_form_of_pub_fn() {
+        let source = "pub fn a() {}\n    pub(crate) fn b(x: u8) {}\n    pub async fn c() {}\n    pub const fn d() {}\n    pub(super) const unsafe fn e<T>() {}\n    pub(in crate::x) async fn f() {}\n    fn private() {}\n    pub struct NotAFn;\n    pub const NAME: u8 = 1;\n    // pub fn commented() {}\n";
+        assert_eq!(pub_fn_names(source), ["a", "b", "c", "d", "e", "f"]);
+    }
+
     #[test]
     fn every_public_method_is_exercised() {
         let source = include_str!("merge_github.rs");
         let production = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
-        let mut found: Vec<&str> =
-            production.lines().filter_map(|l| l.trim_start().strip_prefix("pub fn ")).map(|r| r.split(['(', '<']).next().unwrap()).collect();
+        let mut found = pub_fn_names(production);
         found.sort_unstable();
         let mut listed = EXERCISED.to_vec();
         listed.sort_unstable();
@@ -1151,8 +1175,6 @@ mod tests {
         for ok in [
             &["api", "--paginate", "repos/o/r/pulls?state=closed&per_page=100"][..],
             &["api", "repos/o/r/pulls/1"],
-            &["api", "--paginate", "--jq", ".[]", "repos/o/r/pulls"],
-            &["api", "-q", ".x", "repos/o/r/pulls"],
             &["pr", "list", "--repo", "o/r", "--base", "main", "--state", "open", "--limit", "200", "--json", "number"],
             &["pr", "view", "1", "--repo", "o/r", "--json", "state"],
             &["pr", "checks", "1", "--repo", "o/r", "--json", "name,bucket,link"],
@@ -1192,7 +1214,17 @@ mod tests {
             &["api", "-H", "X-HTTP-Method-Override: POST", "repos/o/r/x"],
             &["api", "--header", "X-HTTP-Method-Override: POST", "repos/o/r/x"],
             &["api", "--header=X-HTTP-Method-Override: POST", "repos/o/r/x"],
-            &["api", "--paginate", "--jq", "-x", "repos/o/r/x"],
+            // A jq expression is evaluated in the process and can read the environment.
+            &["api", "--jq", "$ENV.GH_TOKEN", "repos/x/y"],
+            &["api", "-q", "env", "repos/x/y"],
+            &["api", "--jq=env", "repos/x/y"],
+            &["api", "repos/x/y", "--jq", ".x"],
+            // A path that climbs out of `repos/`.
+            &["api", "repos/../../user"],
+            &["api", "repos/o/../../user"],
+            &["api", "repos/o/r/.."],
+            &["api", "repos/o/r/%2e%2e/x"],
+            &["api", "repos/o/r/pulls?x=../y"],
             // Unknown flags and positionals of `pr` and `run`.
             &["pr", "list", "--admin"],
             &["pr", "list", "--auto"],
