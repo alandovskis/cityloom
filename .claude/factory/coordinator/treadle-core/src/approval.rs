@@ -75,7 +75,7 @@ fn parse_review(r: &serde_json::Value) -> Result<Review, String> {
 }
 
 /// `2026-12-05T14:00:02Z` as seconds since the epoch.
-fn parse_time(s: &str) -> Result<i64, String> {
+pub fn parse_time(s: &str) -> Result<i64, String> {
     let bad = || format!("bad time `{s}`");
     let b = s.as_bytes();
     if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
