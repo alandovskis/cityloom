@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use serde_json::Value;
+use treadle_core::claude::redact;
 use treadle_core::facts::PrFacts;
 
 use crate::intake_queue::{OpenPrs, TakenElsewhere};
@@ -54,7 +55,7 @@ impl GhRunner for Gh {
     fn run(&self, args: &[String]) -> Result<String, SourceError> {
         let output = Command::new("gh").args(args).output().map_err(|e| SourceError::Command(format!("gh cannot be run: {e}")))?;
         if !output.status.success() {
-            return Err(SourceError::Command(format!("gh {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim())));
+            return Err(SourceError::Command(format!("gh {} failed: {}", args.join(" "), redact(String::from_utf8_lossy(&output.stderr).trim(), &[]))));
         }
         String::from_utf8(output.stdout).map_err(|e| SourceError::Malformed(e.to_string()))
     }
@@ -62,7 +63,7 @@ impl GhRunner for Gh {
     fn run_with_stderr(&self, args: &[String]) -> Result<(String, String), SourceError> {
         let output = Command::new("gh").args(args).output().map_err(|e| SourceError::Command(format!("gh cannot be run: {e}")))?;
         if !output.status.success() {
-            return Err(SourceError::Command(format!("gh {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim())));
+            return Err(SourceError::Command(format!("gh {} failed: {}", args.join(" "), redact(String::from_utf8_lossy(&output.stderr).trim(), &[]))));
         }
         read_lenient(output)
     }
