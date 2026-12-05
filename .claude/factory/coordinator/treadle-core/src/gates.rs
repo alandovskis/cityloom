@@ -12,18 +12,18 @@ pub struct CheckLine {
 }
 
 /// Reads tab-separated check lines. Empty lines are skipped; a line that is not three fields
-/// keeps its whole text as the bucket, so that `judge_checks` cannot read it as a pass.
+/// becomes an `unparsed line: <raw>` bucket, so that `judge_checks` cannot read it as a pass.
 pub fn parse_check_lines(stdout: &str) -> Vec<CheckLine> {
     stdout
         .lines()
         .map(|l| l.trim_end_matches('\r'))
         .filter(|l| !l.trim().is_empty())
         .map(|l| {
-            let mut f = l.splitn(3, '\t');
-            let bucket = f.next().unwrap_or("").to_string();
-            let name = f.next().unwrap_or("").to_string();
-            let link = f.next().unwrap_or("").to_string();
-            CheckLine { bucket, name, link }
+            let f: Vec<&str> = l.splitn(3, '\t').collect();
+            match f[..] {
+                [bucket, name, link] => CheckLine { bucket: bucket.to_string(), name: name.to_string(), link: link.to_string() },
+                _ => CheckLine { bucket: format!("unparsed line: {l}"), name: String::new(), link: String::new() },
+            }
         })
         .collect()
 }
@@ -235,6 +235,54 @@ mod tests {
         assert_eq!(got[0], CheckLine { bucket: "pass".into(), name: "build".into(), link: "https://a/1".into() });
         assert_eq!(got[1].bucket, "fail");
         assert_eq!(got[1].name, "test");
+    }
+
+    #[test]
+    fn a_truncated_line_is_never_a_pass() {
+        for raw in ["pass\n", "pass\tname\n"] {
+            let lines = parse_check_lines(raw);
+            assert_eq!(lines.len(), 1);
+            match judge_checks(&lines, "", None) {
+                ChecksVerdict::Unreadable(out) => assert!(out.contains(raw.trim_end()), "{out}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_tab_inside_the_last_field_keeps_the_bucket() {
+        let lines = parse_check_lines("fail\tname\thttps://a\tb\n");
+        assert_eq!(lines[0].bucket, "fail");
+        assert_eq!(judge_checks(&lines, "", None), ChecksVerdict::Failed);
+    }
+
+    #[test]
+    fn an_empty_changed_file_list_is_not_docs_only() {
+        assert_eq!(judge_checks(&[], NONE_REPORTED, Some(&[])), ChecksVerdict::NoneNotStarted);
+    }
+
+    #[test]
+    fn gate_no_check_line_clean_and_unapproved_waits() {
+        let p = PrFacts { checks: ChecksVerdict::NoneNotStarted, approval: unapproved(), ..facts() };
+        assert!(matches!(gate(&p), Gate::Waits(_)));
+    }
+
+    #[test]
+    fn gate_no_check_line_with_conflicts_is_back_to_implement() {
+        let p = PrFacts { checks: ChecksVerdict::NoneNotStarted, conflicts: ConflictOutcome::Conflicts(vec!["z.rs".into()]), ..facts() };
+        match gate(&p) {
+            Gate::BackToImplement(r) => assert!(r.contains("z.rs")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn gate_no_check_line_with_an_unreadable_trial_merge_is_leave() {
+        let p = PrFacts { checks: ChecksVerdict::NoneNotStarted, conflicts: ConflictOutcome::Unreadable("TRIAL-OUT".into()), ..facts() };
+        match gate(&p) {
+            Gate::Leave(r) => assert!(r.contains("TRIAL-OUT")),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -500,7 +548,7 @@ mod tests {
             PrFacts { level: LevelOutcome::Unreadable("LVL-OUT".into()), ..facts() },
             PrFacts { level: LevelOutcome::Refused("REF-OUT".into()), ..facts() },
         ];
-        let needles = ["", "CHK-OUT", "CONF-OUT", "LVL-OUT", "REF-OUT"];
+        let needles = ["in main", "CHK-OUT", "CONF-OUT", "LVL-OUT", "REF-OUT"];
         for (p, needle) in cases.iter().zip(needles) {
             match gate(p) {
                 Gate::Leave(r) => assert!(r.contains(needle), "{r}"),
