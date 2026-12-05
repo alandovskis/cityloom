@@ -26,7 +26,7 @@ use crate::batch_cmd::BatchPy;
 use crate::config::Config;
 use crate::github::GhRunner;
 use crate::integrate::{Env, IGh, LeftReason, Progress, Stop, StoreRerun, note_stop, run_dispatch, write_private};
-use crate::merge_github::{MergeReads, PrState, RunSummary};
+use crate::merge_github::{MergeReads, PrState, ReviewsError, RunSummary};
 use crate::projects::Projects;
 use crate::shell::Shell;
 use crate::source::{IssueSource, PrSource};
@@ -68,7 +68,7 @@ pub trait MergeSources {
     fn pr_view(&self, pr: u64) -> Result<PrState, String>;
     fn pr_author(&self, pr: u64) -> Result<String, String>;
     fn pr_url(&self, pr: u64) -> Result<String, String>;
-    fn reviews(&self, pr: u64) -> Result<Vec<Review>, String>;
+    fn reviews(&self, pr: u64) -> Result<Vec<Review>, ReviewsError>;
     /// The check lines and `gh`'s standard error.
     fn check_lines(&self, pr: u64) -> Result<(Vec<CheckLine>, String), String>;
     fn changed_files(&self, pr: u64, head: &str) -> Result<Vec<String>, String>;
@@ -131,6 +131,8 @@ pub struct MergeReport {
     pub stopped: Option<String>,
     /// `waiting for CI on #<B>`.
     pub waiting: Option<String>,
+    /// The store was read for an open stop.
+    pub store_checked: bool,
 }
 
 pub fn merge_once(env: &MergeEnv) -> MergeReport {
@@ -480,6 +482,11 @@ impl Pass<'_, '_> {
         for read in unreadable_reads(&facts) {
             self.unread(format!("{} (#{pr}): {read}", i.view.identifier));
         }
+        if let Some(why) = &unreadable_reviews {
+            // It waits, and a review it cannot parse could be a request for changes: it must not be
+            // what lets an empty list close an open batch.
+            self.unread(format!("{} (#{pr}) waits: {why}; nothing is dispatched while a review list cannot be parsed", i.view.identifier));
+        }
         let mut g = gate(&facts);
         // Step 5: a head other than the one the checks read is left for the next pass.
         if matches!(g, Gate::Approved { .. } | Gate::Waits(_)) {
@@ -527,7 +534,12 @@ impl Pass<'_, '_> {
         // person, never a crash and never an approval.
         let (approval, unreadable) = match reads.reviews(pr) {
             Ok(reviews) => (approval(&reviews, &head, &author), None),
-            Err(e) => (Approval::Waits(Wait::NoApprovalOfThisHead), Some(format!("the reviews could not be read: {e}"))),
+            // The read failed: nothing is known, and the pass says so and dispatches nothing.
+            Err(ReviewsError::Failed(e)) => {
+                return Err((Gate::Leave(format!("the reviews could not be read: {e}")), Some(format!("the reviews of #{pr} could not be read: {e}"))));
+            }
+            // One entry cannot be parsed (a ghost account): a wait for this PR, and no dispatch.
+            Err(ReviewsError::Unparseable(e)) => (Approval::Waits(Wait::NoApprovalOfThisHead), Some(format!("the reviews could not be parsed: {e}"))),
         };
         let facts = PrFacts {
             number: pr,
@@ -574,6 +586,7 @@ impl Pass<'_, '_> {
 
     /// Section 4.
     fn dispatch(&mut self, open: OpenIntegration, clear: Result<(), String>, approved: Vec<ApprovedPr>) -> Result<(), String> {
+        self.r.store_checked = self.env.store.is_some();
         let stop = match self.env.store {
             None => None,
             Some(store) => match store.open_stop() {
@@ -844,9 +857,8 @@ impl Pass<'_, '_> {
 pub fn render_report(r: &MergeReport, dry_run: bool) -> (String, bool) {
     let mut out = String::from("treadle merge once");
     if dry_run {
-        out.push_str(
-            " (dry run: only reads ran, git fetch among them; nothing was written to Linear or GitHub and no integrate run started; the store was not consulted, so an open stop was not checked)",
-        );
+        out.push_str(" (dry run: only reads ran, git fetch among them; nothing was written to Linear or GitHub and no integrate run started; ");
+        out.push_str(if r.store_checked { "the store was read for an open stop)" } else { "the store was not consulted, so an open stop was not checked)" });
     }
     out.push('\n');
     out.push_str(&format!("deploy: {}\n", r.deploy_clear.as_deref().unwrap_or("not judged")));
@@ -984,8 +996,8 @@ impl<R: GhRunner> MergeSources for LiveSources<'_, R> {
     fn pr_url(&self, pr: u64) -> Result<String, String> {
         self.reads.pr_url(pr).map_err(text)
     }
-    fn reviews(&self, pr: u64) -> Result<Vec<Review>, String> {
-        self.reads.reviews(pr).map_err(text)
+    fn reviews(&self, pr: u64) -> Result<Vec<Review>, ReviewsError> {
+        self.reads.reviews_checked(pr)
     }
     fn check_lines(&self, pr: u64) -> Result<(Vec<CheckLine>, String), String> {
         self.reads.check_lines(pr).map_err(text)
@@ -1129,7 +1141,7 @@ mod tests {
         lines: Vec<CheckLine>,
         stderr: String,
         files: Vec<String>,
-        reviews: Seq<Result<Vec<Review>, String>>,
+        reviews: Seq<Result<Vec<Review>, ReviewsError>>,
         author: String,
         in_main: Seq<Option<bool>>,
         conflicts: ConflictOutcome,
@@ -1326,9 +1338,9 @@ mod tests {
             }
             Ok(url(n))
         }
-        fn reviews(&self, n: u64) -> Result<Vec<Review>, String> {
+        fn reviews(&self, n: u64) -> Result<Vec<Review>, ReviewsError> {
             if self.down("reviews") {
-                return Err("gh is down".into());
+                return Err(ReviewsError::Failed("gh is down".into()));
             }
             self.prs[&n].reviews.next()
         }
@@ -1747,13 +1759,20 @@ mod tests {
     }
 
     #[test]
-    fn a_ghost_user_review_is_a_wait_not_an_error() {
+    fn a_ghost_user_review_is_a_wait_for_that_pr_and_blocks_the_dispatch() {
         let mut w = World::new().with_pr(1);
-        w.prs.get_mut(&10).unwrap().reviews = Seq::new(vec![Err("review 0: no `user`".into())]);
+        w.prs.get_mut(&10).unwrap().reviews = Seq::new(vec![Err(ReviewsError::Unparseable("review 0: no `user`".into()))]);
+        *w.open.borrow_mut() = OpenIntegration::One(50);
         let r = run(&w);
-        assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert!(r.prs[0].what.starts_with("waits") && r.prs[0].what.contains("review 0"), "{:?}", r.prs);
-        assert!(w.calls.borrow().is_empty());
+        assert!(writes(&w).is_empty(), "the PR is moved nowhere");
+        assert!(w.calls.borrow().is_empty(), "a ghost's request for changes must not be ignorable: #50 is not closed: {:?}", w.calls.borrow());
+        assert!(r.dispatch.contains("incomplete"), "{}", r.dispatch);
+        assert!(
+            r.errors.iter().any(|e| e.contains("CLM-1") && e.contains("#10") && e.contains("review 0")),
+            "the report says which PR and why: {:?}",
+            r.errors
+        );
     }
 
     #[test]
@@ -1961,34 +1980,39 @@ mod tests {
         w
     }
 
-    fn assert_nothing_dispatched(w: &World, r: &MergeReport, read: &str) {
+    fn assert_nothing_dispatched(w: &World, r: &MergeReport, read: &str, named: &str) {
         assert!(w.calls.borrow().is_empty(), "{read}: nothing is dispatched, #50 is not closed: {:?}", w.calls.borrow());
         assert!(writes(w).is_empty(), "{read}: {:?}", writes(w));
-        assert!(
-            r.errors.iter().any(|e| e.contains("down") || e.contains("exit 2") || e.contains("not fetched") || e.contains("could not be read")),
-            "{read}: the report says which read failed: {:?}",
-            r.errors
-        );
+        assert!(r.errors.iter().any(|e| e.contains(named)), "{read}: the report names the read (`{named}`): {:?}", r.errors);
         assert!(r.dispatch.contains("incomplete"), "{read}: {}", r.dispatch);
         assert!(!render_report(r, false).1);
     }
 
     #[test]
     fn a_read_that_fails_while_the_gates_read_a_pr_dispatches_nothing_and_says_which() {
-        let cases: Vec<(&str, Setup)> = vec![
-            ("pr_view", Box::new(|w| w.fail("pr_view", 0))),
-            ("pr_author", Box::new(|w| w.fail("pr_author", 0))),
-            ("check_lines", Box::new(|w| w.fail("check_lines", 0))),
-            ("the second head read", Box::new(|w| w.fail("pr_view", 1))),
-            ("head_in_main", Box::new(|w| w.prs.get_mut(&10).unwrap().in_main = Seq::new(vec![None]))),
-            ("the trial merge", Box::new(|w| w.prs.get_mut(&10).unwrap().conflicts = ConflictOutcome::Unreadable("exit 2 REFUSED not fetched".into()))),
-            ("the release level", Box::new(|w| w.prs.get_mut(&10).unwrap().level = (LevelOutcome::Unreadable("exit 2: Traceback".into()), String::new()))),
+        let cases: Vec<(&str, &str, Setup)> = vec![
+            ("pr_view", "#10 could not be read", Box::new(|w| w.fail("pr_view", 0))),
+            ("pr_author", "the author of #10 could not be read", Box::new(|w| w.fail("pr_author", 0))),
+            ("reviews", "the reviews of #10 could not be read", Box::new(|w| w.fail("reviews", 0))),
+            ("check_lines", "the checks could not be read", Box::new(|w| w.fail("check_lines", 0))),
+            ("the second head read", "the head could not be read again", Box::new(|w| w.fail("pr_view", 1))),
+            ("head_in_main", "whether the head is in the base could not be read", Box::new(|w| w.prs.get_mut(&10).unwrap().in_main = Seq::new(vec![None]))),
+            (
+                "the trial merge",
+                "the trial merge could not be read",
+                Box::new(|w| w.prs.get_mut(&10).unwrap().conflicts = ConflictOutcome::Unreadable("exit 2 REFUSED not fetched".into())),
+            ),
+            (
+                "the release level",
+                "the release level could not be read",
+                Box::new(|w| w.prs.get_mut(&10).unwrap().level = (LevelOutcome::Unreadable("exit 2: Traceback".into()), String::new())),
+            ),
         ];
-        for (read, set) in cases {
+        for (read, named, set) in cases {
             let mut w = with_open_batch();
             set(&mut w);
             let r = run(&w);
-            assert_nothing_dispatched(&w, &r, read);
+            assert_nothing_dispatched(&w, &r, read, named);
         }
     }
 
@@ -2004,12 +2028,17 @@ mod tests {
     #[test]
     fn a_read_that_fails_when_the_approvals_are_read_again_dispatches_nothing_and_closes_nothing() {
         // The gates call pr_view twice, reviews and pr_author once; the re-read is the call after.
-        let cases: [(&str, usize); 4] = [("pr_view", 2), ("reviews", 1), ("pr_author", 1), ("issue", 0)];
-        for (read, call) in cases {
+        let cases: [(&str, usize, &str); 4] = [
+            ("pr_view", 2, "#10 could not be read again"),
+            ("reviews", 1, "the reviews of #10 could not be read again"),
+            ("pr_author", 1, "the author of #10 could not be read again"),
+            ("issue", 0, "CLM-1 could not be read again"),
+        ];
+        for (read, call, named) in cases {
             let w = with_open_batch();
             w.fail(read, call);
             let r = run(&w);
-            assert_nothing_dispatched(&w, &r, read);
+            assert_nothing_dispatched(&w, &r, read, named);
             assert!(r.prs[0].what.starts_with("left"), "{read}: it is not reported as changed: {:?}", r.prs);
         }
     }
@@ -2058,12 +2087,21 @@ mod tests {
     }
 
     #[test]
-    fn the_dry_run_banner_says_what_ran_and_that_no_stop_was_checked() {
+    fn the_dry_run_banner_says_what_ran_and_whether_the_store_was_read() {
         let w = World::new().with_pr(1);
         let r = run_with(&w, None, true);
         let text = render_report(&r, true).0;
-        assert!(text.contains("only reads ran, git fetch among them") && text.contains("an open stop was not checked"), "{text}");
-        assert!(!text.contains("nothing with an effect was run"), "{text}");
+        assert!(
+            text.contains("only reads ran, git fetch among them") && text.contains("the store was not consulted, so an open stop was not checked"),
+            "{text}"
+        );
+        assert!(!text.contains("nothing with an effect was run") && !text.contains("store was read"), "{text}");
         assert!(r.notes.iter().any(|n| n.contains("open stop was not checked")), "{:?}", r.notes);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db")).unwrap();
+        let r = run_with(&w, Some(&store), true);
+        let text = render_report(&r, true).0;
+        assert!(text.contains("the store was read for an open stop") && !text.contains("not consulted"), "{text}");
+        assert!(!r.notes.iter().any(|n| n.contains("open stop was not checked")), "{:?}", r.notes);
     }
 }

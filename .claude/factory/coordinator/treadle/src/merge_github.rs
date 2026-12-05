@@ -28,6 +28,24 @@ const LIST_LIMIT: usize = 200;
 /// The most items a paginated read accepts; more is an error, never a silent truncation.
 const MAX_READ: usize = 3000;
 
+/// Why a PR's reviews are not known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewsError {
+    /// The read failed (gh, the network, a cut-off or empty answer): nothing was learned.
+    Failed(String),
+    /// The reviews were read and an entry cannot be parsed (a ghost account): a permanent condition
+    /// of that PR, whose approvals and requests for changes cannot all be known.
+    Unparseable(String),
+}
+
+impl std::fmt::Display for ReviewsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReviewsError::Failed(e) | ReviewsError::Unparseable(e) => f.write_str(e),
+        }
+    }
+}
+
 /// A PR as `gh pr view` reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrState {
@@ -264,6 +282,18 @@ impl<R: GhRunner> MergeReads<R> {
     pub fn reviews(&self, pr: u64) -> Result<Vec<Review>, SourceError> {
         let all = self.paginated(&format!("repos/{}/pulls/{pr}/reviews", self.repo), &format!("reviews of PR #{pr}"))?;
         parse_reviews(&Value::Array(all).to_string()).map_err(SourceError::Malformed)
+    }
+
+    /// `reviews`, with the cause of a failure told apart: a review list that could not be read at all
+    /// (`Failed`), or one that was read and has an entry that cannot be parsed (`Unparseable`: a
+    /// deleted account has no `user`).
+    pub fn reviews_checked(&self, pr: u64) -> Result<Vec<Review>, ReviewsError> {
+        let all = self
+            .paginated(&format!("repos/{}/pulls/{pr}/reviews", self.repo), &format!("reviews of PR #{pr}"))
+            .map_err(|e| ReviewsError::Failed(e.to_string()))?;
+        // `parse_reviews` names an entry it cannot read `review <i>: ...`; any other error says the
+        // answer as a whole is not a list of reviews.
+        parse_reviews(&Value::Array(all).to_string()).map_err(|e| if e.starts_with("review ") { ReviewsError::Unparseable(e) } else { ReviewsError::Failed(e) })
     }
 
     /// `gh pr checks`, as JSON, with its standard error (it says `no checks reported`). The
@@ -1241,7 +1271,7 @@ mod tests {
 
     /// Every public method of `MergeReads`, as the test below exercises it. A method added
     /// without an entry here, and a call in the test, fails `every_public_method_is_exercised`.
-    const EXERCISED: [&str; 18] = [
+    const EXERCISED: [&str; 19] = [
         "new",
         "merged_batches",
         "kept_integration_branches",
@@ -1260,6 +1290,7 @@ mod tests {
         "pr_author",
         "pr_url",
         "head_in_main_said",
+        "reviews_checked",
     ];
 
     /// The names of the functions a source declares `pub`, whatever the visibility and the
@@ -1336,6 +1367,7 @@ mod tests {
         assert_eq!(r.open_integration(), OpenIntegration::One(21));
         assert_eq!(r.pr_view(7).unwrap().head, head);
         assert_eq!(r.reviews(7).unwrap().len(), 2);
+        assert_eq!(r.reviews_checked(7).unwrap().len(), 2);
         assert_eq!(r.check_lines(7).unwrap().0.len(), 2);
         r.fetch_base().unwrap();
         r.fetch_pr_head(7).unwrap();
@@ -1709,5 +1741,20 @@ mod tests {
         }));
         assert!(r.merged_batches().is_err());
         assert!(r.merged_batches().is_ok(), "the next call reads again");
+    }
+
+    #[test]
+    fn reviews_checked_tells_a_ghost_account_from_a_failed_read() {
+        let page = |body: &'static str| reads(Rec::new(move |_| Ok(body.to_string())));
+        let ghost = r#"[{"id":1,"user":null,"state":"CHANGES_REQUESTED","author_association":"MEMBER","commit_id":"x","submitted_at":"2026-12-05T14:00:02Z"}]"#;
+        assert!(matches!(page(ghost).reviews_checked(7), Err(ReviewsError::Unparseable(e)) if e.contains("review 0")));
+        let unknown_state = r#"[{"id":1,"user":{"id":1,"login":"a","type":"User"},"state":"WHAT","author_association":"MEMBER","commit_id":"x","submitted_at":"2026-12-05T14:00:02Z"}]"#;
+        assert!(matches!(page(unknown_state).reviews_checked(7), Err(ReviewsError::Unparseable(_))));
+        // Nothing was learned: the read failed, came back cut off, empty or not a list.
+        assert!(matches!(failing().reviews_checked(7), Err(ReviewsError::Failed(e)) if e.contains("boom")));
+        for bad in ["", "[{\"id\":1", "{}", "null", "text"] {
+            assert!(matches!(page(bad).reviews_checked(7), Err(ReviewsError::Failed(_))), "{bad:?}");
+        }
+        assert_eq!(page("[]").reviews_checked(7).unwrap(), vec![]);
     }
 }
