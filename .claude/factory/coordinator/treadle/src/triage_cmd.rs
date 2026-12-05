@@ -145,7 +145,7 @@ fn run_one(env: &Env, texts: &Texts, issue: &IssueText) -> (Result<Value, String
         issue: &key,
         issue_block: &block,
         agent_file_text: &texts.agent_file,
-        schema: TRIAGE_SCHEMA,
+        schema: Some(TRIAGE_SCHEMA),
         secrets: env.secrets,
     };
     let run: StationRun = run_station(env.sandbox, env.store, env.runner, &job, env.now);

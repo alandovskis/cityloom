@@ -20,6 +20,8 @@ pub struct Usage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamResult {
     pub result: Option<serde_json::Value>,
+    /// The result event's `result` string; `None` when absent or blank. What a station without a schema returns.
+    pub text: Option<String>,
     pub is_error: bool,
     pub permission_denials: Vec<String>,
     pub rate_limit_utilization: Option<f64>,
@@ -55,6 +57,7 @@ pub fn parse_stream(output: &str) -> Result<StreamResult, String> {
     let event = result_event.ok_or_else(|| "no result event".to_string())?;
     let result =
         event.get("structured_output").cloned().or_else(|| event.get("result").and_then(Value::as_str).and_then(|text| serde_json::from_str(text).ok()));
+    let text = string_at(&event, "result").filter(|t| !t.trim().is_empty());
     let permission_denials = event
         .get("permission_denials")
         .and_then(Value::as_array)
@@ -66,6 +69,7 @@ pub fn parse_stream(output: &str) -> Result<StreamResult, String> {
 
     Ok(StreamResult {
         result,
+        text,
         // Fail closed: a result that does not say is not a success.
         is_error: event.get("is_error").and_then(Value::as_bool).unwrap_or(true),
         permission_denials,
@@ -227,6 +231,23 @@ mod tests {
         assert_eq!(parse_stream(out).unwrap().result, Some(serde_json::json!({"a": 1})));
         let plain = r#"{"type":"result","is_error":false,"result":"just words"}"#;
         assert_eq!(parse_stream(plain).unwrap().result, None);
+    }
+
+    #[test]
+    fn the_result_text_is_kept_when_there_is_one() {
+        let out = r###"{"type":"result","is_error":false,"result":"## Change\nx"}"###;
+        assert_eq!(parse_stream(out).unwrap().text.as_deref(), Some("## Change\nx"));
+    }
+
+    #[test]
+    fn a_blank_result_text_is_none() {
+        for out in [
+            r#"{"type":"result","is_error":false,"result":"  \n "}"#,
+            r#"{"type":"result","is_error":false,"result":""}"#,
+            r#"{"type":"result","is_error":false}"#,
+        ] {
+            assert_eq!(parse_stream(out).unwrap().text, None, "{out}");
+        }
     }
 
     #[test]
