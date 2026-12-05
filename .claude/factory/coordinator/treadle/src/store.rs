@@ -82,6 +82,9 @@ pub struct Lineage {
     pub began_at: i64,
     /// Whether the one infrastructure re-run of this batch has been used.
     pub rerun_used: bool,
+    /// When the re-run was noted (CI patience restarts then); `None` when none, or when an older
+    /// database noted it without a time.
+    pub rerun_at: Option<i64>,
 }
 
 /// One stop of the merge loop: while it is open, a pass dispatches nothing.
@@ -223,6 +226,11 @@ impl Store {
                 stopped_on TEXT
             )",
         )?;
+        // Additive: a database made before `rerun_at` existed gets the column; one that has it is left alone.
+        let has_rerun_at = db.prepare("SELECT 1 FROM pragma_table_info('merge_batches') WHERE name = 'rerun_at'")?.exists([])?;
+        if !has_rerun_at {
+            db.execute_batch("ALTER TABLE merge_batches ADD COLUMN rerun_at INTEGER")?;
+        }
         Ok(Store { db })
     }
 
@@ -304,25 +312,26 @@ impl Store {
             Some(l) => l,
             None => {
                 tx.execute("INSERT INTO merge_batches (pr, first_pr, rebuilds, began_at, rerun_used) VALUES (?1, ?1, 0, ?2, 0)", params![old_sql, now])?;
-                Lineage { first_pr: old_pr, rebuilds: 0, began_at: now, rerun_used: false }
+                Lineage { first_pr: old_pr, rebuilds: 0, began_at: now, rerun_used: false, rerun_at: None }
             }
         };
         let rebuilds = lineage.rebuilds + 1;
         tx.execute("UPDATE merge_batches SET rebuilds = ?2 WHERE first_pr = ?1", params![pr_to_sql(lineage.first_pr)?, rebuilds])?;
         tx.execute(
-            "INSERT OR REPLACE INTO merge_batches (pr, first_pr, rebuilds, began_at, rerun_used) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![new_sql, pr_to_sql(lineage.first_pr)?, rebuilds, lineage.began_at, lineage.rerun_used],
+            "INSERT OR REPLACE INTO merge_batches (pr, first_pr, rebuilds, began_at, rerun_used, rerun_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![new_sql, pr_to_sql(lineage.first_pr)?, rebuilds, lineage.began_at, lineage.rerun_used, lineage.rerun_at],
         )?;
         tx.commit()?;
         Ok(rebuilds)
     }
 
-    /// Marks the lineage of `pr` as having used its one re-run. False when `pr` is in no lineage (nothing is marked).
+    /// Marks the lineage of `pr` as having used its one re-run, at `now`. False when `pr` is in no lineage (nothing is marked).
     #[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
-    pub fn note_rerun(&self, pr: u64) -> Result<bool, StoreError> {
-        let n = self
-            .db
-            .execute("UPDATE merge_batches SET rerun_used = 1 WHERE first_pr = (SELECT first_pr FROM merge_batches WHERE pr = ?1)", params![pr_to_sql(pr)?])?;
+    pub fn note_rerun(&self, pr: u64, now: i64) -> Result<bool, StoreError> {
+        let n = self.db.execute(
+            "UPDATE merge_batches SET rerun_used = 1, rerun_at = ?2 WHERE first_pr = (SELECT first_pr FROM merge_batches WHERE pr = ?1)",
+            params![pr_to_sql(pr)?, now],
+        )?;
         Ok(n > 0)
     }
 
@@ -469,9 +478,9 @@ fn pr_from_sql(n: i64) -> rusqlite::Result<u64> {
 /// The lineage `pr` is in, read on a connection or inside a transaction.
 #[cfg_attr(not(test), expect(dead_code))] // used by the merge pass (tasks 9 to 13)
 fn lineage_of(db: &Connection, pr: u64) -> Result<Option<Lineage>, StoreError> {
-    let mut stmt = db.prepare("SELECT first_pr, rebuilds, began_at, rerun_used FROM merge_batches WHERE pr = ?1")?;
+    let mut stmt = db.prepare("SELECT first_pr, rebuilds, began_at, rerun_used, rerun_at FROM merge_batches WHERE pr = ?1")?;
     let mut rows = stmt.query_map(params![pr_to_sql(pr)?], |r| {
-        Ok(Lineage { first_pr: pr_from_sql(r.get(0)?)?, rebuilds: r.get(1)?, began_at: r.get(2)?, rerun_used: r.get(3)? })
+        Ok(Lineage { first_pr: pr_from_sql(r.get(0)?)?, rebuilds: r.get(1)?, began_at: r.get(2)?, rerun_used: r.get(3)?, rerun_at: r.get(4)? })
     })?;
     Ok(rows.next().transpose()?)
 }
@@ -637,24 +646,46 @@ mod tests {
     }
 
     #[test]
+    fn an_older_database_without_the_rerun_time_opens_and_keeps_its_rerun() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE merge_batches (pr INTEGER PRIMARY KEY, first_pr INTEGER NOT NULL, rebuilds INTEGER NOT NULL, began_at INTEGER NOT NULL, rerun_used INTEGER NOT NULL);
+                 INSERT INTO merge_batches VALUES (10, 10, 0, 100, 1), (20, 20, 0, 100, 0);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.lineage_for(10).unwrap(), Some(Lineage { first_pr: 10, rebuilds: 0, began_at: 100, rerun_used: true, rerun_at: None }));
+        assert!(store.note_rerun(20, 555).unwrap());
+        assert_eq!(store.lineage_for(20).unwrap().unwrap().rerun_at, Some(555));
+        // Opened again, with the column there already.
+        let again = Store::open(&path).unwrap();
+        assert_eq!(again.lineage_for(20).unwrap().unwrap().rerun_at, Some(555));
+    }
+
+    #[test]
     fn a_rebuild_extends_the_lineage_and_counts() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("t.db")).unwrap();
         assert_eq!(store.lineage_for(10).unwrap(), None);
         store.begin_lineage(10, 100).unwrap();
-        assert_eq!(store.lineage_for(10).unwrap(), Some(Lineage { first_pr: 10, rebuilds: 0, began_at: 100, rerun_used: false }));
+        assert_eq!(store.lineage_for(10).unwrap(), Some(Lineage { first_pr: 10, rebuilds: 0, began_at: 100, rerun_used: false, rerun_at: None }));
         assert_eq!(store.note_rebuild(10, 11, 200).unwrap(), 1);
         assert_eq!(store.note_rebuild(11, 12, 300).unwrap(), 2);
         // Every PR of the lineage reads the same lineage, which keeps its first PR and start.
-        let want = Lineage { first_pr: 10, rebuilds: 2, began_at: 100, rerun_used: false };
+        let want = Lineage { first_pr: 10, rebuilds: 2, began_at: 100, rerun_used: false, rerun_at: None };
         for pr in [10, 11, 12] {
             assert_eq!(store.lineage_for(pr).unwrap(), Some(want.clone()), "PR {pr}");
         }
         // A re-run noted on the newest PR is the lineage's.
-        assert!(store.note_rerun(12).unwrap());
+        assert!(store.note_rerun(12, 400).unwrap());
+        assert_eq!(store.lineage_for(10).unwrap().unwrap().rerun_at, Some(400));
         assert!(store.lineage_for(10).unwrap().unwrap().rerun_used);
         assert_eq!(store.lineage_for(99).unwrap(), None);
-        assert!(!store.note_rerun(99).unwrap());
+        assert!(!store.note_rerun(99, 400).unwrap());
     }
 
     #[test]
@@ -665,7 +696,7 @@ mod tests {
         store.note_rebuild(10, 11, 200).unwrap();
         store.begin_lineage(10, 900).unwrap();
         store.begin_lineage(11, 900).unwrap();
-        assert_eq!(store.lineage_for(11).unwrap(), Some(Lineage { first_pr: 10, rebuilds: 1, began_at: 100, rerun_used: false }));
+        assert_eq!(store.lineage_for(11).unwrap(), Some(Lineage { first_pr: 10, rebuilds: 1, began_at: 100, rerun_used: false, rerun_at: None }));
     }
 
     #[test]
@@ -673,7 +704,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("t.db")).unwrap();
         assert_eq!(store.note_rebuild(10, 11, 200).unwrap(), 1);
-        assert_eq!(store.lineage_for(11).unwrap(), Some(Lineage { first_pr: 10, rebuilds: 1, began_at: 200, rerun_used: false }));
+        assert_eq!(store.lineage_for(11).unwrap(), Some(Lineage { first_pr: 10, rebuilds: 1, began_at: 200, rerun_used: false, rerun_at: None }));
     }
 
     #[test]

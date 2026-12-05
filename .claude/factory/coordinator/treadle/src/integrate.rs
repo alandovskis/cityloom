@@ -81,6 +81,9 @@ pub trait IGh {
 pub trait RerunLog {
     /// Whether the batch's re-run has been used.
     fn used(&self, pr: u64) -> Result<bool, String>;
+    /// When it was marked (seconds since the epoch): CI patience restarts then. `None` when it is
+    /// not used, or was marked without a time.
+    fn at(&self, pr: u64) -> Result<Option<i64>, String>;
     /// Marks it used. Called before the re-run is asked for: a re-run that fails to start costs
     /// the batch its one re-run (fail closed), and one that starts is never forgotten.
     fn note(&self, pr: u64) -> Result<(), String>;
@@ -238,8 +241,29 @@ fn stamp_of(secs: i64) -> String {
     format!("{}{}{}-{}{}", &t[0..4], &t[5..7], &t[8..10], &t[11..13], &t[14..16])
 }
 
+/// Hides the credentials of a URL (`scheme://user:password@host`), which a failed `just db` or a
+/// test log may print.
+fn scrub_urls(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let end = tail.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(tail.len());
+        match tail[..end].rfind('@') {
+            Some(i) => {
+                out.push_str("***");
+                rest = &tail[i..];
+            }
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn shown(text: &str) -> String {
-    redact(text.trim(), &[]).chars().take(SHOWN).collect()
+    scrub_urls(&redact(text.trim(), &[])).chars().take(SHOWN).collect()
 }
 
 impl Env<'_> {
@@ -613,10 +637,14 @@ impl RerunLog for StoreRerun<'_> {
         let lineage = self.store.lineage_for(pr).map_err(|e| format!("the lineage of #{pr} cannot be read: {e}"))?;
         Ok(lineage.is_some_and(|l| l.rerun_used))
     }
+    fn at(&self, pr: u64) -> Result<Option<i64>, String> {
+        let lineage = self.store.lineage_for(pr).map_err(|e| format!("the lineage of #{pr} cannot be read: {e}"))?;
+        Ok(lineage.and_then(|l| l.rerun_at))
+    }
     fn note(&self, pr: u64) -> Result<(), String> {
         let failed = |e: crate::store::StoreError| format!("the re-run of #{pr} cannot be recorded: {e}");
         self.store.begin_lineage(pr, self.now).map_err(failed)?;
-        match self.store.note_rerun(pr).map_err(failed)? {
+        match self.store.note_rerun(pr, self.now).map_err(failed)? {
             true => Ok(()),
             false => Err(format!("the re-run of #{pr} cannot be recorded: it is in no lineage")),
         }
@@ -627,7 +655,7 @@ impl RerunLog for StoreRerun<'_> {
 fn tail(log: &str) -> String {
     let lines: Vec<&str> = log.lines().collect();
     let from = lines.len().saturating_sub(TAIL_LINES);
-    redact(lines[from..].join("\n").trim(), &[]).chars().take(TAIL_CHARS).collect()
+    scrub_urls(&redact(lines[from..].join("\n").trim(), &[])).chars().take(TAIL_CHARS).collect()
 }
 
 fn is_full_sha(text: &str) -> bool {
@@ -687,7 +715,7 @@ impl Ctx<'_, '_> {
 }
 
 fn shown_long(text: &str) -> String {
-    redact(text.trim(), &[]).chars().take(TAIL_CHARS).collect()
+    scrub_urls(&redact(text.trim(), &[])).chars().take(TAIL_CHARS).collect()
 }
 
 /// Step 5.2: whether `git log --first-parent --format='%P | %s' <start>..HEAD` shows only what the
@@ -828,7 +856,16 @@ pub fn test_and_push(env: &Env, b: &Batch) -> Result<Tip, Progress> {
     let target = format!("HEAD:refs/heads/integration/{}", b.stamp);
     let pushed = env.git(w, &["push", "origin", &target], FETCH_TIMEOUT);
     if pushed.status != Some(0) {
-        return Err(stop("step 5.6", format!("git push was refused (status {:?}): {}", pushed.status, shown(&pushed.stderr))));
+        let why = format!("git push failed (status {:?}): {}", pushed.status, shown(&pushed.stderr));
+        // A push cut off by its time limit may have reached `origin`.
+        return Err(match pushed.status {
+            None => Progress::Stopped(c.stop(
+                "step 5.6",
+                why,
+                format!("it is unknown whether branch integration/{} was pushed to origin; the worktree {} is as it is", b.stamp, w.display()),
+            )),
+            Some(_) => stop("step 5.6", why),
+        });
     }
     Ok(Tip(tip))
 }
@@ -877,9 +914,15 @@ pub fn open_pr(env: &Env, b: &Batch, _tip: &Tip) -> Result<u64, Stop> {
     let said = |text: &str| -> String { redact(text.trim(), &secret).chars().take(SHOWN).collect() };
     match (out.status, pr_number_of(&out.stdout, env.repo)) {
         (Some(0), Some(n)) => Ok(n),
-        (status, _) => Err(stop(
+        (status, _) => Err(c.stop(
             "step 5.9",
             format!("gh pr create (status {status:?}) did not print the URL of one pull request of {}: {} {}", env.repo, said(&out.stdout), said(&out.stderr)),
+            // The command may have opened the PR before it failed or was cut off: the next run finds an open one at step 1.5.
+            format!(
+                "branch integration/{} is on origin; it is unknown whether an integration PR was opened (the next run looks for one); the worktree {} is as it is",
+                b.stamp,
+                c.w().display()
+            ),
         )),
     }
 }
@@ -892,7 +935,12 @@ fn elapsed_minutes(env: &Env, since: i64, waited: Duration) -> u32 {
 /// Step 6, one pass: one read of the checks (a failed or empty one is read again, a minute apart, at
 /// most five times), never `--watch`. A pending check ends the pass as `Waiting`; the patience
 /// of 120 minutes counts from `since` (the integration PR's `createdAt`). When CI is green and
-/// the tip is `CLEAN`, step 7 to 9 follow at once (`merge_now`).
+/// the tip is `CLEAN`, step 7 to 9 follow at once (`merge_now`). `since` is the PR's `createdAt`; the
+/// store's re-run time, when there is one, takes its place if later.
+///
+/// The caller (Task 12) must have the integration worktree `<W>` at `<tip>` before it resumes a
+/// PR here (6.1 and the tests read it), and `postsubmit_latest` must be an `Err` when `main` has no
+/// Postsubmit run at all (7.1 then stops: no run is not a green `main`).
 pub fn wait_ci(env: &Env, b: &Batch, pr: u64, tip: &str, since: i64) -> Progress {
     let c = Ctx { env, b };
     let stop = |step: &str, why: String| Progress::Stopped(c.stop(step, why, c.open_state(pr, tip)));
@@ -904,6 +952,12 @@ pub fn wait_ci(env: &Env, b: &Batch, pr: u64, tip: &str, since: i64) -> Progress
     let required = required_checks(&files);
     let rerun_used = match env.rerun.used(pr) {
         Ok(used) => used,
+        Err(e) => return stop("step 6.2", e),
+    };
+    // The patience restarts at the re-run's start (it never starts before the PR's creation).
+    let since = match env.rerun.at(pr) {
+        Ok(Some(at)) => since.max(at),
+        Ok(None) => since,
         Err(e) => return stop("step 6.2", e),
     };
     // 6.2 and 6.3: one read, judged; a read with no check line is read again.
@@ -1049,6 +1103,9 @@ pub fn merge_now(env: &Env, b: &Batch, pr: u64, tip: &str) -> Progress {
     let stop = |step: &str, why: String| Progress::Stopped(c.stop(step, why, c.open_state(pr, tip)));
     let repo = env.repo;
     let m = &env.main_dir;
+    if b.included.is_empty() {
+        return stop("step 7", "the batch includes no PR".to_string());
+    }
     'again: for attempt in 0..=RETRIES {
         if attempt > 0 {
             (env.sleep)(MINUTE);
@@ -1181,10 +1238,11 @@ fn merge_and_close(c: &Ctx, pr: u64, tip: &str) -> Progress {
     let read = match env.gh.merge_read(pr) {
         Ok(read) => read,
         Err(e) => {
-            return stop(
+            return Progress::Stopped(c.stop(
                 "step 8",
                 format!("I do not know whether it merged: gh pr merge ended with status {:?} and the PR cannot be read: {}", merged.status, shown(&e)),
-            );
+                format!("it is unknown whether integration PR #{pr} merged into main (tip {tip}); branch integration/{} may be deleted", c.b.stamp),
+            ));
         }
     };
     let merge_sha = match (read.state.as_str(), read.merge_commit) {
@@ -1193,7 +1251,11 @@ fn merge_and_close(c: &Ctx, pr: u64, tip: &str) -> Progress {
             return stop("step 8", format!("the merge was refused (status {:?}): {} {}", merged.status, shown(&merged.stdout), shown(&merged.stderr)));
         }
         (state, commit) => {
-            return stop("step 8", format!("I do not know whether it merged: the PR reads {state} {commit:?} after gh pr merge (status {:?})", merged.status));
+            return Progress::Stopped(c.stop(
+                "step 8",
+                format!("I do not know whether it merged: the PR reads {state} {commit:?} after gh pr merge (status {:?})", merged.status),
+                format!("integration PR #{pr} reads {state} with merge commit {commit:?}; branch integration/{} may be deleted", c.b.stamp),
+            ));
         }
     };
     close_included(c, pr, merge_sha)
@@ -1399,12 +1461,16 @@ mod tests {
 
     struct FakeRerun {
         used: RefCell<bool>,
+        at: Option<i64>,
         notes: RefCell<Vec<u64>>,
     }
 
     impl RerunLog for FakeRerun {
         fn used(&self, _pr: u64) -> Result<bool, String> {
             Ok(*self.used.borrow())
+        }
+        fn at(&self, _pr: u64) -> Result<Option<i64>, String> {
+            Ok(self.at)
         }
         fn note(&self, pr: u64) -> Result<(), String> {
             self.notes.borrow_mut().push(pr);
@@ -1447,7 +1513,7 @@ mod tests {
         let batch = BatchPy { shell: &shell, factory_dir: PathBuf::from("/m/.claude/factory") };
         let slept = RefCell::new(Vec::new());
         let sleep = |d: Duration| slept.borrow_mut().push(d);
-        let rerun = FakeRerun { used: RefCell::new(false), notes: RefCell::new(Vec::new()) };
+        let rerun = FakeRerun { used: RefCell::new(false), at: None, notes: RefCell::new(Vec::new()) };
         let env = Env {
             shell: &shell,
             gh: &gh,
@@ -2065,6 +2131,7 @@ mod tests {
         b: Batch,
         gh: FakeGh,
         rerun_used: bool,
+        rerun_at: Option<i64>,
         approved: Vec<ApprovedPr>,
         over: Over,
     }
@@ -2079,7 +2146,7 @@ mod tests {
         for i in &b.included {
             gh.branches.insert(i.pr, Seq::new(vec![merged_branch(i.head.as_bytes()[0] as char, &format!("alex/pr-{}", i.pr))]));
         }
-        Setup { b, gh, rerun_used: false, approved, over: Box::new(|_| None) }
+        Setup { b, gh, rerun_used: false, rerun_at: None, approved, over: Box::new(|_| None) }
     }
 
     impl Setup {
@@ -2089,7 +2156,7 @@ mod tests {
         }
 
         fn go<T>(self, f: impl FnOnce(&Env, &Batch) -> T) -> Out<T> {
-            let Setup { b, gh, rerun_used, approved, over } = self;
+            let Setup { b, gh, rerun_used, rerun_at, approved, over } = self;
             let batch_for_defaults = b.clone();
             let shell = sim(move |l| over(l).or_else(|| flow_defaults(l, &batch_for_defaults)));
             let dir = tempfile::tempdir().unwrap();
@@ -2097,7 +2164,7 @@ mod tests {
             let batch_py = BatchPy { shell: &shell, factory_dir: PathBuf::from("/m/.claude/factory") };
             let slept = RefCell::new(Vec::new());
             let sleep = |d: Duration| slept.borrow_mut().push(d);
-            let rerun = FakeRerun { used: RefCell::new(rerun_used), notes: RefCell::new(Vec::new()) };
+            let rerun = FakeRerun { used: RefCell::new(rerun_used), at: rerun_at, notes: RefCell::new(Vec::new()) };
             let env = Env {
                 shell: &shell,
                 gh: &gh,
@@ -2833,5 +2900,119 @@ mod tests {
         log.note(B).unwrap();
         assert_eq!(log.used(B), Ok(true));
         assert_eq!(log.used(B + 1), Ok(false));
+    }
+
+    // Fix round 1
+
+    #[test]
+    fn a_fetch_that_fails_at_step_8_never_merges() {
+        let n = Cell::new(0);
+        let r = setup(batch(Some("0.38.0")))
+            .over(move |l| {
+                (l == "git -C /m fetch -q origin").then(|| {
+                    n.set(n.get() + 1);
+                    // The first is 7.2's; the second is step 8's.
+                    if n.get() == 1 { Recorder::ok("") } else { status(128, "", "fatal: no route") }
+                })
+            })
+            .go(|env, b| merge_now(env, b, B, TIP));
+        assert_eq!(stopped(&r.result).step, "step 8");
+        assert_eq!(r.merges(), 0);
+    }
+
+    #[test]
+    fn a_read_of_an_included_prs_reviews_that_fails_is_a_stop_without_a_merge() {
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.reviews.insert(5, Err("gh: HTTP 500".into()));
+        let r = s.go(|env, b| merge_now(env, b, B, TIP));
+        let stop = stopped(&r.result);
+        assert_eq!(stop.step, "step 7.4");
+        assert!(stop.why.contains("#5"), "{}", stop.why);
+        assert_eq!(r.merges(), 0);
+    }
+
+    #[test]
+    fn patience_restarts_at_the_rerun() {
+        let slow = |used: bool, at: Option<i64>| {
+            let mut s = setup(batch(Some("0.38.0")));
+            s.rerun_used = used;
+            s.rerun_at = at;
+            s.gh.checks = Seq::new(vec![Ok((vec![check("pending", "CI", 76), check("pass", "SonarCloud analysis", 77)], String::new()))]);
+            s.go(|env, b| wait_ci(env, b, B, TIP, NOW - 200 * 60))
+        };
+        // Created 200 minutes ago, re-run 100 minutes ago: still within the 120 minutes.
+        assert!(matches!(slow(true, Some(NOW - 100 * 60)).result, Progress::Waiting { .. }));
+        // The same with no recorded re-run is past the patience.
+        assert_eq!(stopped(&slow(false, None).result).step, "step 6, Stop at CI");
+        // A re-run recorded without a time (an older database) changes nothing.
+        assert_eq!(stopped(&slow(true, None).result).step, "step 6, Stop at CI");
+        // A re-run noted before the PR was created never shortens the patience.
+        assert!(matches!(
+            {
+                let mut s = setup(batch(None));
+                s.rerun_at = Some(NOW - 500 * 60);
+                s.gh.checks = Seq::new(vec![Ok((vec![check("pending", "CI", 76), check("pass", "SonarCloud analysis", 77)], String::new()))]);
+                s.go(|env, b| wait_ci(env, b, B, TIP, NOW - 10 * 60)).result
+            },
+            Progress::Waiting { .. }
+        ));
+    }
+
+    #[test]
+    fn a_push_that_timed_out_is_not_said_to_be_unpushed() {
+        let cut = |l: &str| l.contains(" push origin HEAD:").then(|| CmdOut { stdout: String::new(), stderr: String::new(), status: None });
+        let r = setup(batch(Some("0.38.0"))).over(cut).go(test_and_push);
+        let Err(p) = &r.result else { panic!("{:?}", r.result) };
+        let left = &stopped(p).state_left;
+        assert!(left.contains("unknown whether") && !left.contains("nothing was pushed"), "{left}");
+        // A push that was refused outright pushed nothing.
+        let r = setup(batch(Some("0.38.0"))).over(|l| l.contains(" push origin HEAD:").then(|| status(1, "", "rejected"))).go(test_and_push);
+        let Err(p) = &r.result else { panic!("{:?}", r.result) };
+        assert!(stopped(p).state_left.contains("nothing was pushed"));
+    }
+
+    #[test]
+    fn a_pr_create_that_timed_out_or_printed_no_url_is_not_said_to_be_unopened() {
+        for out in [CmdOut { stdout: String::new(), stderr: String::new(), status: None }, status(0, "created, see the browser\n", "")] {
+            let r = setup(batch(Some("0.38.0")))
+                .over(move |l| l.starts_with("gh pr create ").then(|| out.clone()))
+                .go(|env, b| open_pr(env, b, &Tip(TIP.to_string())));
+            let left = r.result.unwrap_err().state_left;
+            assert!(left.contains("unknown whether an integration PR was opened"), "{left}");
+            assert!(!left.contains("no integration PR was opened"), "{left}");
+        }
+    }
+
+    #[test]
+    fn a_merged_pr_with_an_odd_merge_commit_says_what_was_read() {
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.merge_read = Seq::new(vec![Ok(MergeRead { state: "MERGED".into(), merge_commit: None })]);
+        let r = s.go(|env, b| merge_now(env, b, B, TIP));
+        let left = &stopped(&r.result).state_left;
+        assert!(left.contains("MERGED") && !left.contains("is open"), "{left}");
+        // A read that failed says it is unknown, not that the PR is open.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.merge_read = Seq::new(vec![Err("gh: down".into())]);
+        let r = s.go(|env, b| merge_now(env, b, B, TIP));
+        let left = &stopped(&r.result).state_left;
+        assert!(left.contains("unknown") && !left.contains("is open"), "{left}");
+    }
+
+    #[test]
+    fn a_failed_just_db_does_not_leak_the_database_password() {
+        let r = setup(batch(None))
+            .over(|l| (l == "just db").then(|| status(1, "export DATABASE_URL=postgres://u:secretpw@127.0.0.1:55432/d\n", "no docker")))
+            .go(test_and_push);
+        let Err(p) = &r.result else { panic!("{:?}", r.result) };
+        assert!(!format!("{p:?}").contains("secretpw"), "{p:?}");
+    }
+
+    #[test]
+    fn a_batch_with_nothing_included_is_not_merged() {
+        let mut b = batch(None);
+        b.included.clear();
+        let r = setup(b).go(|env, b| merge_now(env, b, B, TIP));
+        assert!(matches!(r.result, Progress::Stopped(_)));
+        assert_eq!(r.merges(), 0);
     }
 }
