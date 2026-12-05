@@ -38,6 +38,9 @@ pub struct DeployAction {
     pub at: i64,
 }
 
+/// The most characters of `stopped_on` the store keeps.
+const STOPPED_ON_LIMIT: usize = 200;
+
 /// One station run in a sandbox, written once when it ends. It never holds the
 /// prompt or the model's output: `detail` is a short, redacted reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +57,19 @@ pub struct StationAttempt {
     pub detail: String,
     pub started_at: i64,
     pub ended_at: i64,
+}
+
+/// One intake pass, written once when it ends. It holds only counts, times and
+/// a short fixed-phrase reason; never an issue's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntakePass {
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub taken: u32,
+    pub planned: u32,
+    pub handed_back: u32,
+    /// Why the pass stopped early, when it did; cut to 200 characters on storing.
+    pub stopped_on: Option<String>,
 }
 
 #[derive(Debug)]
@@ -114,6 +130,15 @@ impl Store {
                 detail TEXT NOT NULL,
                 started_at INTEGER NOT NULL,
                 ended_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS intake_passes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER NOT NULL,
+                taken INTEGER NOT NULL,
+                planned INTEGER NOT NULL,
+                handed_back INTEGER NOT NULL,
+                stopped_on TEXT
             )",
         )?;
         Ok(Store { db })
@@ -145,6 +170,29 @@ impl Store {
             params![a.repo, a.issue, a.station, a.provider, a.model, a.sandbox, a.outcome, a.detail, a.started_at, a.ended_at],
         )?;
         Ok(self.db.last_insert_rowid())
+    }
+
+    /// Records one intake pass; every pass is a row of its own. Returns the row's id.
+    #[cfg_attr(not(test), expect(dead_code))] // Task 10/11 record each pass.
+    pub fn record_intake_pass(&self, p: &IntakePass) -> Result<i64, StoreError> {
+        let stopped_on = p.stopped_on.as_ref().map(|s| s.chars().take(STOPPED_ON_LIMIT).collect::<String>());
+        self.db.execute(
+            "INSERT INTO intake_passes (started_at, ended_at, taken, planned, handed_back, stopped_on) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![p.started_at, p.ended_at, p.taken, p.planned, p.handed_back, stopped_on],
+        )?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    /// The stored intake passes, oldest first.
+    #[cfg(test)]
+    pub fn intake_passes(&self) -> Vec<IntakePass> {
+        let mut stmt = self.db.prepare("SELECT started_at, ended_at, taken, planned, handed_back, stopped_on FROM intake_passes ORDER BY id").unwrap();
+        stmt.query_map([], |r| {
+            Ok(IntakePass { started_at: r.get(0)?, ended_at: r.get(1)?, taken: r.get(2)?, planned: r.get(3)?, handed_back: r.get(4)?, stopped_on: r.get(5)? })
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
     }
 
     /// The stored station attempts, oldest first.
@@ -272,5 +320,46 @@ mod tests {
         store.record_attempt(&attempt).unwrap();
         store.record_attempt(&attempt).unwrap();
         assert_eq!(store.attempts(), vec![attempt.clone(), attempt]);
+    }
+
+    fn pass() -> IntakePass {
+        IntakePass { started_at: 10, ended_at: 20, taken: 3, planned: 2, handed_back: 1, stopped_on: Some("limit reached".into()) }
+    }
+
+    #[test]
+    fn a_pass_row_is_stored_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        let first = store.record_intake_pass(&pass()).unwrap();
+        let none = IntakePass { stopped_on: None, ..pass() };
+        let second = store.record_intake_pass(&none).unwrap();
+        assert!(second > first);
+        assert_eq!(store.intake_passes(), vec![pass(), none]);
+    }
+
+    #[test]
+    fn a_pass_stopped_on_is_cut_to_200_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        store.record_intake_pass(&IntakePass { stopped_on: Some("é".repeat(500)), ..pass() }).unwrap();
+        assert_eq!(store.intake_passes()[0].stopped_on, Some("é".repeat(200)));
+    }
+
+    #[test]
+    fn a_database_from_before_the_pass_table_gains_it_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE deploy_actions (repo TEXT NOT NULL, identifier TEXT NOT NULL, merge_sha TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL);
+                 INSERT INTO deploy_actions VALUES ('o/r', 'CLM-7', 'abc', 'deployed', 'ok', 5)",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        store.record_intake_pass(&pass()).unwrap();
+        assert_eq!(store.intake_passes(), vec![pass()]);
+        assert_eq!(store.deploy_actions().len(), 1);
     }
 }

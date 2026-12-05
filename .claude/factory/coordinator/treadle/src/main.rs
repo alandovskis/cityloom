@@ -8,6 +8,7 @@ mod gitfacts;
 mod github;
 mod intake_queue;
 mod linear;
+mod lock;
 mod projects;
 mod runner;
 mod sandbox;
