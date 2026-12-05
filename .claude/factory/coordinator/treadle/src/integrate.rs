@@ -181,6 +181,9 @@ pub enum Progress {
     Rebuild {
         drop: Vec<LeftOut>,
     },
+    /// The factory's own batch was thrown away because nothing is approved (**Nothing approved**):
+    /// the runbook's report, but no failure, so no stop is recorded for it.
+    ThrownAway(Stop),
     /// `run_dispatch` was given `Dispatch::No`: nothing was run, nothing is recorded.
     Idle {
         why: String,
@@ -1456,7 +1459,12 @@ fn prove(c: &Ctx, number: u64, tip: &str, included: &[Included]) -> Result<Optio
     let env = c.env;
     let (m, w) = (&env.main_dir, c.w());
     let start = c.b.start.as_str();
-    let stop = |step: &str, why: String| c.stop(&format!("Resume {step}"), why, c.open_state(number, tip));
+    let left = format!(
+        "integration PR #{number} is open at {tip}; branch integration/{} is on origin; the worktree {} was removed and made again beside it for the proof, and is left as the proof left it (a detached HEAD, perhaps with some of the merges)",
+        c.b.stamp,
+        w.display()
+    );
+    let stop = |step: &str, why: String| c.stop(&format!("Resume {step}"), why, left.clone());
     let detached = |step: &str| -> Result<(), Stop> {
         let at = env.git_ok(w, &["rev-parse", "--abbrev-ref", "HEAD"]).map_err(|e| stop(step, e))?;
         if at.trim() == "HEAD" { Ok(()) } else { Err(stop(step, format!("the worktree is on `{}`, not a detached HEAD: another run has taken it", at.trim()))) }
@@ -1828,7 +1836,7 @@ pub fn nothing_approved(env: &Env, number: u64) -> Progress {
         Ok(_) => state.push(format!("the local branch integration/{stamp} was deleted")),
         Err(_) => state.push(format!("no local branch integration/{stamp} was deleted")),
     }
-    Progress::Stopped(Stop { step: "step 1, nothing approved".to_string(), why: "the approved list is empty".to_string(), state_left: state.join("; ") })
+    Progress::ThrownAway(Stop { step: "step 1, nothing approved".to_string(), why: "the approved list is empty".to_string(), state_left: state.join("; ") })
 }
 
 /// **RED**: a test, the format check or a CI check failed on the integration branch. Merge
@@ -1872,32 +1880,59 @@ pub fn note_stop(store: &Store, stop: &Stop, pr: Option<u64>, head: Option<&str>
     }
 }
 
+/// Whether two approved lists hold the same PRs at the same heads (the order is not compared).
+fn same_list(a: &[ApprovedPr], b: &[ApprovedPr]) -> bool {
+    let sorted = |l: &[ApprovedPr]| {
+        let mut l = l.to_vec();
+        l.sort_by_key(|p| p.number);
+        l
+    };
+    sorted(a) == sorted(b)
+}
+
 /// Runs what the pass decided: a new batch, the resume of the open integration PR, or its throwing
-/// away. A stop is recorded (through `note_stop`) except the throw-away, which is no failure.
+/// away. A stop is recorded (through `note_stop`), the throw-away of **Nothing approved** that went
+/// well (`Progress::ThrownAway`) is not: it is no failure. A failed one is.
+///
+/// Contract for the caller: `Env.approved` (read by `merge_now` and `rebuild`) must be the very list
+/// the dispatch carries. A dispatch whose list differs from it, in any PR or head, is a STOP before
+/// anything runs, never a guess about which list is right.
 pub fn run_dispatch(env: &Env, store: &mut Store, d: Dispatch) -> Progress {
     let mut track = Track::default();
+    let listed = match &d {
+        Dispatch::Batch(list) | Dispatch::Resume { approved: list, .. } => Some(list),
+        Dispatch::No(_) | Dispatch::NothingApproved(_) => None,
+    };
+    let mismatch = listed.is_some_and(|list| !same_list(list, env.approved));
     let (progress, guess) = match d {
         Dispatch::No(why) => return Progress::Idle { why },
-        Dispatch::NothingApproved(number) => return nothing_approved(env, number),
+        _ if mismatch => (
+            Progress::Stopped(Stop {
+                step: "Dispatch".to_string(),
+                why: "the dispatch's approved list is not the approved list of this run's environment".to_string(),
+                state_left: "nothing was run or changed".to_string(),
+            }),
+            None,
+        ),
+        Dispatch::NothingApproved(number) => (nothing_approved(env, number), Some(number)),
         Dispatch::Batch(list) => (launch(env, &list, Vec::new(), store, Born::Fresh, &mut track), None),
         Dispatch::Resume { number, approved } => {
-            let progress = match lineage_of(store, number, env.now) {
-                Err(e) => Progress::Stopped(Stop {
-                    step: "Resume".to_string(),
-                    why: e,
-                    state_left: format!("integration PR #{number} is as it is; nothing was changed"),
-                }),
-                Ok(mut lineage) => match resume_tracked(env, number, &approved, &mut track) {
-                    Progress::Rebuild { drop } => match track.open.clone() {
-                        Some(old) => rebuild_tracked(env, &mut lineage, &old, drop, store, &mut track),
-                        None => Progress::Stopped(Stop {
-                            step: "Rebuild".to_string(),
-                            why: "the batch to rebuild is not known".to_string(),
-                            state_left: format!("integration PR #{number} is as it is"),
-                        }),
-                    },
-                    other => other,
+            let progress = match resume_tracked(env, number, &approved, &mut track) {
+                // The lineage is looked up (or begun) only now: the PR has proved to be the factory's own.
+                Progress::Rebuild { drop } => match (lineage_of(store, number, env.now), track.open.clone()) {
+                    (Ok(mut lineage), Some(old)) => rebuild_tracked(env, &mut lineage, &old, drop, store, &mut track),
+                    (Err(e), _) => Progress::Stopped(Stop {
+                        step: "Resume".to_string(),
+                        why: e,
+                        state_left: format!("integration PR #{number} is as it is; nothing was changed"),
+                    }),
+                    (_, None) => Progress::Stopped(Stop {
+                        step: "Rebuild".to_string(),
+                        why: "the batch to rebuild is not known".to_string(),
+                        state_left: format!("integration PR #{number} is as it is"),
+                    }),
                 },
+                other => other,
             };
             (progress, Some(number))
         }
@@ -3670,6 +3705,13 @@ mod tests {
         Store::open(&dir.path().join("merge.db")).unwrap()
     }
 
+    fn thrown_away(p: &Progress) -> &Stop {
+        match p {
+            Progress::ThrownAway(s) => s,
+            other => panic!("expected a throw-away, got {other:?}"),
+        }
+    }
+
     fn nothing_changed(r: &Out<Progress>) {
         for bad in ["git -C /m worktree add", "git -C /m worktree remove", "gh pr close", "python3 /m/.claude/factory/batch.py", "git -C /w/integration push"] {
             assert!(!r.has(bad), "`{bad}` ran: {:?}", r.calls);
@@ -3950,7 +3992,7 @@ mod tests {
         for at in [format!("integration/{STAMP}"), "HEAD".to_string()] {
             let at: &'static str = Box::leak(at.into_boxed_str());
             let r = thrown(resume_setup().over(listed(at)));
-            let stop = stopped(&r.result);
+            let stop = thrown_away(&r.result);
             assert!(stop.step.contains("nothing approved") && stop.why.contains("approved list is empty"), "{stop:?}");
             assert_eq!(r.cmd("gh pr close").args, ["pr", "close", "50", "--repo", REPO, "--delete-branch"]);
             assert!(r.has(&format!("git -C /m worktree remove --force {W}")) && r.has(&format!("git -C /m branch -D integration/{STAMP}")));
@@ -3958,13 +4000,13 @@ mod tests {
         }
         // Someone else's worktree is left, and the report says so.
         let r = thrown(resume_setup().over(listed("feature/other")));
-        let stop = stopped(&r.result);
+        let stop = thrown_away(&r.result);
         assert!(!r.has("git -C /m worktree remove"), "{:?}", r.calls);
         assert!(stop.state_left.contains("feature/other") && stop.state_left.contains("left"), "{}", stop.state_left);
         assert!(r.has(&format!("git -C /m branch -D integration/{STAMP}")));
         // No local branch to delete: go on.
         let r = thrown(resume_setup().over(|l| l.starts_with("git -C /m branch -D").then(|| status(1, "", "error: branch not found"))));
-        assert!(stopped(&r.result).step.contains("nothing approved"));
+        assert!(thrown_away(&r.result).step.contains("nothing approved"));
         // Not the factory's PR, or a close that fails: nothing deleted.
         let mut s = resume_setup();
         s.gh.integration.insert(B, Ok(IntegrationPr { user_type: "User".into(), ..good_integration() }));
@@ -4041,14 +4083,14 @@ mod tests {
         assert!(r.calls.is_empty() && store.open_stop().unwrap().is_none());
         // NothingApproved: thrown away, and not recorded as a stop.
         let r = resume_setup().go(|env, _| run_dispatch(env, &mut store, Dispatch::NothingApproved(B)));
-        assert!(stopped(&r.result).step.contains("nothing approved"));
+        assert!(thrown_away(&r.result).step.contains("nothing approved"));
         assert!(r.has("gh pr close 50") && store.open_stop().unwrap().is_none(), "a throw-away is no stop");
         // Resume: the proof, then the merge; the lineage of the PR is begun.
         let s = resume_setup().over(with_resume(|_| None));
         let list = s.approved.clone();
         let r = s.go(|env, _| run_dispatch(env, &mut store, Dispatch::Resume { number: B, approved: list }));
         assert!(matches!(r.result, Progress::Merged(_)), "{:?}", r.result);
-        assert_eq!(store.lineage_for(B).unwrap().unwrap().rebuilds, 0);
+        assert!(store.lineage_for(B).unwrap().is_none(), "a lineage is begun only when it is needed");
         // Resume with main moved: rebuilt through the store, the new PR joining the lineage (the number is the same here).
         // Batch: built, tested, opened, waited on and merged; its lineage begins at the new PR.
         let dir = tempfile::tempdir().unwrap();
@@ -4069,5 +4111,160 @@ mod tests {
         assert!(r.index("git -C /m worktree add") < r.index("gh pr create") && r.index("gh pr create") < r.index("gh pr merge"));
         let lineage = store.lineage_for(B).unwrap().unwrap();
         assert_eq!((lineage.first_pr, lineage.rebuilds), (B, 0));
+    }
+
+    // ---- Fix round 1 ----------------------------------------------------------------------------
+
+    #[test]
+    fn a_failed_throw_away_is_recorded_as_a_stop_and_a_good_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        // The close fails: a genuine stop, recorded (so the next pass dispatches nothing).
+        let r = resume_setup()
+            .over(|l| l.starts_with("gh pr close").then(|| status(1, "", "no permission")))
+            .go(|env, _| run_dispatch(env, &mut store, Dispatch::NothingApproved(B)));
+        assert!(stopped(&r.result).why.contains("no permission"), "{:?}", r.result);
+        let open = store.open_stop().unwrap().expect("recorded");
+        assert_eq!(open.integration_pr, Some(B));
+        // A refusal of item 1 is recorded too, the first stop kept.
+        store.clear_stop(NOW).unwrap();
+        let mut s = resume_setup();
+        s.gh.integration.insert(B, Ok(IntegrationPr { head_repo: "mallory/cityloom".into(), ..good_integration() }));
+        let r = s.go(|env, _| run_dispatch(env, &mut store, Dispatch::NothingApproved(B)));
+        assert!(stopped(&r.result).step.starts_with("Resume"));
+        assert!(store.open_stop().unwrap().is_some());
+        // A good one records nothing.
+        store.clear_stop(NOW).unwrap();
+        let r = resume_setup().go(|env, _| run_dispatch(env, &mut store, Dispatch::NothingApproved(B)));
+        assert!(matches!(r.result, Progress::ThrownAway(_)), "{:?}", r.result);
+        assert!(store.open_stop().unwrap().is_none());
+    }
+
+    #[test]
+    fn resume_then_rebuild_closes_the_old_pr_and_the_new_one_joins_the_lineage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let mut s = resume_setup();
+        s.gh.views.insert(51, Ok(open(TIP)));
+        let list = s.approved.clone();
+        let main_reads = Rc::new(Cell::new(0));
+        let head_reads = Rc::new(Cell::new(0));
+        let rebuilt = Rc::new(Cell::new(false));
+        let r = s
+            .over(with_resume(move |l| {
+                // Once the new worktree is added, it is on its own branch (the resume's proof saw a detached HEAD).
+                if l.starts_with("git -C /m worktree add /w/integration -b ") {
+                    rebuilt.set(true);
+                }
+                if rebuilt.get() && l == format!("git -C {W} rev-parse --abbrev-ref HEAD") {
+                    return Some(Recorder::ok(&format!("integration/{STAMP}\n")));
+                }
+                if l == "git -C /m rev-parse origin/main" {
+                    main_reads.set(main_reads.get() + 1);
+                    // `main` has moved at the resume's read only.
+                    return Some(Recorder::ok(&format!("{}\n", if main_reads.get() == 1 { OTHER } else { START })));
+                }
+                if l == format!("git -C {W} rev-parse HEAD") {
+                    head_reads.set(head_reads.get() + 1);
+                    return Some(Recorder::ok(&format!("{}\n", if head_reads.get() == 1 { START } else { TIP })));
+                }
+                l.starts_with("gh pr create ").then(|| Recorder::ok(&format!("https://github.com/{REPO}/pull/51\n")))
+            }))
+            .go(|env, _| run_dispatch(env, &mut store, Dispatch::Resume { number: B, approved: list }));
+        let Progress::Merged(m) = &r.result else { panic!("{:?}", r.result) };
+        assert_eq!(m.pr, 51);
+        assert_eq!(r.cmd("gh pr close").args, ["pr", "close", "50", "--repo", REPO, "--delete-branch"]);
+        assert!(r.index("gh pr close") < r.index("git -C /m worktree add") && r.index("git -C /m worktree add") < r.index("gh pr create"));
+        let new = store.lineage_for(51).unwrap().unwrap();
+        assert_eq!((new.first_pr, new.rebuilds), (B, 1));
+        assert_eq!(store.lineage_for(B).unwrap().unwrap().rebuilds, 1);
+        // A replay of the same pair does not count again.
+        assert_eq!(store.note_rebuild(B, 51, NOW).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_dispatch_list_that_is_not_the_envs_approved_list_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let other = vec![ApprovedPr { head: head('c'), ..approved(5, 'a', Some("CLM-1")) }];
+        let s = resume_setup().over(with_resume(|_| None));
+        let r = s.go(|env, _| run_dispatch(env, &mut store, Dispatch::Resume { number: B, approved: other.clone() }));
+        let stop = stopped(&r.result);
+        assert!(stop.why.contains("approved list"), "{}", stop.why);
+        assert!(r.calls.is_empty(), "{:?}", r.calls);
+        assert!(store.open_stop().unwrap().is_some() && store.lineage_for(B).unwrap().is_none());
+        store.clear_stop(NOW).unwrap();
+        let r = setup(batch(None)).go(|env, _| run_dispatch(env, &mut store, Dispatch::Batch(other)));
+        assert!(stopped(&r.result).why.contains("approved list"));
+        assert!(r.calls.is_empty(), "{:?}", r.calls);
+        // The same list in another order is the same list.
+        store.clear_stop(NOW).unwrap();
+        let s = resume_setup().over(with_resume(|_| None));
+        let mut list = s.approved.clone();
+        list.reverse();
+        let r = s.go(|env, _| run_dispatch(env, &mut store, Dispatch::Resume { number: B, approved: list }));
+        assert!(matches!(r.result, Progress::Merged(_)), "{:?}", r.result);
+    }
+
+    #[test]
+    fn a_lineage_is_begun_only_for_a_pr_that_is_the_factorys_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let mut s = resume_setup();
+        s.gh.integration.insert(B, Ok(IntegrationPr { user_type: "User".into(), ..good_integration() }));
+        let list = s.approved.clone();
+        let r = s.go(|env, _| run_dispatch(env, &mut store, Dispatch::Resume { number: B, approved: list }));
+        assert!(matches!(r.result, Progress::Stopped(_)));
+        assert!(store.lineage_for(B).unwrap().is_none());
+    }
+
+    #[test]
+    fn resume_stops_when_the_branch_is_not_at_the_prs_head_or_its_start_is_unreadable() {
+        let r = resumed(
+            resume_setup().over(with_resume(|l| (l == format!("git -C /m rev-parse origin/integration/{STAMP}")).then(|| Recorder::ok(&format!("{OTHER}\n"))))),
+        );
+        let stop = stopped(&r.result);
+        assert_eq!(stop.step, "Resume item 3");
+        nothing_changed(&r);
+        let r = resumed(resume_setup().over(with_resume(|l| l.starts_with("git -C /m log --first-parent").then(|| status(128, "", "fatal: bad revision")))));
+        assert_eq!(stopped(&r.result).step, "Resume item 4");
+        nothing_changed(&r);
+        let r = resumed(resume_setup().over(with_resume(|l| l.starts_with("git -C /m log --first-parent").then(|| Recorder::ok("")))));
+        assert_eq!(stopped(&r.result).step, "Resume item 4");
+        let r = resumed(resume_setup().over(with_resume(|l| l.ends_with("^1").then(|| Recorder::ok("not-a-sha\n")))));
+        assert_eq!(stopped(&r.result).step, "Resume item 4");
+        nothing_changed(&r);
+    }
+
+    #[test]
+    fn a_cancelled_check_is_judged_like_a_failed_one() {
+        let mut s = resume_setup();
+        s.gh.checks = Seq::new(vec![Ok((vec![check("cancel", "Build", 77), check("pass", "SonarCloud analysis", 78)], String::new()))]);
+        s.gh.logs.insert(77, Ok("test result: FAILED. 1 failed\n".to_string()));
+        let r = resumed(s.over(with_resume(|_| None)));
+        assert!(matches!(r.result, Progress::Red(_)), "{:?}", r.result);
+    }
+
+    #[test]
+    fn a_stop_while_proving_does_not_say_the_worktree_is_as_it_is() {
+        let tip_tree = format!("git -C {W} rev-parse {TIP}^{{tree}}");
+        let r = resumed(resume_setup().over(with_resume(move |l| (l == tip_tree).then(|| Recorder::ok("4444\n")))));
+        let left = &stopped(&r.result).state_left;
+        assert!(!left.contains("is as it is") && left.contains("proof"), "{left}");
+    }
+
+    #[test]
+    fn a_rebuild_with_no_pr_left_builds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.begin_lineage(OLD, 1).unwrap();
+        let mut lineage = store.lineage_for(OLD).unwrap().unwrap();
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.views.insert(OLD, Ok(open(TIP)));
+        s.approved.clear();
+        let r = s.go(|env, b| rebuild(env, &mut lineage, &open_batch(b, OLD), vec![], &mut store));
+        assert_eq!(stopped(&r.result).step, "Rebuild, no PR left");
+        assert!(r.has("gh pr close 49") && !r.has("git -C /m worktree add"));
+        assert_eq!(store.lineage_for(OLD).unwrap().unwrap().rebuilds, 0);
     }
 }
