@@ -1,0 +1,7 @@
+PASS red gate
+  new test: cityloom_editor unittests src/lib.rs::shared::units::tests::a_typed_width_snaps_to_what_the_field_can_show
+  new test: cityloom_editor unittests src/lib.rs::shared::units::tests::feet_drop_the_sign_of_a_length_that_reads_zero
+  new test: cityloom_editor unittests src/lib.rs::shared::units::tests::feet_show_a_short_length_to_the_hundredth_or_the_thousandth_rather_than_zero
+  new test: cityloom_editor unittests src/lib.rs::street::model::tests::set_width_snapped_keeps_the_millimetre_and_still_clamps
+  new test: cityloom_editor unittests src/lib.rs::street::view::tests::in_feet_a_typed_width_stays_as_typed_and_round_trips_in_both_languages
+  new test: cityloom_editor unittests src/lib.rs::street::vm::text::tests::in_feet_a_leftover_under_a_tenth_is_said_to_the_hundredth_or_the_thousandth

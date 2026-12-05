@@ -1,0 +1,12 @@
+$ E2E_PORT=20105 npx playwright test tests/zz-capture-clm105.spec.ts
+
+Running 2 tests using 2 workers
+
+fr-CA: typed "5" -> field "4,99", fit line "0,1 ft de trop. Rétrécissez un élément ou retirez-en un."
+en: typed "5" -> field "4.99", fit line "0.1 ft too wide. Make a piece narrower or remove one."
+fr-CA: typed "4,9" -> field "4,89", fit line "Il reste 0,0 ft de la rue à utiliser."
+en: typed "4.9" -> field "4.89", fit line "0.0 ft of the street is still unused."
+  ✓  2 [ui] › tests/zz-capture-clm105.spec.ts:7:3 › a width typed in feet (fr-CA) (2.6s)
+  ✓  1 [ui] › tests/zz-capture-clm105.spec.ts:7:3 › a width typed in feet (en) (2.6s)
+
+  2 passed (3.9s)

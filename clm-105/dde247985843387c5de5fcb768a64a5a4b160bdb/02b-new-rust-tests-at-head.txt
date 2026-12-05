@@ -1,0 +1,60 @@
+$ cargo test -p cityloom_editor --lib shared::units::tests::feet_show_a_short_length_to_the_hundredth_or_the_thousandth_rather_than_zero -- --exact
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4072 filtered out; finished in 0.00s
+
+
+$ cargo test -p cityloom_editor --lib shared::units::tests::feet_drop_the_sign_of_a_length_that_reads_zero -- --exact
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4072 filtered out; finished in 0.00s
+
+
+$ cargo test -p cityloom_editor --lib shared::units::tests::a_typed_width_snaps_to_what_the_field_can_show -- --exact
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4072 filtered out; finished in 0.00s
+
+
+$ cargo test -p cityloom_editor --lib street::model::tests::set_width_snapped_keeps_the_millimetre_and_still_clamps -- --exact
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4072 filtered out; finished in 0.00s
+
+
+$ cargo test -p cityloom_editor --lib street::view::tests::in_feet_a_typed_width_stays_as_typed_and_round_trips_in_both_languages -- --exact
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4072 filtered out; finished in 0.04s
+
+
+$ cargo test -p cityloom_editor --lib street::vm::text::tests::in_feet_a_leftover_under_a_tenth_is_said_to_the_hundredth_or_the_thousandth -- --exact
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4072 filtered out; finished in 0.07s
+
+
