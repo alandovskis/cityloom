@@ -95,13 +95,18 @@ impl<R: GhRunner, G: GitDiff> MergeReads<R, G> {
         Ok(all)
     }
 
+    /// Every closed PR of the base branch, every page: what `merged_batches` and
+    /// `closed_unmerged_for` select from. No query filter is trusted to narrow it.
+    fn closed_prs(&self) -> Result<Vec<Value>, SourceError> {
+        self.paginated(&format!("repos/{}/pulls?state=closed&base={}&per_page=100", self.repo, self.base), "closed PRs")
+    }
+
     /// `factory-merge` section 1, **Missing records**: the integration PRs that were merged, from
     /// the same repository, read over REST (`pulls?state=closed`, every page) so that no listing
     /// limit can lose one. `bot` is the author's `user.type`.
     pub fn merged_batches(&self) -> Result<Vec<MergedBatch>, SourceError> {
-        let endpoint = format!("repos/{}/pulls?state=closed&base={}&per_page=100", self.repo, self.base);
         let mut batches = Vec::new();
-        for pr in &self.paginated(&endpoint, "closed PRs")? {
+        for pr in &self.closed_prs()? {
             let number = number_of(pr)?;
             if !rest_integration_in_this_repo(pr)? || pr.get("merged_at").is_none_or(Value::is_null) {
                 continue;
@@ -140,17 +145,15 @@ impl<R: GhRunner, G: GitDiff> MergeReads<R, G> {
         Ok(branches)
     }
 
-    /// The PRs of the same repository that were closed unmerged with `branch` as head, read over
-    /// REST (`pulls?state=closed&head=<owner>:<branch>`, every page). A PR that is not the App's
+    /// The PRs of the same repository that were closed unmerged with `branch` as head, selected
+    /// from the whole closed list by `head.ref` (a `head=<owner>:<branch>` filter would list
+    /// nothing under a wrong owner string, and nothing could tell). A PR that is not the App's
     /// has `bot` false and no lines; a bot's body that does not parse is an error, so that
     /// nothing is dispatched on a batch nobody can read.
     pub fn closed_unmerged_for(&self, branch: &str) -> Result<Vec<ClosedBatch>, SourceError> {
         check_branch(branch)?;
-        let owner = self.repo.split('/').next().unwrap_or_default();
-        check_branch(owner)?;
-        let endpoint = format!("repos/{}/pulls?state=closed&base={}&head={owner}:{branch}&per_page=100", self.repo, self.base);
         let mut closed = Vec::new();
-        for pr in &self.paginated(&endpoint, "closed PRs of a branch")? {
+        for pr in &self.closed_prs()? {
             let number = number_of(pr)?;
             if pr.pointer("/head/ref").and_then(Value::as_str) != Some(branch) || !rest_same_repo(pr)? || pr.get("merged_at").is_none_or(|m| !m.is_null()) {
                 continue;
@@ -653,7 +656,23 @@ mod tests {
         let seen: Vec<(u64, bool, usize)> = closed.iter().map(|c| (c.number, c.bot, c.lines.len())).collect();
         assert_eq!(seen, [(11, true, 1), (14, false, 0)]);
         assert_eq!(closed[0].url, "u11");
-        assert_eq!(*r.runner.calls.borrow(), [["api", "--paginate", "repos/o/r/pulls?state=closed&base=main&head=o:integration/20261201-1000&per_page=100"]]);
+        // The same list merged_batches reads, with no `head=` filter: the owner string cannot hide a PR.
+        assert_eq!(*r.runner.calls.borrow(), [["api", "--paginate", CLOSED]]);
+    }
+
+    #[test]
+    fn an_owner_mismatch_cannot_hide_a_closed_pr_and_a_merged_or_other_branch_pr_is_ignored() {
+        let items = [
+            rest_pr(21, "integration/a", false, "Bot", BATCH_BODY),
+            rest_pr(22, "integration/a", true, "Bot", BATCH_BODY),
+            rest_pr(23, "integration/b", false, "Bot", BATCH_BODY),
+        ];
+        // The configured repo's owner is not the one the API shows; nothing depends on it.
+        let text = pages(&items, 100);
+        let r = MergeReads::new("zzz/renamed".into(), "main".into(), Rec::new(move |_| Ok(text.clone())), Fetch(true), PathBuf::from("/nonexistent"));
+        let closed = r.closed_unmerged_for("integration/a").unwrap();
+        assert_eq!(closed.iter().map(|c| c.number).collect::<Vec<_>>(), [21]);
+        assert_eq!(r.runner.calls.borrow()[0][2], "repos/zzz/renamed/pulls?state=closed&base=main&per_page=100");
     }
 
     #[test]
