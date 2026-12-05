@@ -133,10 +133,6 @@ fn shown(text: &str) -> String {
     redact(text.trim(), &[]).chars().take(SHOWN).collect()
 }
 
-fn no_stop_left() -> String {
-    "nothing was changed".to_string()
-}
-
 impl Env<'_> {
     fn git(&self, dir: &Path, args: &[&str], timeout: Duration) -> CmdOut {
         if let Some(bad) = args.iter().find(|a| FORBIDDEN_VERBS.contains(a)) {
@@ -188,7 +184,7 @@ impl Run<'_, '_> {
         Stop {
             step: step.to_string(),
             why: why.into(),
-            state_left: format!("the worktree {} and the branch integration/{} are as they were; nothing was pushed", self.w().display(), self.stamp),
+            state_left: format!("the worktree {} and the branch integration/{} are as they are; nothing was pushed", self.w().display(), self.stamp),
         }
     }
 
@@ -243,7 +239,19 @@ impl Run<'_, '_> {
 /// Steps 1 to 4 of the runbook: the batch merged onto `integration/<stamp>` in the worktree, with
 /// its one version commit. Any STOP of the runbook is an `Err`.
 pub fn build_batch(env: &Env, approved: &[ApprovedPr]) -> Result<Batch, Stop> {
-    let early = |step: &str, why: String| Stop { step: step.to_string(), why, state_left: no_stop_left() };
+    // Step 1 changes nothing; step 2 may have removed a stale worktree and made no branch.
+    let early = |step: &str, why: String| Stop {
+        step: step.to_string(),
+        why,
+        state_left: if step == "step 1" {
+            "nothing was changed".to_string()
+        } else {
+            format!(
+                "the worktree {} is as it is (a stale one may have been removed); no integration branch was made and nothing was pushed",
+                env.worktree.display()
+            )
+        },
+    };
     let m = &env.main_dir;
 
     // 1. Before anything.
@@ -262,6 +270,9 @@ pub fn build_batch(env: &Env, approved: &[ApprovedPr]) -> Result<Batch, Stop> {
     }
     let mut prs = approved.to_vec();
     prs.sort_by_key(|p| p.number);
+    if let Some(bad) = prs.iter().find(|p| p.head.len() != 40 || !p.head.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(early("step 1", format!("PR #{} has no full head (40 hex characters): {:?}", bad.number, bad.head)));
+    }
     if prs.windows(2).any(|w| w[0].number == w[1].number) {
         return Err(early("step 1", "a PR is on the approved list twice".to_string()));
     }
@@ -291,7 +302,7 @@ pub fn build_batch(env: &Env, approved: &[ApprovedPr]) -> Result<Batch, Stop> {
                 added = true;
                 break;
             }
-            _ if out.stderr.contains("already exists") && attempt < RETRIES => {}
+            _ if out.stderr.contains("a branch named") && out.stderr.contains("already exists") && attempt < RETRIES => {}
             status => return Err(early("step 2.3", format!("git worktree add failed (status {status:?}): {}", shown(&out.stderr)))),
         }
     }
@@ -324,7 +335,10 @@ pub fn build_batch(env: &Env, approved: &[ApprovedPr]) -> Result<Batch, Stop> {
             continue;
         }
         // 3.2 Fetch.
-        env.git_ok(w, &["fetch", "-q", "origin", &format!("refs/pull/{n}/head")]).map_err(|e| run.stop("step 3.2", e))?;
+        let pulled = env.git(w, &["fetch", "-q", "origin", &format!("refs/pull/{n}/head")], FETCH_TIMEOUT);
+        if pulled.status != Some(0) {
+            return Err(run.stop("step 3.2", format!("git fetch of PR #{n} failed (status {:?}): {}", pulled.status, shown(&pulled.stderr))));
+        }
         // 3.3 Level.
         let body = env.gh.pr_body(n).map_err(|e| run.stop("step 3.3", format!("body not read: gh pr view #{n}: {}", shown(&e))))?;
         let body_file = env.scratch.join(format!("treadle-body-{n}.md"));
@@ -384,9 +398,11 @@ pub fn build_batch(env: &Env, approved: &[ApprovedPr]) -> Result<Batch, Stop> {
     // No left-out PR may be in the branch.
     for (n, shas) in &left_shas {
         for sha in shas {
-            let in_branch = env.git(w, &["merge-base", "--is-ancestor", sha, "HEAD"], GIT_TIMEOUT).status;
-            if in_branch != Some(0) {
-                continue;
+            // 1 (not an ancestor) and 128 (the sha is unknown) mean "not in the branch"; anything else is unread.
+            match env.git(w, &["merge-base", "--is-ancestor", sha, "HEAD"], GIT_TIMEOUT).status {
+                Some(0) => {}
+                Some(1) | Some(128) => continue,
+                other => return Err(run.stop("step 3", format!("whether left-out PR #{n} ({sha}) is in the branch could not be read (status {other:?})"))),
             }
             let in_main = env.git(w, &["merge-base", "--is-ancestor", sha, &start], GIT_TIMEOUT).status;
             if in_main != Some(0) {
@@ -661,7 +677,7 @@ mod tests {
         let r =
             run(&prs, |l| l.contains("batch.py level").then(|| status(2, "REFUSED Permission denied: x\n", "denied ghs_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")));
         let why = &stop_of(&r).why;
-        assert!(why.contains("Permission denied") && why.contains("denied"), "{why}");
+        assert!(why.contains("Permission denied") && why.contains(STDERR_MARK), "{why}");
         assert!(!why.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"), "{why}");
         // A dirty worktree after a single-PR refusal is a stop as well.
         let r = run(&prs, |l| {
@@ -943,5 +959,99 @@ mod tests {
             words,
             ["conflicts with the batch", "head moved", "no longer approved", "major", "level none for product code", "closing failed", "refused"]
         );
+    }
+
+    fn ancestry(in_branch: Option<i32>, in_main: Option<i32>) -> impl Fn(&str) -> Option<CmdOut> {
+        let moved = head('c');
+        move |l| {
+            if !(l.contains("merge-base --is-ancestor") && l.contains(&moved)) {
+                return None;
+            }
+            let code = if l.ends_with(" HEAD") { in_branch } else { in_main };
+            Some(CmdOut { stdout: String::new(), stderr: "x".into(), status: code })
+        }
+    }
+
+    fn moved_pair() -> (Vec<ApprovedPr>, FakeGh) {
+        let prs = vec![approved(5, 'a', None), approved(6, 'b', None)];
+        let mut gh = gh_for(&prs);
+        gh.views.insert(6, Ok(open(&head('c'))));
+        (prs, gh)
+    }
+
+    #[test]
+    fn the_in_branch_read_fails_closed() {
+        for in_branch in [None, Some(2), Some(129), Some(-1)] {
+            let (prs, gh) = moved_pair();
+            let r = run_with(&prs, gh, sim(ancestry(in_branch, Some(1))));
+            assert!(stop_of(&r).why.contains("#6"), "{in_branch:?}: {:?}", r.result);
+        }
+        for in_branch in [Some(1), Some(128)] {
+            let (prs, gh) = moved_pair();
+            assert!(run_with(&prs, gh, sim(ancestry(in_branch, Some(1)))).result.is_ok(), "{in_branch:?}");
+        }
+    }
+
+    #[test]
+    fn a_left_out_head_in_the_branch_and_in_main_is_fine_and_an_in_main_error_is_a_stop() {
+        let (prs, gh) = moved_pair();
+        assert!(run_with(&prs, gh, sim(ancestry(Some(0), Some(0)))).result.is_ok());
+        for in_main in [Some(1), Some(128), None] {
+            let (prs, gh) = moved_pair();
+            let r = run_with(&prs, gh, sim(ancestry(Some(0), in_main)));
+            assert!(stop_of(&r).why.contains("another PR"), "{in_main:?}: {:?}", r.result);
+        }
+    }
+
+    #[test]
+    fn a_version_with_nothing_changed_makes_no_commit_and_takes_the_numeric_check() {
+        let prs = [approved(5, 'a', None)];
+        let r = run(&prs, |l| (l.ends_with("diff --numstat") || l.ends_with("diff -U0")).then(|| Recorder::ok("")));
+        assert_eq!(r.result.unwrap().version.as_deref(), Some("0.38.0"));
+        assert!(!r.calls.iter().any(|c| c.contains(" commit ")));
+        assert!(r.calls.iter().any(|c| c == &format!("{W}/scripts/check-version.sh {START}")));
+    }
+
+    #[test]
+    fn only_an_existing_branch_is_waited_for() {
+        let prs = [approved(5, 'a', None)];
+        let fails = |stderr: &'static str| {
+            let first = RefCell::new(true);
+            move |l: &str| {
+                if l == format!("git -C {W} rev-parse --abbrev-ref HEAD") {
+                    // The retry is a minute later: its stamp is one minute on.
+                    return Some(Recorder::ok("integration/20261205-1001\n"));
+                }
+                (l.contains("worktree add") && first.replace(false)).then(|| status(128, "", stderr))
+            }
+        };
+        let r = run(&prs, fails("fatal: a branch named 'integration/20261205-1000' already exists"));
+        assert_eq!(r.result.unwrap().stamp, "20261205-1001");
+        assert_eq!(r.slept.len(), 1);
+        let r = run(&prs, fails("fatal: '/w/integration' already exists"));
+        assert!(stop_of(&r).step == "step 2.3" && r.slept.is_empty());
+    }
+
+    #[test]
+    fn a_pr_without_a_full_head_is_a_stop_before_anything_runs() {
+        for bad in ["abc123", "", &"g".repeat(40), &"a".repeat(41)] {
+            let prs = [ApprovedPr { head: bad.to_string(), ..approved(5, 'a', None) }];
+            let r = run(&prs, |_| None);
+            assert!(stop_of(&r).why.contains("full head") && stop_of(&r).step == "step 1", "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_pr_fetch_has_the_fetch_timeout_and_stops_say_where_things_are() {
+        let prs = [approved(5, 'a', None)];
+        let r = run(&prs, |_| None);
+        let fetch = r.cmds.iter().find(|c| c.args.iter().any(|a| a == "refs/pull/5/head")).unwrap();
+        assert_eq!(fetch.timeout, FETCH_TIMEOUT);
+        let r = run(&prs, |l| l.contains("batch.py bump").then(|| status(1, "no", "")));
+        let left = &stop_of(&r).state_left;
+        assert!(left.contains(W) && left.contains("integration/20261205-1000") && left.contains("as they are"), "{left}");
+        let r = run(&prs, |l| l.contains("worktree add").then(|| status(128, "", "fatal: no")));
+        let left = &stop_of(&r).state_left;
+        assert!(left.contains(W) && !left.contains("nothing was changed"), "{left}");
     }
 }
