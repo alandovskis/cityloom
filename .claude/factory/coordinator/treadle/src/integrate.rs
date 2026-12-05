@@ -1,16 +1,24 @@
-//! The integration run's first half (`.claude/agents/integrate.md` steps 1 to 4): the batch built on
-//! an `integration/<stamp>` branch in its own worktree. The runbook's argv, messages and words are
-//! the contract; every command goes through the `Shell`.
+//! The integration run (`.claude/agents/integrate.md` steps 1 to 9): the batch built on an
+//! `integration/<stamp>` branch in its own worktree (1 to 4), tested, pushed and opened as one
+//! pull request (5), waited on (6) and merged (7 to 9). The runbook's argv, messages and words are
+//! the contract; every command that changes anything goes through the `Shell`, and every read of
+//! GitHub through `IGh`, so that the tests see each argument list.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+use treadle_core::approval::{Review, changes_requested};
+use treadle_core::ci::{
+    CiState, FailedCheck, classify_failed_log, failed_test_names, judge_ci, local_failure, may_rerun, only_ci_summary_failed, required_checks, run_id_of,
+};
 use treadle_core::claude::redact;
-use treadle_core::gates::{Level, LevelOutcome};
+use treadle_core::gates::{CheckLine, Level, LevelOutcome};
 use treadle_core::merge_plan::ApprovedPr;
 
-use crate::batch_cmd::{BatchPy, BumpOutcome, MergeOutcome, STDERR_MARK, refusal_is_whole_checkout};
-use crate::merge_github::PrState;
+use crate::batch_cmd::{BatchPy, BumpOutcome, MergeOutcome, STDERR_MARK, level_word, refusal_is_whole_checkout};
+use crate::merge_github::{PrState, RunSummary};
 use crate::shell::{Cmd, CmdOut, Shell};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -26,11 +34,60 @@ const SHOWN: usize = 1500;
 const FORBIDDEN_VERBS: [&str; 5] = ["merge", "rebase", "cherry-pick", "revert", "--amend"];
 const VERSION_FILES: [&str; 2] = ["Cargo.lock", "crates/cityloom_editor/Cargo.toml"];
 
-/// The reads of `gh` the steps use. Failures are texts: the run stops on any.
+/// A PR as step 9 reads it: `gh pr view --json state,headRefOid,isCrossRepository,headRefName`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrBranch {
+    pub state: String,
+    pub head: String,
+    pub cross_repo: bool,
+    pub branch: String,
+}
+
+/// What step 8 reads after the merge command: `gh pr view --json state,mergeCommit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeRead {
+    /// `MERGED`, `OPEN`, ...
+    pub state: String,
+    /// `None` while the PR has no merge commit (the runbook's `null`).
+    pub merge_commit: Option<String>,
+}
+
+/// The reads of `gh` the steps use. Failures are texts: a read that failed, was cut off or came
+/// back unreadable is an `Err`, never an empty answer. The one empty `Ok` that means something is
+/// `failed_log`: a log that was read and holds nothing (the runbook judges that RED).
 pub trait IGh {
+    /// Steps 3.1, 6.4, 7.3 and 7.4: state, draft flag, base, head and `mergeStateStatus`.
     fn pr_view(&self, pr: u64) -> Result<PrState, String>;
     fn pr_body(&self, pr: u64) -> Result<String, String>;
+    /// Steps 7.3 and 7.4: every review of the PR, every page, over REST.
+    fn reviews(&self, pr: u64) -> Result<Vec<Review>, String>;
+    /// Step 6.2: the check lines and `gh`'s standard error (it says `no checks reported`). Whatever
+    /// `gh`'s exit status was; an answer that is not a list of checks is an `Err`.
+    fn check_lines(&self, pr: u64) -> Result<(Vec<CheckLine>, String), String>;
+    /// Step 7.1: `main`'s newest Postsubmit run.
+    fn postsubmit_latest(&self) -> Result<RunSummary, String>;
+    /// A failed run's log (`gh run view <run> --log-failed`). `Err` is the runbook's `log not read`.
+    fn failed_log(&self, run: u64) -> Result<String, String>;
+    /// `gh run view <run> --json attempt --jq .attempt`.
+    fn run_attempt(&self, run: u64) -> Result<u32, String>;
+    /// Step 8: the state and merge commit of the integration PR.
+    fn merge_read(&self, pr: u64) -> Result<MergeRead, String>;
+    /// Step 9: an included PR's state, head, whether it is from a fork, and its branch.
+    fn pr_branch(&self, pr: u64) -> Result<PrBranch, String>;
 }
+
+/// Where the one infrastructure re-run per batch is remembered between passes (the store, in
+/// the real run). Both are `Err` when the answer is not known: the run then does not re-run.
+pub trait RerunLog {
+    /// Whether the batch's re-run has been used.
+    fn used(&self, pr: u64) -> Result<bool, String>;
+    /// Marks it used. Called before the re-run is asked for: a re-run that fails to start costs
+    /// the batch its one re-run (fail closed), and one that starts is never forgotten.
+    fn note(&self, pr: u64) -> Result<(), String>;
+}
+
+/// The runbook's repository, for tests that name it; the run takes it from `Env::repo`.
+pub const REPO: &str = "alandovskis/cityloom";
 
 pub struct Env<'a> {
     pub shell: &'a dyn Shell,
@@ -40,11 +97,63 @@ pub struct Env<'a> {
     pub main_dir: PathBuf,
     /// `<W>`
     pub worktree: PathBuf,
-    /// A directory for the PR bodies `batch.py level` reads.
+    /// A private directory (see `private_scratch`) for the PR bodies `batch.py level` reads, the
+    /// integration PR's body and the logs. Nothing in it is at a path another user can guess.
     pub scratch: PathBuf,
-    /// Seconds since the epoch; the batch's stamp is made from it.
+    /// Seconds since the epoch; the batch's stamp is made from it, and CI patience is counted to it.
     pub now: i64,
     pub sleep: &'a dyn Fn(Duration),
+    /// `owner/name`.
+    pub repo: &'a str,
+    /// The approved list of this run, read fresh just before it (step 7.4 checks the batch against it).
+    pub approved: &'a [ApprovedPr],
+    pub rerun: &'a dyn RerunLog,
+    /// The configured limit of `just test` (`test_timeout_minutes`).
+    pub test_timeout: Duration,
+}
+
+/// The integration branch's tested and pushed commit: the runbook's `<tip>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tip(pub String);
+
+/// A batch that merged: `left_out` holds the batch's own left-out PRs and the ones step 9 added
+/// (`closing failed`), `included` the PRs that read `MERGED`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Merged {
+    pub pr: u64,
+    /// The runbook's `<version>`, or the words `no version`.
+    pub version: String,
+    pub merge_sha: String,
+    pub included: Vec<Included>,
+    pub left_out: Vec<LeftOut>,
+    /// The runbook's `State left:` lines of step 9.
+    pub state_left: Vec<String>,
+}
+
+/// A batch whose tests or CI failed: merge nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Red {
+    pub what: String,
+    pub included: Vec<Included>,
+    pub left_out: Vec<LeftOut>,
+    pub state_left: String,
+}
+
+/// How a step ends. `Waiting` is new to this port: a pass is stateless, so CI that is still
+/// pending ends it and the next pass resumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    Merged(Merged),
+    Red(Red),
+    Waiting {
+        pr: u64,
+        tip: String,
+    },
+    Stopped(Stop),
+    /// Throw the batch away and build it again from the new `main`, without these PRs.
+    Rebuild {
+        drop: Vec<LeftOut>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -461,13 +570,712 @@ pub fn build_batch(env: &Env, approved: &[ApprovedPr]) -> Result<Batch, Stop> {
     Ok(Batch { stamp, start, included, left_out, version })
 }
 
+// ---- Steps 5 to 9 ----------------------------------------------------------------------------
+
+const GH_TIMEOUT: Duration = Duration::from_secs(120);
+/// `gh run watch` of `main`'s deploy (7.1): the one wait after 7.1's read. A cut-off is run again.
+const WATCH_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+/// How many times 7.1 may watch a deploy before the run stops.
+const WATCHES: usize = 5;
+/// Step 9: at most 20 reads, 15 seconds apart, for each included PR.
+const CLOSE_READS: usize = 20;
+const CLOSE_WAIT: Duration = Duration::from_secs(15);
+const TAIL_LINES: usize = 40;
+const TAIL_CHARS: usize = 6000;
+/// The branches step 9 never deletes, whatever a PR says its branch is.
+const NEVER_DELETED: [&str; 2] = ["main", "factory-evidence"];
+
+/// A new private directory under `parent` (mode 0700, a name that is not guessable), for the
+/// bodies and logs of one run: nothing of the run is at a path another user can guess or share.
+pub fn private_scratch(parent: &Path) -> Result<PathBuf, String> {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let path = parent.join(format!("treadle-merge-{}-{nanos}", std::process::id()));
+    // `create` refuses a name that exists, so a directory someone else made is never adopted.
+    std::fs::DirBuilder::new().mode(0o700).create(&path).map_err(|e| format!("the scratch directory {} cannot be made: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Writes a file only the owner can read, never through a link.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    file.write_all(text.as_bytes())
+}
+
+/// The re-run of a batch kept in the store: the lineage of `pr`, begun at `now` when it has none.
+pub struct StoreRerun<'a> {
+    pub store: &'a crate::store::Store,
+    pub now: i64,
+}
+
+impl RerunLog for StoreRerun<'_> {
+    fn used(&self, pr: u64) -> Result<bool, String> {
+        let lineage = self.store.lineage_for(pr).map_err(|e| format!("the lineage of #{pr} cannot be read: {e}"))?;
+        Ok(lineage.is_some_and(|l| l.rerun_used))
+    }
+    fn note(&self, pr: u64) -> Result<(), String> {
+        let failed = |e: crate::store::StoreError| format!("the re-run of #{pr} cannot be recorded: {e}");
+        self.store.begin_lineage(pr, self.now).map_err(failed)?;
+        match self.store.note_rerun(pr).map_err(failed)? {
+            true => Ok(()),
+            false => Err(format!("the re-run of #{pr} cannot be recorded: it is in no lineage")),
+        }
+    }
+}
+
+/// The last lines of a log, redacted and cut short.
+fn tail(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    let from = lines.len().saturating_sub(TAIL_LINES);
+    redact(lines[from..].join("\n").trim(), &[]).chars().take(TAIL_CHARS).collect()
+}
+
+fn is_full_sha(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// What a run of steps 5 to 9 needs to say where things are.
+struct Ctx<'e, 'a> {
+    env: &'e Env<'a>,
+    b: &'e Batch,
+}
+
+impl Ctx<'_, '_> {
+    fn w(&self) -> &Path {
+        &self.env.worktree
+    }
+
+    fn stop(&self, step: &str, why: impl Into<String>, state_left: String) -> Stop {
+        Stop { step: step.to_string(), why: why.into(), state_left }
+    }
+
+    /// Before the push.
+    fn local_state(&self) -> String {
+        format!("the worktree {} and the branch integration/{} are as they are; nothing was pushed", self.w().display(), self.b.stamp)
+    }
+
+    /// After the push and before the PR exists.
+    fn pushed_state(&self) -> String {
+        format!("branch integration/{} is on origin; no integration PR was opened; the worktree {} is as it is", self.b.stamp, self.w().display())
+    }
+
+    /// With an open integration PR.
+    fn open_state(&self, pr: u64, tip: &str) -> String {
+        format!("integration PR #{pr} is open at {tip}; branch integration/{} is on origin; the worktree {} is as it is", self.b.stamp, self.w().display())
+    }
+
+    fn gh_cmd(&self, args: &[&str], timeout: Duration) -> Cmd {
+        Cmd::new("gh", args, timeout)
+    }
+
+    /// RED with an integration PR: close it, keep its branch (no `--delete-branch`).
+    fn red(&self, pr: u64, what: String) -> Progress {
+        let repo = self.env.repo;
+        let closed = self.env.shell.run(&self.gh_cmd(&["pr", "close", &pr.to_string(), "--repo", repo], GH_TIMEOUT));
+        let state_left = if closed.status == Some(0) {
+            format!("integration PR #{pr} closed, branch integration/{} kept on origin", self.b.stamp)
+        } else {
+            format!(
+                "integration PR #{pr} could not be closed (status {:?}: {}) and is still open; branch integration/{} is kept on origin",
+                closed.status,
+                shown(&closed.stderr),
+                self.b.stamp
+            )
+        };
+        Progress::Red(Red { what: shown_long(&what), included: self.b.included.clone(), left_out: self.b.left_out.clone(), state_left })
+    }
+}
+
+fn shown_long(text: &str) -> String {
+    redact(text.trim(), &[]).chars().take(TAIL_CHARS).collect()
+}
+
+/// Step 5.2: whether `git log --first-parent --format='%P | %s' <start>..HEAD` shows only what the
+/// batch makes: merges whose second parent is an included head, and, as the newest line only, the
+/// one version commit; and the oldest line starts from `<start>`.
+fn branch_holds_only_the_batch(log: &str, b: &Batch) -> Result<(), String> {
+    let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return Err("git log shows no commit between the start and HEAD".to_string());
+    }
+    for (i, line) in lines.iter().enumerate() {
+        let (parents, subject) = line.split_once(" | ").ok_or_else(|| format!("a line of git log is not `<parents> | <subject>`: {line}"))?;
+        let parents: Vec<&str> = parents.split_whitespace().collect();
+        let version_commit = b.version.as_ref().is_some_and(|v| subject == format!("Raise the version to {v}"));
+        match parents.len() {
+            2 if b.included.iter().any(|inc| inc.head == parents[1]) => {}
+            1 if i == 0 && version_commit => {}
+            _ => return Err(format!("a commit of the branch is not one the batch makes: {line}")),
+        }
+    }
+    let last = lines[lines.len() - 1];
+    if last.split_whitespace().next() != Some(b.start.as_str()) {
+        return Err(format!("the oldest commit of the branch does not start from {}: {last}", b.start));
+    }
+    Ok(())
+}
+
+/// `export DATABASE_URL=<url>` printed by `just db`.
+fn database_url(stdout: &str) -> Option<String> {
+    let url = stdout.lines().rev().find_map(|l| l.trim().strip_prefix("export DATABASE_URL="))?.trim();
+    (!url.is_empty() && !url.contains(char::is_whitespace)).then(|| url.to_string())
+}
+
+/// Steps 5.1 to 5.6: the setup, the check of what the branch holds, the tests and the format
+/// check, the split of a failure into RED (a real failure of the batch) and a STOP (a broken
+/// setup), the clean-status and tip checks, and the push of the integration branch.
+// The `Err` is a whole `Progress` (Red or Stopped), as the plan's interface has it.
+#[allow(clippy::result_large_err)]
+pub fn test_and_push(env: &Env, b: &Batch) -> Result<Tip, Progress> {
+    let c = Ctx { env, b };
+    let (w, m) = (&env.worktree, &env.main_dir);
+    let stop = |step: &str, why: String| Progress::Stopped(c.stop(step, why, c.local_state()));
+
+    // 5.1 The setup.
+    let mut db = Cmd::new("just", &["db"], CARGO_TIMEOUT);
+    db.cwd = Some(m.clone());
+    let db = env.shell.run(&db);
+    let url = match (db.status, database_url(&db.stdout)) {
+        (Some(0), Some(url)) => url,
+        _ => {
+            return Err(stop(
+                "step 5.1",
+                format!("just db failed (status {:?}) or printed no DATABASE_URL: {} {}", db.status, shown(&db.stdout), shown(&db.stderr)),
+            ));
+        }
+    };
+    let mut npm = Cmd::new("npm", &["ci"], CARGO_TIMEOUT);
+    npm.cwd = Some(w.join("tests/e2e"));
+    let npm = env.shell.run(&npm);
+    if npm.status != Some(0) {
+        return Err(stop("step 5.1", format!("npm ci failed (status {:?}): {}", npm.status, shown(&npm.stderr))));
+    }
+
+    // 5.2 What the branch holds.
+    let range = format!("{}..HEAD", b.start);
+    let log = env.git_ok(w, &["log", "--first-parent", "--format=%P | %s", &range]).map_err(|e| stop("step 5.2", e))?;
+    branch_holds_only_the_batch(&log, b).map_err(|e| stop("step 5.2", e))?;
+    let tip = env.git_ok(w, &["rev-parse", "HEAD"]).map_err(|e| stop("step 5.2", e))?.trim().to_string();
+    if !is_full_sha(&tip) {
+        return Err(stop("step 5.2", format!("git rev-parse HEAD printed `{tip}`, not a full sha")));
+    }
+
+    // 5.3 Test, then the format check, each with the configured limit.
+    let mut test = Cmd::new("just", &["test"], env.test_timeout);
+    test.cwd = Some(w.clone());
+    test.env = vec![("DATABASE_URL".to_string(), url), ("RUSTFLAGS".to_string(), "-D warnings".to_string())];
+    let mut format = Cmd::new("just", &["format-check"], env.test_timeout);
+    format.cwd = Some(w.clone());
+    let test_out = env.shell.run(&test);
+    let format_out = env.shell.run(&format);
+    let test_log = format!("{}{}", test_out.stdout, test_out.stderr);
+    let format_log = format!("{}{}", format_out.stdout, format_out.stderr);
+    // The logs stay for a person to read; they are in the private scratch directory.
+    let _ = write_private(&env.scratch.join("test.log"), &test_log);
+    let _ = write_private(&env.scratch.join("format.log"), &format_log);
+
+    // 5.4 A failure of either: RED when a log shows a real failure, a STOP otherwise.
+    let mut failed = Vec::new();
+    if test_out.status != Some(0) {
+        failed.push("just test");
+    }
+    if format_out.status != Some(0) {
+        failed.push("just format-check");
+    }
+    if !failed.is_empty() {
+        return Err(match local_failure(&test_log, &format_log) {
+            Some(lines) => {
+                let mut what = format!("{}: {}", failed.join(" and "), lines.join("\n"));
+                let names = failed_test_names(&test_log);
+                if !names.is_empty() {
+                    what.push_str(&format!("\nfailed tests: {}", names.join("\n")));
+                }
+                Progress::Red(Red {
+                    what: shown_long(&what),
+                    included: b.included.clone(),
+                    left_out: b.left_out.clone(),
+                    state_left: format!(
+                        "no integration PR was opened and nothing was pushed; the local branch integration/{} is kept in {}",
+                        b.stamp,
+                        w.display()
+                    ),
+                })
+            }
+            None => {
+                let mut why = String::from("a broken setup: no log shows a failing test, a compiler error or a format finding.");
+                if test_out.status != Some(0) {
+                    why.push_str(&format!("\njust test (status {:?}), last lines:\n{}", test_out.status, tail(&test_log)));
+                }
+                if format_out.status != Some(0) {
+                    why.push_str(&format!("\njust format-check (status {:?}), last lines:\n{}", format_out.status, tail(&format_log)));
+                }
+                stop("step 5.4", why)
+            }
+        });
+    }
+
+    // 5.5 Nothing left over, and the tip as it was.
+    let status = env.git_ok(w, &["status", "--porcelain", "--untracked-files=normal"]).map_err(|e| stop("step 5.5", e))?;
+    if !status.trim().is_empty() {
+        return Err(stop("step 5.5", format!("git status of the worktree prints: {}", shown(&status))));
+    }
+    let now = env.git_ok(w, &["rev-parse", "HEAD"]).map_err(|e| stop("step 5.5", e))?;
+    if now.trim() != tip {
+        return Err(stop("step 5.5", format!("the tip was {tip} and is now {}", now.trim())));
+    }
+
+    // 5.6 Push the integration branch, and nothing else.
+    let target = format!("HEAD:refs/heads/integration/{}", b.stamp);
+    let pushed = env.git(w, &["push", "origin", &target], FETCH_TIMEOUT);
+    if pushed.status != Some(0) {
+        return Err(stop("step 5.6", format!("git push was refused (status {:?}): {}", pushed.status, shown(&pushed.stderr))));
+    }
+    Ok(Tip(tip))
+}
+
+/// The number of a pull request URL `https://github.com/<repo>/pull/<n>`, and nothing else.
+fn pr_number_of(url: &str, repo: &str) -> Option<u64> {
+    let url = url.trim();
+    let n = url.strip_prefix(&format!("https://github.com/{repo}/pull/"))?;
+    (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()
+}
+
+/// Steps 5.7 to 5.9: the body (one line per included PR, in merge order), the title and `gh pr
+/// create` as the GitHub App. The token is put in the child's environment alone.
+pub fn open_pr(env: &Env, b: &Batch, _tip: &Tip) -> Result<u64, Stop> {
+    let c = Ctx { env, b };
+    let stop = |step: &str, why: String| c.stop(step, why, c.pushed_state());
+    let body: String = b
+        .included
+        .iter()
+        .map(|i| match &i.issue {
+            Some(issue) => format!("- #{} {} {issue} {}\n", i.pr, i.head, level_word(i.level)),
+            None => format!("- #{} {} {}\n", i.pr, i.head, level_word(i.level)),
+        })
+        .collect();
+    let names: Vec<String> = b.included.iter().map(|i| i.issue.clone().unwrap_or_else(|| format!("#{}", i.pr))).collect();
+    let title = match &b.version {
+        Some(v) => format!("Release {v}: {}", names.join(", ")),
+        None => format!("Release: {}", names.join(", ")),
+    };
+    let body_file = env.scratch.join("integration-body.md");
+    write_private(&body_file, &body).map_err(|e| stop("step 5.7", format!("the body cannot be written to {}: {e}", body_file.display())))?;
+    let token = env.batch.app_token().map_err(|e| stop("step 5.9", format!("no token of the App, so nothing was opened: {e}")));
+    let created = token.map(|token| {
+        let branch = format!("integration/{}", b.stamp);
+        let mut create = c.gh_cmd(
+            &["pr", "create", "--repo", env.repo, "--base", "main", "--head", &branch, "--title", &title, "--body-file", &body_file.to_string_lossy()],
+            GH_TIMEOUT,
+        );
+        create.env = vec![("GH_TOKEN".to_string(), token.expose().to_string())];
+        create.secret_env = vec!["GH_TOKEN".to_string()];
+        (env.shell.run(&create), token)
+    });
+    let _ = std::fs::remove_file(&body_file);
+    let (out, token) = created?;
+    let secret = [token.expose().to_string()];
+    let said = |text: &str| -> String { redact(text.trim(), &secret).chars().take(SHOWN).collect() };
+    match (out.status, pr_number_of(&out.stdout, env.repo)) {
+        (Some(0), Some(n)) => Ok(n),
+        (status, _) => Err(stop(
+            "step 5.9",
+            format!("gh pr create (status {status:?}) did not print the URL of one pull request of {}: {} {}", env.repo, said(&out.stdout), said(&out.stderr)),
+        )),
+    }
+}
+
+fn elapsed_minutes(env: &Env, since: i64, waited: Duration) -> u32 {
+    let secs = (env.now + waited.as_secs() as i64 - since).max(0);
+    u32::try_from(secs / 60).unwrap_or(u32::MAX)
+}
+
+/// Step 6, one pass: one read of the checks (a failed or empty one is read again, a minute apart, at
+/// most five times), never `--watch`. A pending check ends the pass as `Waiting`; the patience
+/// of 120 minutes counts from `since` (the integration PR's `createdAt`). When CI is green and
+/// the tip is `CLEAN`, step 7 to 9 follow at once (`merge_now`).
+pub fn wait_ci(env: &Env, b: &Batch, pr: u64, tip: &str, since: i64) -> Progress {
+    let c = Ctx { env, b };
+    let stop = |step: &str, why: String| Progress::Stopped(c.stop(step, why, c.open_state(pr, tip)));
+    // 6.1 Which checks must be there.
+    let files = match env.git_ok(c.w(), &["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", &b.start, tip]) {
+        Ok(out) => out.lines().map(str::to_string).collect::<Vec<_>>(),
+        Err(e) => return stop("step 6.1", e),
+    };
+    let required = required_checks(&files);
+    let rerun_used = match env.rerun.used(pr) {
+        Ok(used) => used,
+        Err(e) => return stop("step 6.2", e),
+    };
+    // 6.2 and 6.3: one read, judged; a read with no check line is read again.
+    let mut waited = Duration::ZERO;
+    let mut rereads = 0;
+    loop {
+        let (lines, stderr, failed_read) = match env.gh.check_lines(pr) {
+            Ok((lines, stderr)) => (lines, stderr, None),
+            Err(e) => (Vec::new(), String::new(), Some(e)),
+        };
+        let minutes = elapsed_minutes(env, since, waited);
+        // The ten waits for a missing required check are the PR's first ten minutes.
+        let missing_waits = minutes.min(treadle_core::ci::MISSING_CHECK_WAITS);
+        match judge_ci(&lines, &stderr, &required, minutes, rerun_used, missing_waits) {
+            CiState::ReadAgain => {
+                if rereads == RETRIES {
+                    let why = match failed_read {
+                        Some(e) => format!("the checks of #{pr} could not be read after five tries: {}", shown(&e)),
+                        None => format!("no check line of #{pr} after five tries; standard error: {}", shown(&stderr)),
+                    };
+                    return stop("step 6.2", why);
+                }
+                rereads += 1;
+                (env.sleep)(MINUTE);
+                waited += MINUTE;
+            }
+            CiState::Pending | CiState::NotStarted => return Progress::Waiting { pr, tip: tip.to_string() },
+            CiState::Stop(why) => return stop_at_ci(&c, pr, tip, &why),
+            CiState::Failed(failed) => return failed_check(&c, pr, tip, &failed, rerun_used),
+            CiState::Pass => break,
+        }
+    }
+    // 6.4 The tip must be CLEAN.
+    for attempt in 0..=RETRIES {
+        if attempt > 0 {
+            (env.sleep)(MINUTE);
+        }
+        match env.gh.pr_view(pr) {
+            Ok(v) if v.merge_state == "CLEAN" && v.head == tip => return merge_now(env, b, pr, tip),
+            Ok(v) if v.merge_state == "UNKNOWN" && v.head == tip => {}
+            Ok(v) => return stop_at_ci(&c, pr, tip, &format!("the integration PR reads {} {} instead of CLEAN {tip}", v.merge_state, v.head)),
+            Err(e) => return stop_at_ci(&c, pr, tip, &format!("the integration PR cannot be read: {}", shown(&e))),
+        }
+    }
+    stop_at_ci(&c, pr, tip, "the integration PR still reads UNKNOWN after five re-reads")
+}
+
+/// **Stop at CI**: fetch; `main` not at `<start>` means a rebuild (nothing dropped), else a STOP that
+/// leaves the integration PR open.
+fn stop_at_ci(c: &Ctx, pr: u64, tip: &str, why: &str) -> Progress {
+    let stop = |why: String| Progress::Stopped(c.stop("step 6, Stop at CI", why, c.open_state(pr, tip)));
+    if let Err(e) = c.env.fetch_origin() {
+        return stop(format!("{why}; and main could not be fetched: {e}"));
+    }
+    match c.env.git_ok(&c.env.main_dir, &["rev-parse", "origin/main"]) {
+        Ok(main) if main.trim() == c.b.start => stop(why.to_string()),
+        Ok(_) => Progress::Rebuild { drop: Vec::new() },
+        Err(e) => stop(format!("{why}; and main could not be read: {e}")),
+    }
+}
+
+/// **A failed check** (6.3): judge every failed check before acting.
+fn failed_check(c: &Ctx, pr: u64, tip: &str, failed: &[CheckLine], rerun_used: bool) -> Progress {
+    let env = c.env;
+    let stop = |why: String| Progress::Stopped(c.stop("step 6, A failed check", why, c.open_state(pr, tip)));
+    // The check `CI` only sums up the others: its log is not read.
+    let others: Vec<&CheckLine> = failed.iter().filter(|l| l.name != "CI").collect();
+    if only_ci_summary_failed(failed) || others.is_empty() {
+        let names: Vec<String> = failed.iter().map(|l| format!("{} ({}): {}", l.name, l.bucket, l.link)).collect();
+        return c.red(pr, format!("the check CI sums up the others and failed: {}", names.join(", ")));
+    }
+    let mut reds = Vec::new();
+    let mut unread = Vec::new();
+    let mut infra: Vec<(u64, Vec<String>)> = Vec::new();
+    let mut judged: Vec<u64> = Vec::new();
+    for line in others {
+        let Some(run) = run_id_of(&line.link) else {
+            reds.push(format!("check {} ({}) has no run in its link: {}", line.name, line.bucket, line.link));
+            continue;
+        };
+        if judged.contains(&run) {
+            continue;
+        }
+        judged.push(run);
+        let log = env.gh.failed_log(run);
+        match classify_failed_log(log.as_ref().ok().map(String::as_str), run) {
+            FailedCheck::Red(text) => reds.push(format!("check {} ({}): {text}", line.name, line.bucket)),
+            FailedCheck::LogNotRead => unread.push(format!("the log of run {run} was not read: {}", shown(&log.err().unwrap_or_default()))),
+            FailedCheck::Infrastructure { run, lines } => infra.push((run, lines)),
+        }
+    }
+    if !reds.is_empty() {
+        return c.red(pr, reds.join("\n"));
+    }
+    if !unread.is_empty() {
+        return stop(unread.join("; "));
+    }
+    let quoted: Vec<String> = infra.iter().flat_map(|(run, lines)| lines.iter().map(move |l| format!("run {run}: {l}"))).collect();
+    let quoted = quoted.join("\n");
+    // One re-run per batch, and only of runs on their first attempt.
+    let mut attempts = Vec::new();
+    for (run, _) in &infra {
+        match env.gh.run_attempt(*run) {
+            Ok(a) => attempts.push(a),
+            Err(e) => return stop_at_ci(c, pr, tip, &format!("the attempt of run {run} could not be read: {}\n{quoted}", shown(&e))),
+        }
+    }
+    if !may_rerun(rerun_used, &attempts) {
+        return stop_at_ci(c, pr, tip, &format!("a second infrastructure failure; the re-run of this batch is used:\n{quoted}"));
+    }
+    if let Err(e) = env.rerun.note(pr) {
+        return stop_at_ci(c, pr, tip, &format!("{e}\n{quoted}"));
+    }
+    for (run, _) in &infra {
+        let out = env.shell.run(&c.gh_cmd(&["run", "rerun", &run.to_string(), "--failed", "--repo", env.repo], GH_TIMEOUT));
+        if out.status != Some(0) {
+            return stop_at_ci(c, pr, tip, &format!("gh run rerun {run} was refused (status {:?}): {}", out.status, shown(&out.stderr)));
+        }
+    }
+    for (run, _) in &infra {
+        let mut reads = 0;
+        loop {
+            match env.gh.run_attempt(*run) {
+                Ok(2) => break,
+                other => {
+                    if reads == RETRIES {
+                        return stop_at_ci(c, pr, tip, &format!("the re-run of run {run} did not start (attempt read: {other:?})"));
+                    }
+                    reads += 1;
+                    (env.sleep)(MINUTE);
+                }
+            }
+        }
+    }
+    Progress::Waiting { pr, tip: tip.to_string() }
+}
+
+/// Steps 7 to 9, in order, with nothing waiting after 7.1 but `gh run watch` of `main`'s deploy.
+/// `main` moving before the merge is a `Rebuild`; a merge that happened is `Merged`, whatever
+/// later read fails.
+pub fn merge_now(env: &Env, b: &Batch, pr: u64, tip: &str) -> Progress {
+    let c = Ctx { env, b };
+    let stop = |step: &str, why: String| Progress::Stopped(c.stop(step, why, c.open_state(pr, tip)));
+    let repo = env.repo;
+    let m = &env.main_dir;
+    'again: for attempt in 0..=RETRIES {
+        if attempt > 0 {
+            (env.sleep)(MINUTE);
+        }
+        // 7.1 `main`'s last deploy.
+        let mut watches = 0;
+        loop {
+            let run = match env.gh.postsubmit_latest() {
+                Ok(run) => run,
+                Err(e) => return stop("step 7.1", format!("main's last Postsubmit run could not be read: {}", shown(&e))),
+            };
+            if run.status == "completed" && run.conclusion.as_deref() == Some("success") {
+                break;
+            }
+            if run.status != "completed" {
+                if watches == WATCHES {
+                    return stop("step 7.1", format!("main's deploy {} is still not completed after {WATCHES} watches", run.url));
+                }
+                watches += 1;
+                // You only wait here; the deploy agent judges the deploy.
+                env.shell.run(&c.gh_cmd(&["run", "watch", &run.id.to_string(), "--repo", repo], WATCH_TIMEOUT));
+                continue;
+            }
+            return stop(
+                "step 7.1",
+                format!("main is red: its last Postsubmit run ended {} ({})", run.conclusion.as_deref().unwrap_or("without a conclusion"), run.url),
+            );
+        }
+        // 7.2 `main` has not moved.
+        if let Err(e) = env.fetch_origin() {
+            return stop("step 7.2", e);
+        }
+        match env.git_ok(m, &["rev-parse", "origin/main"]) {
+            Ok(main) if main.trim() == b.start => {}
+            Ok(_) => return Progress::Rebuild { drop: Vec::new() },
+            Err(e) => return stop("step 7.2", e),
+        }
+        // 7.3 The integration PR.
+        let view = match env.gh.pr_view(pr) {
+            Ok(v) => v,
+            Err(e) => return stop("step 7.3", format!("gh pr view #{pr}: {}", shown(&e))),
+        };
+        let looked = format!("{} {} {} {} {}", view.state, view.is_draft, view.base, view.head, view.merge_state);
+        let right_but_state = view.state == "OPEN" && !view.is_draft && view.base == "main" && view.head == tip;
+        if right_but_state && view.merge_state == "UNKNOWN" {
+            continue 'again;
+        }
+        if !(right_but_state && view.merge_state == "CLEAN") {
+            return stop("step 7.3", format!("the integration PR reads `{looked}`, not `OPEN false main {tip} CLEAN`"));
+        }
+        match env.gh.reviews(pr) {
+            Ok(reviews) => {
+                let blocking = changes_requested(&reviews);
+                if !blocking.is_empty() {
+                    return stop("step 7.3", format!("changes requested: {} {}", blocking.len(), blocking.join(",")));
+                }
+            }
+            Err(e) => return stop("step 7.3", format!("the reviews of #{pr} could not be read: {}", shown(&e))),
+        }
+        // 7.4 Every included PR, none skipped.
+        let mut dropped: Vec<LeftOut> = Vec::new();
+        for inc in &b.included {
+            let n = inc.pr;
+            match env.approved.iter().find(|a| a.number == n) {
+                None => {
+                    dropped.push(LeftOut { pr: n, reason: LeftReason::NoLongerApproved, output: "not on the approved list".to_string() });
+                    continue;
+                }
+                Some(a) if a.head != inc.head => {
+                    dropped.push(LeftOut { pr: n, reason: LeftReason::HeadMoved, output: format!("the approved list has head {}", a.head) });
+                    continue;
+                }
+                Some(_) => {}
+            }
+            let v = match env.gh.pr_view(n) {
+                Ok(v) => v,
+                Err(e) => return stop("step 7.4", format!("gh pr view #{n}: {}", shown(&e))),
+            };
+            let looked = format!("{} {} {} {}", v.state, v.is_draft, v.base, v.head);
+            if v.state != "OPEN" || v.is_draft || v.base != "main" {
+                dropped.push(LeftOut { pr: n, reason: LeftReason::NoLongerApproved, output: looked });
+                continue;
+            }
+            if v.head != inc.head {
+                dropped.push(LeftOut { pr: n, reason: LeftReason::HeadMoved, output: looked });
+                continue;
+            }
+            match env.gh.reviews(n) {
+                Ok(reviews) => {
+                    let blocking = changes_requested(&reviews);
+                    if !blocking.is_empty() {
+                        dropped.push(LeftOut {
+                            pr: n,
+                            reason: LeftReason::NoLongerApproved,
+                            output: format!("changes requested: {} {}", blocking.len(), blocking.join(",")),
+                        });
+                    }
+                }
+                Err(e) => return stop("step 7.4", format!("the reviews of #{n} could not be read: {}", shown(&e))),
+            }
+        }
+        if !dropped.is_empty() {
+            return Progress::Rebuild { drop: dropped };
+        }
+        return merge_and_close(&c, pr, tip);
+    }
+    stop("step 7.3", "the integration PR still reads UNKNOWN after five re-reads".to_string())
+}
+
+/// Step 8, at once after 7.4, then step 9.
+fn merge_and_close(c: &Ctx, pr: u64, tip: &str) -> Progress {
+    let env = c.env;
+    let (repo, m) = (env.repo, &env.main_dir);
+    let stop = |step: &str, why: String| Progress::Stopped(c.stop(step, why, c.open_state(pr, tip)));
+    // 8 The one command, as the person: the merge runs only if `origin/main`, fetched now, is
+    // still `<start>` (the runbook's `main unmoved`).
+    let fetched = env.git(m, &["fetch", "-q", "origin"], FETCH_TIMEOUT);
+    if fetched.status != Some(0) {
+        return stop("step 8", format!("git fetch -q origin failed (status {:?}): {}", fetched.status, shown(&fetched.stderr)));
+    }
+    match env.git_ok(m, &["rev-parse", "origin/main"]) {
+        Ok(main) if main.trim() == c.b.start => {}
+        Ok(_) => return Progress::Rebuild { drop: Vec::new() },
+        Err(e) => return stop("step 8", e),
+    }
+    let mut merge = c.gh_cmd(&["pr", "merge", &pr.to_string(), "--repo", repo, "--merge", "--match-head-commit", tip, "--delete-branch"], GH_TIMEOUT);
+    merge.env_remove = vec!["GH_TOKEN".to_string(), "GITHUB_TOKEN".to_string()];
+    let merged = env.shell.run(&merge);
+    // Then, whether it succeeded or not.
+    let read = match env.gh.merge_read(pr) {
+        Ok(read) => read,
+        Err(e) => {
+            return stop(
+                "step 8",
+                format!("I do not know whether it merged: gh pr merge ended with status {:?} and the PR cannot be read: {}", merged.status, shown(&e)),
+            );
+        }
+    };
+    let merge_sha = match (read.state.as_str(), read.merge_commit) {
+        ("MERGED", Some(sha)) if is_full_sha(&sha) => sha,
+        ("OPEN", None) => {
+            return stop("step 8", format!("the merge was refused (status {:?}): {} {}", merged.status, shown(&merged.stdout), shown(&merged.stderr)));
+        }
+        (state, commit) => {
+            return stop("step 8", format!("I do not know whether it merged: the PR reads {state} {commit:?} after gh pr merge (status {:?})", merged.status));
+        }
+    };
+    close_included(c, pr, merge_sha)
+}
+
+/// Step 9: each included PR is waited for until it reads `MERGED`, and its branch deleted only when
+/// every rule holds. A PR that never reads `MERGED` is `closing failed`. The merge is reported
+/// whatever fails here.
+fn close_included(c: &Ctx, pr: u64, merge_sha: String) -> Progress {
+    let env = c.env;
+    let m = &env.main_dir;
+    let mut included = Vec::new();
+    let mut left_out = c.b.left_out.clone();
+    let mut state_left = Vec::new();
+    for inc in &c.b.included {
+        let n = inc.pr;
+        let mut printed = String::new();
+        let mut merged: Option<PrBranch> = None;
+        for _ in 0..CLOSE_READS {
+            match env.gh.pr_branch(n) {
+                Ok(p) => {
+                    printed = format!("{} {} {} {}", p.state, p.head, p.cross_repo, p.branch);
+                    let done = p.state == "MERGED";
+                    if done {
+                        merged = Some(p);
+                        break;
+                    }
+                }
+                Err(_) => printed.clear(),
+            }
+            (env.sleep)(CLOSE_WAIT);
+        }
+        let Some(p) = merged else {
+            let output = if printed.is_empty() { "nothing was printed".to_string() } else { printed };
+            left_out.push(LeftOut { pr: n, reason: LeftReason::ClosingFailed, output });
+            continue;
+        };
+        included.push(inc.clone());
+        // A fork's branch is not ours to delete and needs no line.
+        if p.cross_repo {
+            continue;
+        }
+        let branch = p.branch.as_str();
+        let name_ok = !branch.is_empty()
+            && !branch.starts_with('-')
+            && branch.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+            && !NEVER_DELETED.contains(&branch)
+            && !branch.starts_with("integration/");
+        let why_not = if p.head != inc.head {
+            Some(format!("its head {} is not the approved head {}", p.head, inc.head))
+        } else if !name_ok {
+            Some("its name is not a clean branch name, or it is one this run never deletes".to_string())
+        } else {
+            let want = format!("refs/heads/{branch}");
+            let listed = env.git(m, &["ls-remote", "origin", &want], FETCH_TIMEOUT);
+            match listed.status {
+                Some(0) if listed.stdout.trim().is_empty() => continue, // already gone
+                Some(0) if listed.stdout.trim().starts_with(&inc.head) => {
+                    let deleted = env.git(m, &["push", "origin", "--delete", branch], FETCH_TIMEOUT);
+                    if deleted.status == Some(0) { None } else { Some(format!("git push --delete was refused: {}", shown(&deleted.stderr))) }
+                }
+                Some(0) => Some(format!("origin's branch is at {}, not the head {}", shown(&listed.stdout), inc.head)),
+                status => Some(format!("git ls-remote failed (status {status:?}): {}", shown(&listed.stderr))),
+            }
+        };
+        if let Some(why) = why_not {
+            state_left.push(format!("branch {} of #{n} not deleted: {why}", shown(branch)));
+        }
+    }
+    Progress::Merged(Merged { pr, version: c.b.version.clone().unwrap_or_else(|| "no version".to_string()), merge_sha, included, left_out, state_left })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::shell::{Cmd, CmdOut, Recorder};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+    use std::rc::Rc;
+    use treadle_core::approval::ReviewState;
 
     const START: &str = "5555555555555555555555555555555555555555";
     const MERGED: &str = "6666666666666666666666666666666666666666";
@@ -534,9 +1342,29 @@ mod tests {
         }
     }
 
+    /// A queue of answers: each call takes the next, the last one stays.
+    struct Seq<T: Clone>(RefCell<std::collections::VecDeque<T>>);
+
+    impl<T: Clone> Seq<T> {
+        fn new(items: Vec<T>) -> Seq<T> {
+            Seq(RefCell::new(items.into()))
+        }
+        fn next(&self) -> T {
+            let mut q = self.0.borrow_mut();
+            if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().expect("an answer was scripted") }
+        }
+    }
+
     struct FakeGh {
         views: HashMap<u64, Result<PrState, String>>,
         bodies: HashMap<u64, Result<String, String>>,
+        reviews: HashMap<u64, Result<Vec<Review>, String>>,
+        checks: Seq<Result<(Vec<CheckLine>, String), String>>,
+        postsubmit: Seq<Result<RunSummary, String>>,
+        logs: HashMap<u64, Result<String, String>>,
+        attempts: HashMap<u64, Seq<Result<u32, String>>>,
+        merge_read: Seq<Result<MergeRead, String>>,
+        branches: HashMap<u64, Seq<Result<PrBranch, String>>>,
     }
 
     impl IGh for FakeGh {
@@ -546,6 +1374,43 @@ mod tests {
         fn pr_body(&self, pr: u64) -> Result<String, String> {
             self.bodies.get(&pr).cloned().unwrap_or_else(|| Ok(format!("body of #{pr}\nRelease: patch\n")))
         }
+        fn reviews(&self, pr: u64) -> Result<Vec<Review>, String> {
+            self.reviews.get(&pr).cloned().unwrap_or(Ok(Vec::new()))
+        }
+        fn check_lines(&self, _pr: u64) -> Result<(Vec<CheckLine>, String), String> {
+            self.checks.next()
+        }
+        fn postsubmit_latest(&self) -> Result<RunSummary, String> {
+            self.postsubmit.next()
+        }
+        fn failed_log(&self, run: u64) -> Result<String, String> {
+            self.logs.get(&run).cloned().unwrap_or_else(|| Err(format!("no log of run {run}")))
+        }
+        fn run_attempt(&self, run: u64) -> Result<u32, String> {
+            self.attempts.get(&run).map(Seq::next).unwrap_or_else(|| Err(format!("no attempt of run {run}")))
+        }
+        fn merge_read(&self, _pr: u64) -> Result<MergeRead, String> {
+            self.merge_read.next()
+        }
+        fn pr_branch(&self, pr: u64) -> Result<PrBranch, String> {
+            self.branches.get(&pr).map(Seq::next).unwrap_or_else(|| Err(format!("no branch of #{pr}")))
+        }
+    }
+
+    struct FakeRerun {
+        used: RefCell<bool>,
+        notes: RefCell<Vec<u64>>,
+    }
+
+    impl RerunLog for FakeRerun {
+        fn used(&self, _pr: u64) -> Result<bool, String> {
+            Ok(*self.used.borrow())
+        }
+        fn note(&self, pr: u64) -> Result<(), String> {
+            self.notes.borrow_mut().push(pr);
+            *self.used.borrow_mut() = true;
+            Ok(())
+        }
     }
 
     fn open(head: &str) -> PrState {
@@ -553,7 +1418,17 @@ mod tests {
     }
 
     fn gh_for(prs: &[ApprovedPr]) -> FakeGh {
-        FakeGh { views: prs.iter().map(|p| (p.number, Ok(open(&p.head)))).collect(), bodies: HashMap::new() }
+        FakeGh {
+            views: prs.iter().map(|p| (p.number, Ok(open(&p.head)))).collect(),
+            bodies: HashMap::new(),
+            reviews: HashMap::new(),
+            checks: Seq::new(vec![Err("no checks scripted".into())]),
+            postsubmit: Seq::new(vec![Ok(deploy_ok())]),
+            logs: HashMap::new(),
+            attempts: HashMap::new(),
+            merge_read: Seq::new(vec![Err("no merge read scripted".into())]),
+            branches: HashMap::new(),
+        }
     }
 
     fn sim(over: impl Fn(&str) -> Option<CmdOut> + 'static) -> Sim {
@@ -572,6 +1447,7 @@ mod tests {
         let batch = BatchPy { shell: &shell, factory_dir: PathBuf::from("/m/.claude/factory") };
         let slept = RefCell::new(Vec::new());
         let sleep = |d: Duration| slept.borrow_mut().push(d);
+        let rerun = FakeRerun { used: RefCell::new(false), notes: RefCell::new(Vec::new()) };
         let env = Env {
             shell: &shell,
             gh: &gh,
@@ -581,6 +1457,10 @@ mod tests {
             scratch: dir.path().to_path_buf(),
             now: NOW,
             sleep: &sleep,
+            repo: REPO,
+            approved: prs,
+            rerun: &rerun,
+            test_timeout: Duration::from_secs(180 * 60),
         };
         let result = build_batch(&env, prs);
         let cmds = shell.calls.borrow().clone();
@@ -1074,5 +1954,884 @@ mod tests {
             let r = run(&prs, |_| None);
             assert!(stop_of(&r).why.contains("full head"), "{bad}");
         }
+    }
+
+    // ---- Steps 5 to 9 ------------------------------------------------------------------------
+
+    const TIP: &str = "7777777777777777777777777777777777777777";
+    const OTHER: &str = "8888888888888888888888888888888888888888";
+    const MSHA: &str = "9999999999999999999999999999999999999999";
+    const B: u64 = 50;
+    const TOKEN: &str = "ghs_TOKENTOKENTOKEN0123456789";
+
+    fn deploy_ok() -> RunSummary {
+        RunSummary { id: 900, status: "completed".into(), conclusion: Some("success".into()), url: format!("https://github.com/{REPO}/actions/runs/900") }
+    }
+
+    fn batch(version: Option<&str>) -> Batch {
+        Batch {
+            stamp: STAMP.into(),
+            start: START.into(),
+            included: vec![
+                Included { pr: 5, head: head('a'), issue: Some("CLM-1".into()), level: Level::Patch },
+                Included { pr: 7, head: head('b'), issue: None, level: Level::Minor },
+            ],
+            left_out: vec![],
+            version: version.map(str::to_string),
+        }
+    }
+
+    fn commit(i: usize) -> String {
+        format!("{:040x}", 0xc0de00 + i)
+    }
+
+    /// The answers of a run in which everything goes right, for the commands of steps 5 to 9.
+    fn flow_defaults(l: &str, b: &Batch) -> Option<CmdOut> {
+        let ok = Recorder::ok;
+        let w = format!("git -C {W} ");
+        Some(match l {
+            "just db" => ok("export DATABASE_URL=postgres://u:p@127.0.0.1:55432/d\n"),
+            "npm ci" | "just test" | "just format-check" => ok(""),
+            "python3 /m/.claude/factory/factory.py token" => ok(&format!("{TOKEN}\n")),
+            "git -C /m rev-parse origin/main" => ok(&format!("{START}\n")),
+            l if l == format!("{w}log --first-parent --format=%P | %s {START}..HEAD") => {
+                let mut lines = Vec::new();
+                for (i, inc) in b.included.iter().enumerate() {
+                    let subject = match &inc.issue {
+                        Some(issue) => format!("Merge #{} ({issue})", inc.pr),
+                        None => format!("Merge #{}", inc.pr),
+                    };
+                    let first = if i == 0 { START.to_string() } else { commit(i) };
+                    lines.push(format!("{first} {} | {subject}", inc.head));
+                }
+                lines.reverse();
+                if let Some(v) = &b.version {
+                    let n = b.included.len();
+                    lines.insert(0, format!("{} | Raise the version to {v}", commit(n)));
+                }
+                ok(&format!("{}\n", lines.join("\n")))
+            }
+            l if l == format!("{w}rev-parse HEAD") => ok(&format!("{TIP}\n")),
+            l if l == format!("{w}push origin HEAD:refs/heads/integration/{STAMP}") => ok(""),
+            l if l == format!("{w}-c core.quotePath=false diff --name-only --no-renames {START} {TIP}") => ok("crates/cityloom_editor/src/lib.rs\n"),
+            l if l.starts_with("gh pr create ") => ok(&format!("https://github.com/{REPO}/pull/{B}\n")),
+            l if l.starts_with("gh pr merge ") || l.starts_with("gh pr close ") || l.starts_with("gh run rerun ") || l.starts_with("gh run watch ") => ok(""),
+            l if l.starts_with("git -C /m ls-remote ") || l.starts_with("git -C /m push origin --delete ") => ok(""),
+            _ => return None,
+        })
+    }
+
+    fn check(bucket: &str, name: &str, run: u64) -> CheckLine {
+        CheckLine { bucket: bucket.into(), name: name.into(), link: format!("https://github.com/{REPO}/actions/runs/{run}/job/1") }
+    }
+
+    fn passing() -> Vec<CheckLine> {
+        vec![check("pass", "CI", 76), check("pass", "SonarCloud analysis", 77)]
+    }
+
+    fn review(state: ReviewState) -> Review {
+        Review { user_id: 1, login: "alex".into(), user_type: "User".into(), association: "OWNER".into(), state, commit_id: TIP.into(), submitted_at: 100 }
+    }
+
+    fn merged_branch(c: char, branch: &str) -> Result<PrBranch, String> {
+        Ok(PrBranch { state: "MERGED".into(), head: head(c), cross_repo: false, branch: branch.into() })
+    }
+
+    struct Out<T> {
+        result: T,
+        cmds: Vec<Cmd>,
+        calls: Vec<String>,
+        slept: Vec<Duration>,
+        notes: Vec<u64>,
+        scratch: PathBuf,
+    }
+
+    impl<T> Out<T> {
+        fn has(&self, prefix: &str) -> bool {
+            self.calls.iter().any(|c| c.starts_with(prefix))
+        }
+        fn merges(&self) -> usize {
+            self.calls.iter().filter(|c| c.starts_with("gh pr merge")).count()
+        }
+        fn cmd(&self, prefix: &str) -> &Cmd {
+            self.cmds.iter().find(|c| line_of(c).starts_with(prefix)).unwrap_or_else(|| panic!("no `{prefix}` in {:?}", self.calls))
+        }
+        fn index(&self, prefix: &str) -> usize {
+            self.calls.iter().position(|c| c.starts_with(prefix)).unwrap_or_else(|| panic!("no `{prefix}` in {:?}", self.calls))
+        }
+    }
+
+    struct Setup {
+        b: Batch,
+        gh: FakeGh,
+        rerun_used: bool,
+        approved: Vec<ApprovedPr>,
+        over: Over,
+    }
+
+    fn setup(b: Batch) -> Setup {
+        let approved: Vec<ApprovedPr> =
+            b.included.iter().map(|i| ApprovedPr { number: i.pr, head: i.head.clone(), issue: i.issue.clone(), login: "alex".into() }).collect();
+        let mut gh = gh_for(&approved);
+        gh.views.insert(B, Ok(open(TIP)));
+        gh.checks = Seq::new(vec![Ok((passing(), String::new()))]);
+        gh.merge_read = Seq::new(vec![Ok(MergeRead { state: "MERGED".into(), merge_commit: Some(MSHA.into()) })]);
+        for i in &b.included {
+            gh.branches.insert(i.pr, Seq::new(vec![merged_branch(i.head.as_bytes()[0] as char, &format!("alex/pr-{}", i.pr))]));
+        }
+        Setup { b, gh, rerun_used: false, approved, over: Box::new(|_| None) }
+    }
+
+    impl Setup {
+        fn over(mut self, f: impl Fn(&str) -> Option<CmdOut> + 'static) -> Setup {
+            self.over = Box::new(f);
+            self
+        }
+
+        fn go<T>(self, f: impl FnOnce(&Env, &Batch) -> T) -> Out<T> {
+            let Setup { b, gh, rerun_used, approved, over } = self;
+            let batch_for_defaults = b.clone();
+            let shell = sim(move |l| over(l).or_else(|| flow_defaults(l, &batch_for_defaults)));
+            let dir = tempfile::tempdir().unwrap();
+            let scratch = private_scratch(dir.path()).unwrap();
+            let batch_py = BatchPy { shell: &shell, factory_dir: PathBuf::from("/m/.claude/factory") };
+            let slept = RefCell::new(Vec::new());
+            let sleep = |d: Duration| slept.borrow_mut().push(d);
+            let rerun = FakeRerun { used: RefCell::new(rerun_used), notes: RefCell::new(Vec::new()) };
+            let env = Env {
+                shell: &shell,
+                gh: &gh,
+                batch: &batch_py,
+                main_dir: PathBuf::from("/m"),
+                worktree: PathBuf::from(W),
+                scratch: scratch.clone(),
+                now: NOW,
+                sleep: &sleep,
+                repo: REPO,
+                approved: &approved,
+                rerun: &rerun,
+                test_timeout: Duration::from_secs(180 * 60),
+            };
+            let result = f(&env, &b);
+            let cmds = shell.calls.borrow().clone();
+            let notes = rerun.notes.borrow().clone();
+            Out { result, calls: cmds.iter().map(line_of).collect(), cmds, slept: slept.into_inner(), notes, scratch }
+        }
+    }
+
+    fn stopped(p: &Progress) -> &Stop {
+        match p {
+            Progress::Stopped(s) => s,
+            other => panic!("expected a stop, got {other:?}"),
+        }
+    }
+
+    // 5.1 to 5.6
+
+    #[test]
+    fn a_test_failure_in_the_log_is_red_even_with_a_setup_error_in_it() {
+        let r = setup(batch(Some("0.38.0")))
+            .over(|l| {
+                (l == "just test").then(|| status(101, "test shared::x::t ... FAILED\nconnection refused\ntest result: FAILED. 0 passed; 1 failed\n", ""))
+            })
+            .go(test_and_push);
+        let Err(Progress::Red(red)) = &r.result else { panic!("{:?}", r.result) };
+        assert!(red.what.contains("just test") && red.what.contains("test result: FAILED"), "{}", red.what);
+        assert!(red.what.contains("test shared::x::t ... FAILED"), "the names of the failed tests: {}", red.what);
+        assert_eq!(red.included, batch(None).included);
+        assert!(red.state_left.contains("kept") && red.state_left.contains("nothing was pushed"), "{}", red.state_left);
+        assert!(!r.has("git -C /w/integration push"));
+        // The format check runs too, and a finding of it alone is RED.
+        let r = setup(batch(Some("0.38.0"))).over(|l| (l == "just format-check").then(|| status(1, "Diff in /w/x.rs:10:\n", ""))).go(test_and_push);
+        let Err(Progress::Red(red)) = &r.result else { panic!("{:?}", r.result) };
+        assert!(red.what.contains("Diff in /w/x.rs:10:") && red.what.contains("just format-check"), "{}", red.what);
+    }
+
+    #[test]
+    fn a_broken_setup_with_no_failing_line_is_a_stop_quoting_the_log_tails() {
+        let r = setup(batch(Some("0.38.0")))
+            .over(|l| match l {
+                "just test" => Some(status(1, "setup\nconnection refused\nno space left on device\n", "")),
+                "just format-check" => Some(status(127, "", "just: command not found: cargo-fmt")),
+                _ => None,
+            })
+            .go(test_and_push);
+        let Err(p) = &r.result else { panic!("{:?}", r.result) };
+        let stop = stopped(p);
+        assert!(stop.why.contains("no space left on device") && stop.why.contains("command not found: cargo-fmt"), "{}", stop.why);
+        assert!(!r.has("git -C /w/integration push"));
+        // `could not compile` alone and error[E0463] are not a real failure either.
+        let r = setup(batch(None))
+            .over(|l| (l == "just test").then(|| status(101, "error[E0463]: can't find crate\ncould not compile `x`\n", "")))
+            .go(test_and_push);
+        let Err(p) = &r.result else { panic!("{:?}", r.result) };
+        stopped(p);
+        // A command cut off by its time limit has no exit status and is not a pass.
+        let r = setup(batch(None))
+            .over(|l| (l == "just test").then(|| CmdOut { stdout: "running\n".into(), stderr: String::new(), status: None }))
+            .go(test_and_push);
+        assert!(matches!(&r.result, Err(Progress::Stopped(_))), "{:?}", r.result);
+    }
+
+    #[test]
+    fn the_tests_run_with_the_configured_timeout_in_the_worktree_with_the_database() {
+        let r = setup(batch(Some("0.38.0"))).go(test_and_push);
+        assert_eq!(r.result, Ok(Tip(TIP.to_string())));
+        let test = r.cmd("just test");
+        assert_eq!(test.timeout, Duration::from_secs(180 * 60));
+        assert_eq!(test.cwd.as_deref(), Some(Path::new(W)));
+        assert!(test.env.contains(&("DATABASE_URL".to_string(), "postgres://u:p@127.0.0.1:55432/d".to_string())));
+        assert!(test.env.contains(&("RUSTFLAGS".to_string(), "-D warnings".to_string())));
+        assert_eq!(r.cmd("just db").cwd.as_deref(), Some(Path::new("/m")));
+        assert_eq!(r.cmd("npm ci").cwd.as_deref(), Some(Path::new("/w/integration/tests/e2e")));
+        assert_eq!(r.cmd("just format-check").cwd.as_deref(), Some(Path::new(W)));
+        assert!(
+            r.index("just db") < r.index("npm ci")
+                && r.index("npm ci") < r.index("git -C /w/integration log")
+                && r.index("just test") < r.index("just format-check")
+        );
+    }
+
+    #[test]
+    fn a_branch_holding_anything_but_the_batch_is_a_stop() {
+        let sha = |c: char| head(c);
+        let cases: Vec<(&str, String)> = vec![
+            ("a merge of a head nobody included", format!("{} {} | Merge #9\n", START, sha('f'))),
+            ("a plain commit", format!("{} | Fix something\n", START)),
+            ("nothing at all", String::new()),
+            ("a version commit that is not the newest", format!("{} {} | Merge #5 (CLM-1)\n{} | Raise the version to 0.38.0\n", commit(1), sha('a'), START)),
+        ];
+        for (what, log) in cases {
+            let r = setup(batch(Some("0.38.0"))).over(move |l| l.contains(" log --first-parent").then(|| Recorder::ok(&log))).go(test_and_push);
+            let Err(p) = &r.result else { panic!("{what}: {:?}", r.result) };
+            assert_eq!(stopped(p).step, "step 5.2", "{what}");
+            assert!(!r.has("just test"), "{what}");
+        }
+        // The last line must start from `<start>`.
+        let r = setup(batch(None))
+            .over(|l| {
+                l.contains(" log --first-parent")
+                    .then(|| Recorder::ok(&format!("{} {} | Merge #7\n{} {} | Merge #5 (CLM-1)\n", commit(1), head('b'), commit(9), head('a'))))
+            })
+            .go(test_and_push);
+        assert_eq!(stopped(r.result.as_ref().unwrap_err()).step, "step 5.2");
+    }
+
+    #[test]
+    fn an_unclean_worktree_after_the_tests_is_a_stop() {
+        let r = setup(batch(Some("0.38.0")))
+            .over(|l| l.ends_with("status --porcelain --untracked-files=normal").then(|| Recorder::ok("?? stray.log\n")))
+            .go(test_and_push);
+        let Err(p) = &r.result else { panic!("{:?}", r.result) };
+        assert_eq!(stopped(p).step, "step 5.5");
+        assert!(stopped(p).why.contains("stray.log"));
+        assert!(!r.has("git -C /w/integration push"));
+        // A tip that changed while the tests ran is a stop as well.
+        let n = Cell::new(0);
+        let r = setup(batch(Some("0.38.0")))
+            .over(move |l| {
+                (l == format!("git -C {W} rev-parse HEAD")).then(|| {
+                    n.set(n.get() + 1);
+                    Recorder::ok(&format!("{}\n", if n.get() == 1 { TIP } else { OTHER }))
+                })
+            })
+            .go(test_and_push);
+        let Err(p) = &r.result else { panic!("{:?}", r.result) };
+        assert!(stopped(p).why.contains(TIP) && stopped(p).why.contains(OTHER), "{}", stopped(p).why);
+        assert!(!r.has("git -C /w/integration push"));
+    }
+
+    #[test]
+    fn the_push_target_is_only_the_integration_branch() {
+        let r = setup(batch(Some("0.38.0"))).go(test_and_push);
+        assert_eq!(r.result, Ok(Tip(TIP.to_string())));
+        let pushes: Vec<&Cmd> = r.cmds.iter().filter(|c| c.args.iter().any(|a| a == "push")).collect();
+        assert_eq!(pushes.len(), 1);
+        assert_eq!(pushes[0].program, "git");
+        assert_eq!(pushes[0].args, ["-C", W, "push", "origin", &format!("HEAD:refs/heads/integration/{STAMP}")]);
+        for a in &pushes[0].args {
+            assert!(!a.contains("force") && a != "-f" && !a.starts_with('+') && !a.contains("main"), "{a}");
+        }
+        assert!(r.index("just test") < r.index("git -C /w/integration push") && r.index("just format-check") < r.index("git -C /w/integration push"));
+    }
+
+    // 5.7 to 5.9
+
+    /// The body of `gh pr create` and the mode of its file, read while the command ran.
+    type Seen = Rc<RefCell<(String, u32)>>;
+
+    /// Runs `open_pr`, reading the body file while `gh pr create` runs (it is removed after).
+    fn opened(version: Option<&str>) -> (Out<Result<u64, Stop>>, Seen) {
+        let seen = Rc::new(RefCell::new((String::new(), 0)));
+        let s = Rc::clone(&seen);
+        let r = setup(batch(version))
+            .over(move |l| {
+                if l.starts_with("gh pr create ") {
+                    let path = l.split(" --body-file ").nth(1).unwrap().to_string();
+                    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                    *s.borrow_mut() = (std::fs::read_to_string(&path).unwrap(), mode);
+                }
+                None
+            })
+            .go(|env, b| open_pr(env, b, &Tip(TIP.to_string())));
+        (r, seen)
+    }
+
+    #[test]
+    fn the_pr_body_has_one_line_per_included_pr_in_merge_order() {
+        let (r, seen) = opened(Some("0.38.0"));
+        assert_eq!(r.result, Ok(B));
+        let expected = format!("- #5 {} CLM-1 patch\n- #7 {} minor\n", head('a'), head('b'));
+        assert_eq!(seen.borrow().0, expected);
+        // The body is not at a path anyone could guess or share: a file of the private scratch, mode 0600.
+        assert_eq!(seen.borrow().1, 0o600);
+        let create = r.cmd("gh pr create");
+        let at = create.args.iter().position(|a| a == "--body-file").unwrap();
+        assert!(Path::new(&create.args[at + 1]).starts_with(&r.scratch));
+        assert!(!Path::new(&create.args[at + 1]).exists(), "the body file is removed after the PR is opened");
+    }
+
+    #[test]
+    fn the_title_follows_the_runbook_for_version_and_no_version() {
+        let title_of = |version| {
+            let (r, _) = opened(version);
+            let create = r.cmd("gh pr create").clone();
+            let at = create.args.iter().position(|a| a == "--title").unwrap();
+            (create.args[at + 1].clone(), create.args)
+        };
+        let (title, args) = title_of(Some("0.38.0"));
+        assert_eq!(title, "Release 0.38.0: CLM-1, #7");
+        assert_eq!(
+            args,
+            [
+                "pr",
+                "create",
+                "--repo",
+                REPO,
+                "--base",
+                "main",
+                "--head",
+                &format!("integration/{STAMP}"),
+                "--title",
+                "Release 0.38.0: CLM-1, #7",
+                "--body-file",
+                &args[11]
+            ]
+        );
+        assert_eq!(title_of(None).0, "Release: CLM-1, #7");
+    }
+
+    #[test]
+    fn the_app_token_reaches_only_gh_pr_create_env() {
+        let (r, _) = opened(Some("0.38.0"));
+        let with_token: Vec<&Cmd> = r.cmds.iter().filter(|c| c.env.iter().any(|(_, v)| v == TOKEN)).collect();
+        assert_eq!(with_token.len(), 1);
+        assert_eq!((with_token[0].program.as_str(), with_token[0].args[0].as_str(), with_token[0].args[1].as_str()), ("gh", "pr", "create"));
+        assert_eq!(with_token[0].env, [("GH_TOKEN".to_string(), TOKEN.to_string())]);
+        assert!(with_token[0].secret_env.contains(&"GH_TOKEN".to_string()));
+        for c in &r.cmds {
+            assert!(!c.args.iter().any(|a| a.contains(TOKEN)), "{c:?}");
+            assert!(!format!("{c:?}").contains(TOKEN), "{c:?}");
+        }
+        // An error of `gh pr create` that echoes the token does not leak it.
+        let failing = setup(batch(Some("0.38.0")))
+            .over(|l| l.starts_with("gh pr create ").then(|| status(1, "", &format!("bad credentials {TOKEN}"))))
+            .go(|env, b| open_pr(env, b, &Tip(TIP.to_string())));
+        let stop = failing.result.unwrap_err();
+        assert!(!format!("{stop:?}").contains(TOKEN), "{stop:?}");
+        // Without the App's token nothing is opened.
+        let none = setup(batch(Some("0.38.0")))
+            .over(|l| (l.starts_with("python3 ") && l.ends_with("token")).then(|| status(1, "", "no key")))
+            .go(|env, b| open_pr(env, b, &Tip(TIP.to_string())));
+        assert!(none.result.is_err() && !none.has("gh pr create"));
+        // Anything but one PR URL is a stop.
+        let odd = setup(batch(None))
+            .over(|l| l.starts_with("gh pr create ").then(|| Recorder::ok("https://example.com/x/pull/9\n")))
+            .go(|env, b| open_pr(env, b, &Tip(TIP.to_string())));
+        assert!(odd.result.is_err());
+    }
+
+    // 6
+
+    fn red_run(run: u64) -> Vec<CheckLine> {
+        vec![check("fail", "CI", 76), check("fail", "Build", run), check("pass", "SonarCloud analysis", 77)]
+    }
+
+    const INFRA_LOG: &str = "Run tests\nThe runner has received a shutdown signal.\n";
+
+    #[test]
+    fn pending_checks_end_the_pass_as_waiting() {
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.checks = Seq::new(vec![Ok((vec![check("pending", "CI", 76), check("pass", "SonarCloud analysis", 77)], String::new()))]);
+        let r = s.go(|env, b| wait_ci(env, b, B, TIP, NOW - 10 * 60));
+        assert_eq!(r.result, Progress::Waiting { pr: B, tip: TIP.to_string() });
+        assert!(r.slept.is_empty(), "a pending check never sleeps in the pass");
+        assert!(!r.calls.iter().any(|c| c.contains("--watch") || c.contains("watch")), "{:?}", r.calls);
+        assert_eq!(r.merges(), 0);
+        // After 120 minutes a pending check is a Stop at CI (main unmoved here).
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.checks = Seq::new(vec![Ok((vec![check("pending", "CI", 76), check("pass", "SonarCloud analysis", 77)], String::new()))]);
+        let r = s.go(|env, b| wait_ci(env, b, B, TIP, NOW - 121 * 60));
+        assert_eq!(stopped(&r.result).step, "step 6, Stop at CI");
+        // The 120 minutes count from `since`, so 119 still waits.
+        let mut s = setup(batch(None));
+        s.gh.checks = Seq::new(vec![Ok((vec![check("pending", "CI", 76), check("pass", "SonarCloud analysis", 77)], String::new()))]);
+        assert!(matches!(s.go(|env, b| wait_ci(env, b, B, TIP, NOW - 119 * 60)).result, Progress::Waiting { .. }));
+    }
+
+    #[test]
+    fn a_required_check_not_listed_waits_for_ten_minutes_of_the_prs_life_and_then_stops() {
+        let only_ci = || {
+            let mut s = setup(batch(Some("0.38.0")));
+            s.gh.checks = Seq::new(vec![Ok((vec![check("pass", "CI", 76)], String::new()))]);
+            s
+        };
+        assert!(matches!(only_ci().go(|env, b| wait_ci(env, b, B, TIP, NOW - 3 * 60)).result, Progress::Waiting { .. }));
+        let r = only_ci().go(|env, b| wait_ci(env, b, B, TIP, NOW - 11 * 60));
+        assert!(stopped(&r.result).why.contains("SonarCloud analysis"), "{:?}", r.result);
+    }
+
+    #[test]
+    fn no_check_line_is_read_again_five_times_and_then_a_stop_that_never_rebuilds() {
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.checks = Seq::new(vec![Err("gh: HTTP 502".into())]);
+        // main has moved, but an unjudged read never rebuilds.
+        let r = s.over(|l| (l == "git -C /m rev-parse origin/main").then(|| Recorder::ok(&format!("{OTHER}\n")))).go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        let stop = stopped(&r.result);
+        assert!(stop.why.contains("502"), "{}", stop.why);
+        assert_eq!(r.slept, vec![MINUTE; 5]);
+        assert!(stop.state_left.contains("open"), "{}", stop.state_left);
+        // A good read on the way ends the waiting.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.checks = Seq::new(vec![Err("gh: HTTP 502".into()), Ok((passing(), String::new()))]);
+        s.gh.views.insert(B, Ok(open(TIP)));
+        let r = s.go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        assert!(matches!(r.result, Progress::Merged(_)), "{:?}", r.result);
+        assert_eq!(r.slept[0], MINUTE);
+    }
+
+    #[test]
+    fn a_failed_check_with_an_infrastructure_log_reruns_once_and_waits() {
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.checks = Seq::new(vec![Ok((red_run(77), String::new()))]);
+        s.gh.logs.insert(77, Ok(INFRA_LOG.to_string()));
+        s.gh.attempts.insert(77, Seq::new(vec![Ok(1), Ok(2)]));
+        let r = s.go(|env, b| wait_ci(env, b, B, TIP, NOW - 30 * 60));
+        assert_eq!(r.result, Progress::Waiting { pr: B, tip: TIP.to_string() });
+        let reruns: Vec<&String> = r.calls.iter().filter(|c| c.starts_with("gh run rerun")).collect();
+        assert_eq!(reruns, [&format!("gh run rerun 77 --failed --repo {REPO}")]);
+        assert_eq!(r.notes, [B], "the re-run is recorded in the store");
+        assert!(r.index("gh run rerun") > 0 && r.merges() == 0);
+        // The CI line is only a summary: its log (run 76) is never read; the same run is rerun once.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.checks =
+            Seq::new(vec![Ok((vec![check("fail", "Build", 77), check("fail", "Lint", 77), check("pass", "SonarCloud analysis", 78)], String::new()))]);
+        s.gh.logs.insert(77, Ok(INFRA_LOG.to_string()));
+        s.gh.attempts.insert(77, Seq::new(vec![Ok(1), Ok(2)]));
+        let r = s.go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        assert_eq!(r.calls.iter().filter(|c| c.starts_with("gh run rerun")).count(), 1);
+        // A re-run that has not started when read again is waited for, a minute at a time, at most five times.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.checks = Seq::new(vec![Ok((red_run(77), String::new()))]);
+        s.gh.logs.insert(77, Ok(INFRA_LOG.to_string()));
+        s.gh.attempts.insert(77, Seq::new(vec![Ok(1), Ok(1)]));
+        let r = s.go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        assert_eq!(stopped(&r.result).step, "step 6, Stop at CI");
+        assert_eq!(r.slept, vec![MINUTE; 5]);
+    }
+
+    #[test]
+    fn a_second_infrastructure_failure_stops_at_ci() {
+        // The store says the re-run is used (an earlier pass): nothing is re-run again.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.rerun_used = true;
+        s.gh.checks = Seq::new(vec![Ok((red_run(77), String::new()))]);
+        s.gh.logs.insert(77, Ok(INFRA_LOG.to_string()));
+        s.gh.attempts.insert(77, Seq::new(vec![Ok(1)]));
+        let r = s.go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        let stop = stopped(&r.result);
+        assert_eq!(stop.step, "step 6, Stop at CI");
+        assert!(stop.why.contains("shutdown signal"), "{}", stop.why);
+        assert!(!r.has("gh run rerun") && r.merges() == 0 && r.notes.is_empty());
+        // A run on its second attempt is a re-run already used, whatever the store says.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.checks = Seq::new(vec![Ok((red_run(77), String::new()))]);
+        s.gh.logs.insert(77, Ok(INFRA_LOG.to_string()));
+        s.gh.attempts.insert(77, Seq::new(vec![Ok(2)]));
+        let r = s.go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        assert_eq!(stopped(&r.result).step, "step 6, Stop at CI");
+        assert!(!r.has("gh run rerun"));
+        // An attempt that cannot be read never allows a re-run.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.checks = Seq::new(vec![Ok((red_run(77), String::new()))]);
+        s.gh.logs.insert(77, Ok(INFRA_LOG.to_string()));
+        let r = s.go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        assert!(matches!(r.result, Progress::Stopped(_)) && !r.has("gh run rerun"));
+    }
+
+    #[test]
+    fn a_log_that_was_not_read_stops_without_a_rebuild_even_if_main_moved() {
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.checks = Seq::new(vec![Ok((red_run(77), String::new()))]);
+        s.gh.logs.insert(77, Err("gh: timeout".into()));
+        let r = s.over(|l| (l == "git -C /m rev-parse origin/main").then(|| Recorder::ok(&format!("{OTHER}\n")))).go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        let stop = stopped(&r.result);
+        assert_eq!(stop.step, "step 6, A failed check");
+        assert!(!r.has("gh run rerun") && !r.has("gh pr close"));
+    }
+
+    #[test]
+    fn a_red_check_is_red_and_closes_the_pr_keeping_the_branch() {
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.checks = Seq::new(vec![Ok((red_run(77), String::new()))]);
+        s.gh.logs.insert(77, Ok("error[E0308]: mismatched types\ntest result: FAILED. 1 failed\n".to_string()));
+        let r = s.go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        let Progress::Red(red) = &r.result else { panic!("{:?}", r.result) };
+        assert!(red.what.contains("Build") && red.what.contains("test result: FAILED"), "{}", red.what);
+        assert_eq!(red.included, batch(None).included);
+        assert!(red.state_left.contains(&format!("#{B}")) && red.state_left.contains("kept"), "{}", red.state_left);
+        let close = r.cmd("gh pr close");
+        assert_eq!(close.args, ["pr", "close", "50", "--repo", REPO]);
+        assert!(!r.calls.iter().any(|c| c.contains("--delete-branch")));
+        // The failure of the CI summary alone is RED without a log; a failed close says so.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.checks = Seq::new(vec![Ok((vec![check("fail", "CI", 76), check("pass", "SonarCloud analysis", 77)], String::new()))]);
+        let r = s.over(|l| l.starts_with("gh pr close").then(|| status(1, "", "no permission"))).go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        let Progress::Red(red) = &r.result else { panic!("{:?}", r.result) };
+        assert!(red.state_left.contains("no permission"), "{}", red.state_left);
+        // A link with no run is RED, and so is an empty log that was read.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.checks = Seq::new(vec![Ok((vec![CheckLine { bucket: "fail".into(), name: "Build".into(), link: "https://elsewhere/x".into() }], String::new()))]);
+        assert!(matches!(s.go(|env, b| wait_ci(env, b, B, TIP, NOW)).result, Progress::Red(_)));
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.checks = Seq::new(vec![Ok((red_run(77), String::new()))]);
+        s.gh.logs.insert(77, Ok(String::new()));
+        assert!(matches!(s.go(|env, b| wait_ci(env, b, B, TIP, NOW)).result, Progress::Red(_)));
+    }
+
+    #[test]
+    fn stop_at_ci_with_main_moved_rebuilds() {
+        let odd = || {
+            let mut s = setup(batch(Some("0.38.0")));
+            s.gh.checks = Seq::new(vec![Ok((vec![check("weird", "CI", 76), check("pass", "SonarCloud analysis", 77)], String::new()))]);
+            s
+        };
+        let r = odd().over(|l| (l == "git -C /m rev-parse origin/main").then(|| Recorder::ok(&format!("{OTHER}\n")))).go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        assert_eq!(r.result, Progress::Rebuild { drop: vec![] });
+        assert!(r.index("git -C /m fetch") < r.index("git -C /m rev-parse origin/main"));
+        // main unmoved: a stop that leaves the integration PR open.
+        let r = odd().go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        let stop = stopped(&r.result);
+        assert!(stop.why.contains("weird") && stop.state_left.contains(&format!("#{B}")), "{stop:?}");
+        assert!(!r.has("gh pr close"));
+        // A fetch that fails is a stop, never a rebuild.
+        let r = odd().over(|l| (l == "git -C /m fetch -q origin").then(|| status(128, "", "fatal: no route"))).go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        assert!(matches!(r.result, Progress::Stopped(_)));
+    }
+
+    #[test]
+    fn green_checks_need_a_clean_tip_before_they_go_on_to_step_7() {
+        let unknown_then_clean = || {
+            let mut s = setup(batch(Some("0.38.0")));
+            s.gh.views.insert(B, Ok(PrState { merge_state: "UNKNOWN".into(), ..open(TIP) }));
+            s
+        };
+        let r = unknown_then_clean().go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        assert_eq!(stopped(&r.result).step, "step 6, Stop at CI");
+        assert_eq!(r.slept, vec![MINUTE; 5]);
+        assert_eq!(r.merges(), 0);
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.views.insert(B, Ok(PrState { head: OTHER.into(), ..open(TIP) }));
+        let r = s.go(|env, b| wait_ci(env, b, B, TIP, NOW));
+        assert_eq!(stopped(&r.result).step, "step 6, Stop at CI");
+        assert_eq!(r.merges(), 0);
+    }
+
+    // 7 to 9
+
+    fn merged_of(p: &Progress) -> &Merged {
+        match p {
+            Progress::Merged(m) => m,
+            other => panic!("expected a merge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn merge_runs_only_after_main_unmoved_printed() {
+        let r = setup(batch(Some("0.38.0"))).go(|env, b| merge_now(env, b, B, TIP));
+        let m = merged_of(&r.result);
+        assert_eq!((m.pr, m.version.as_str(), m.merge_sha.as_str()), (B, "0.38.0", MSHA));
+        assert_eq!(m.included, batch(None).included);
+        assert!(m.left_out.is_empty() && m.state_left.is_empty());
+        assert_eq!(r.merges(), 1);
+        let merge = r.cmd("gh pr merge");
+        assert_eq!(merge.program, "gh");
+        assert_eq!(merge.args, ["pr", "merge", "50", "--repo", REPO, "--merge", "--match-head-commit", TIP, "--delete-branch"]);
+        for banned in ["--admin", "--auto", "--squash", "--rebase"] {
+            assert!(!merge.args.iter().any(|a| a == banned));
+        }
+        // As the person: neither token reaches the command, and none is given to it.
+        assert!(merge.env_remove.contains(&"GH_TOKEN".to_string()) && merge.env_remove.contains(&"GITHUB_TOKEN".to_string()));
+        assert!(merge.env.is_empty());
+        // Right before it: the fetch and the read of main, in that order, after the PR reads of 7.
+        let at = r.index("gh pr merge");
+        assert_eq!(&r.calls[at - 2..at], ["git -C /m fetch -q origin", "git -C /m rev-parse origin/main"]);
+        // No version: the report says so in the runbook's words.
+        let r = setup(batch(None)).go(|env, b| merge_now(env, b, B, TIP));
+        assert_eq!(merged_of(&r.result).version, "no version");
+        // A fetch that fails, or a read of main that fails, is a stop and never a merge.
+        let r = setup(batch(None)).over(|l| (l == "git -C /m rev-parse origin/main").then(|| status(128, "", "fatal"))).go(|env, b| merge_now(env, b, B, TIP));
+        assert!(matches!(r.result, Progress::Stopped(_)) && r.merges() == 0);
+    }
+
+    #[test]
+    fn main_moving_between_7_2_and_8_never_merges() {
+        let n = Cell::new(0);
+        let r = setup(batch(Some("0.38.0")))
+            .over(move |l| {
+                (l == "git -C /m rev-parse origin/main").then(|| {
+                    n.set(n.get() + 1);
+                    Recorder::ok(&format!("{}\n", if n.get() == 1 { START } else { OTHER }))
+                })
+            })
+            .go(|env, b| merge_now(env, b, B, TIP));
+        assert_eq!(r.result, Progress::Rebuild { drop: vec![] });
+        assert_eq!(r.merges(), 0);
+        // main already moved at 7.2.
+        let r = setup(batch(Some("0.38.0")))
+            .over(|l| (l == "git -C /m rev-parse origin/main").then(|| Recorder::ok(&format!("{OTHER}\n"))))
+            .go(|env, b| merge_now(env, b, B, TIP));
+        assert_eq!(r.result, Progress::Rebuild { drop: vec![] });
+        assert_eq!(r.merges(), 0);
+    }
+
+    #[test]
+    fn the_main_deploy_is_watched_not_judged_and_a_red_main_stops() {
+        let mut s = setup(batch(Some("0.38.0")));
+        let running = RunSummary { status: "in_progress".into(), conclusion: None, ..deploy_ok() };
+        s.gh.postsubmit = Seq::new(vec![Ok(running), Ok(deploy_ok())]);
+        let r = s.go(|env, b| merge_now(env, b, B, TIP));
+        assert!(matches!(r.result, Progress::Merged(_)));
+        assert_eq!(r.cmd("gh run watch").args, ["run", "watch", "900", "--repo", REPO]);
+        assert!(r.index("gh run watch") < r.index("gh pr merge"));
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.postsubmit = Seq::new(vec![Ok(RunSummary { conclusion: Some("failure".into()), ..deploy_ok() })]);
+        let r = s.go(|env, b| merge_now(env, b, B, TIP));
+        assert_eq!(stopped(&r.result).step, "step 7.1");
+        assert_eq!(r.merges(), 0);
+    }
+
+    #[test]
+    fn a_review_requesting_changes_on_the_integration_pr_is_a_stop() {
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.reviews.insert(B, Ok(vec![review(ReviewState::ChangesRequested)]));
+        let r = s.go(|env, b| merge_now(env, b, B, TIP));
+        let stop = stopped(&r.result);
+        assert_eq!(stop.step, "step 7.3");
+        assert!(stop.why.contains("alex"), "{}", stop.why);
+        assert_eq!(r.merges(), 0);
+        // A read of the reviews that fails is a stop too.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.reviews.insert(B, Err("gh: HTTP 500".into()));
+        let r = s.go(|env, b| merge_now(env, b, B, TIP));
+        assert!(matches!(r.result, Progress::Stopped(_)) && r.merges() == 0);
+        // So is an integration PR that is not the exact `OPEN false main <tip> CLEAN`.
+        for bad in [
+            PrState { is_draft: true, ..open(TIP) },
+            PrState { base: "dev".into(), ..open(TIP) },
+            PrState { head: OTHER.into(), ..open(TIP) },
+            PrState { merge_state: "BLOCKED".into(), ..open(TIP) },
+        ] {
+            let mut s = setup(batch(Some("0.38.0")));
+            s.gh.views.insert(B, Ok(bad));
+            let r = s.go(|env, b| merge_now(env, b, B, TIP));
+            assert_eq!(stopped(&r.result).step, "step 7.3");
+            assert_eq!(r.merges(), 0);
+        }
+        // UNKNOWN is read again from 7.1, at most five times.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.views.insert(B, Ok(PrState { merge_state: "UNKNOWN".into(), ..open(TIP) }));
+        let r = s.go(|env, b| merge_now(env, b, B, TIP));
+        assert_eq!(stopped(&r.result).step, "step 7.3");
+        assert_eq!(r.slept, vec![MINUTE; 5]);
+        assert_eq!(r.merges(), 0);
+    }
+
+    #[test]
+    fn a_dropped_included_pr_goes_to_rebuild_without_it() {
+        let dropped = |s: Setup| s.go(|env, b| merge_now(env, b, B, TIP));
+        // Its head moved.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.views.insert(7, Ok(open(&head('z'))));
+        let r = dropped(s);
+        let Progress::Rebuild { drop } = &r.result else { panic!("{:?}", r.result) };
+        assert_eq!(drop.len(), 1);
+        assert_eq!((drop[0].pr, drop[0].reason.word()), (7, "head moved"));
+        assert!(drop[0].output.contains(&head('z')), "{:?}", drop[0]);
+        assert_eq!(r.merges(), 0);
+        // Changes requested on it, and a draft, are no longer approved; both are judged before any rebuild.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.reviews.insert(5, Ok(vec![review(ReviewState::ChangesRequested)]));
+        s.gh.views.insert(7, Ok(PrState { is_draft: true, ..open(&head('b')) }));
+        let r = dropped(s);
+        let Progress::Rebuild { drop } = &r.result else { panic!("{:?}", r.result) };
+        assert_eq!(drop.iter().map(|d| (d.pr, d.reason.word())).collect::<Vec<_>>(), [(5, "no longer approved"), (7, "no longer approved")]);
+        // Off the approved list, or on it with another head.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.approved.retain(|a| a.number != 5);
+        s.approved.iter_mut().find(|a| a.number == 7).unwrap().head = head('y');
+        let r = dropped(s);
+        let Progress::Rebuild { drop } = &r.result else { panic!("{:?}", r.result) };
+        assert_eq!(drop.iter().map(|d| (d.pr, d.reason.word())).collect::<Vec<_>>(), [(5, "no longer approved"), (7, "head moved")]);
+        // A read of an included PR that fails is a stop, never a drop.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.views.insert(5, Err("gh: boom".into()));
+        let r = dropped(s);
+        assert_eq!(stopped(&r.result).step, "step 7.4");
+        assert_eq!(r.merges(), 0);
+    }
+
+    #[test]
+    fn merge_is_reported_even_if_a_later_step_9_read_fails() {
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.branches.clear();
+        let r = s.go(|env, b| merge_now(env, b, B, TIP));
+        let m = merged_of(&r.result);
+        assert_eq!(m.merge_sha, MSHA);
+        assert!(m.included.is_empty());
+        assert_eq!(m.left_out.iter().map(|l| (l.pr, l.reason.word())).collect::<Vec<_>>(), [(5, "closing failed"), (7, "closing failed")]);
+        assert_eq!(r.slept.iter().filter(|d| **d == Duration::from_secs(15)).count(), 2 * 20, "20 waits of 15 seconds for each PR");
+        assert!(!r.has("git -C /m push origin --delete"));
+        // A PR that never reads MERGED is left out while the other stays included.
+        let mut s = setup(batch(Some("0.38.0")));
+        s.gh.branches.insert(7, Seq::new(vec![Ok(PrBranch { state: "OPEN".into(), head: head('b'), cross_repo: false, branch: "alex/pr-7".into() })]));
+        let r = s.go(|env, b| merge_now(env, b, B, TIP));
+        let m = merged_of(&r.result);
+        assert_eq!(m.included.iter().map(|i| i.pr).collect::<Vec<_>>(), [5]);
+        assert_eq!((m.left_out[0].pr, m.left_out[0].reason.word()), (7, "closing failed"));
+        assert!(m.left_out[0].output.contains("OPEN"), "{:?}", m.left_out[0]);
+        // The merge command failing while GitHub shows MERGED goes on; OPEN null is a refusal; anything else says it does not know.
+        let r = setup(batch(None)).over(|l| l.starts_with("gh pr merge").then(|| status(1, "", "some warning"))).go(|env, b| merge_now(env, b, B, TIP));
+        assert!(matches!(r.result, Progress::Merged(_)));
+        let mut s = setup(batch(None));
+        s.gh.merge_read = Seq::new(vec![Ok(MergeRead { state: "OPEN".into(), merge_commit: None })]);
+        let r =
+            s.over(|l| l.starts_with("gh pr merge").then(|| status(1, "", "base branch policy prohibits the merge"))).go(|env, b| merge_now(env, b, B, TIP));
+        let stop = stopped(&r.result);
+        assert!(stop.why.contains("base branch policy") && stop.state_left.contains("open"), "{stop:?}");
+        assert_eq!(r.merges(), 1, "never tried again");
+        let mut s = setup(batch(None));
+        s.gh.merge_read = Seq::new(vec![Err("gh: down".into())]);
+        let r = s.go(|env, b| merge_now(env, b, B, TIP));
+        assert!(stopped(&r.result).why.contains("do not know whether it merged"));
+    }
+
+    fn one_pr(c: char, branch: &str, ls: &'static str) -> Out<Progress> {
+        let mut b = batch(Some("0.38.0"));
+        b.included.truncate(1);
+        let mut s = setup(b);
+        s.gh.branches.insert(5, Seq::new(vec![merged_branch(c, branch)]));
+        s.over(move |l| l.starts_with("git -C /m ls-remote ").then(|| Recorder::ok(ls))).go(|env, b| merge_now(env, b, B, TIP))
+    }
+
+    fn deletions<T>(r: &Out<T>) -> Vec<&String> {
+        r.calls.iter().filter(|c| c.starts_with("git -C /m push origin --delete")).collect()
+    }
+
+    #[test]
+    fn step_9_deletes_only_a_clean_branch_name_whose_tip_is_the_head() {
+        let ls = |name: &str, sha: &str| -> &'static str { Box::leak(format!("{sha}\trefs/heads/{name}\n").into_boxed_str()) };
+        let r = one_pr('a', "alex/clm-1_fix.2", ls("alex/clm-1_fix.2", &head('a')));
+        assert_eq!(deletions(&r), ["git -C /m push origin --delete alex/clm-1_fix.2"]);
+        assert_eq!(r.cmd("git -C /m ls-remote").args, ["-C", "/m", "ls-remote", "origin", "refs/heads/alex/clm-1_fix.2"]);
+        assert!(merged_of(&r.result).state_left.is_empty());
+        // The branch has moved on origin: left alone, with a line saying why.
+        let r = one_pr('a', "alex/x", ls("alex/x", &head('f')));
+        assert!(deletions(&r).is_empty());
+        assert!(merged_of(&r.result).state_left[0].contains("alex/x"), "{:?}", merged_of(&r.result).state_left);
+        // The PR's head is not the approved head.
+        let r = one_pr('f', "alex/x", ls("alex/x", &head('f')));
+        assert!(deletions(&r).is_empty() && !merged_of(&r.result).state_left.is_empty());
+        // Names with anything outside letters, digits and . _ / -, or that look like an option, are never deleted.
+        for bad in ["alex/x y", "alex/$(rm)", "alex/x;y", "a\nb", "-rf", "alex/x*", "alex/é", ""] {
+            let r = one_pr('a', bad, ls("whatever", &head('a')));
+            assert!(deletions(&r).is_empty(), "{bad:?}");
+            assert!(!merged_of(&r.result).state_left.is_empty(), "{bad:?}");
+        }
+        // Already gone: nothing to do and nothing to say.
+        let r = one_pr('a', "alex/x", "");
+        assert!(deletions(&r).is_empty() && merged_of(&r.result).state_left.is_empty());
+        // A delete that is refused leaves the branch and says so, and is never tried another way.
+        let mut b = batch(Some("0.38.0"));
+        b.included.truncate(1);
+        let mut s = setup(b);
+        s.gh.branches.insert(5, Seq::new(vec![merged_branch('a', "alex/x")]));
+        let r = s
+            .over(|l| {
+                if l.starts_with("git -C /m ls-remote ") {
+                    Some(Recorder::ok(&format!("{}\trefs/heads/alex/x\n", head('a'))))
+                } else if l.starts_with("git -C /m push ") {
+                    Some(status(1, "", "remote: protected branch"))
+                } else {
+                    None
+                }
+            })
+            .go(|env, b| merge_now(env, b, B, TIP));
+        assert_eq!(deletions(&r).len(), 1);
+        assert!(merged_of(&r.result).state_left[0].contains("protected branch"));
+    }
+
+    #[test]
+    fn step_9_never_deletes_main_factory_evidence_or_integration_branches() {
+        for name in ["main", "factory-evidence", "integration/20261205-0900", "integration/x"] {
+            let ls: &'static str = Box::leak(format!("{}\trefs/heads/{name}\n", head('a')).into_boxed_str());
+            let r = one_pr('a', name, ls);
+            assert!(deletions(&r).is_empty(), "{name}");
+            assert!(!r.has("git -C /m ls-remote"), "{name}: it is not even looked up");
+            assert!(merged_of(&r.result).state_left[0].contains(name), "{name}");
+        }
+        // Nor the integration branch itself by this step: only the included PRs' branches are touched.
+        let r = setup(batch(Some("0.38.0"))).go(|env, b| merge_now(env, b, B, TIP));
+        assert!(!r.calls.iter().any(|c| c.contains("push origin --delete") && c.contains("integration")));
+    }
+
+    #[test]
+    fn a_fork_branch_is_never_deleted() {
+        let mut b = batch(Some("0.38.0"));
+        b.included.truncate(1);
+        let mut s = setup(b);
+        s.gh.branches.insert(5, Seq::new(vec![Ok(PrBranch { state: "MERGED".into(), head: head('a'), cross_repo: true, branch: "alex/x".into() })]));
+        let r = s
+            .over(|l| l.starts_with("git -C /m ls-remote ").then(|| Recorder::ok(&format!("{}\trefs/heads/alex/x\n", head('a')))))
+            .go(|env, b| merge_now(env, b, B, TIP));
+        assert!(deletions(&r).is_empty());
+        assert!(!r.has("git -C /m ls-remote"));
+        let m = merged_of(&r.result);
+        assert!(m.state_left.is_empty(), "a fork's branch is not ours and needs no line: {:?}", m.state_left);
+        assert_eq!(m.included.len(), 1);
+    }
+
+    // Carry-forward
+
+    #[test]
+    fn the_scratch_is_a_private_directory_nobody_can_guess() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = private_scratch(dir.path()).unwrap();
+        let b = private_scratch(dir.path()).unwrap();
+        assert_ne!(a, b);
+        assert!(a.starts_with(dir.path()));
+        assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(private_scratch(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn the_store_remembers_the_one_rerun_of_a_lineage() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&dir.path().join("t.db")).unwrap();
+        let log = StoreRerun { store: &store, now: NOW };
+        assert_eq!(log.used(B), Ok(false));
+        log.note(B).unwrap();
+        assert_eq!(log.used(B), Ok(true));
+        assert_eq!(log.used(B + 1), Ok(false));
     }
 }

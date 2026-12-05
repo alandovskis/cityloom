@@ -97,7 +97,7 @@ pub fn refusal_is_whole_checkout(why: &str) -> bool {
     WHOLE.iter().any(|needle| why.contains(needle))
 }
 
-fn level_word(level: Level) -> &'static str {
+pub fn level_word(level: Level) -> &'static str {
     match level {
         Level::Patch => "patch",
         Level::Minor => "minor",
